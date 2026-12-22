@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net"
@@ -26,6 +25,8 @@ import (
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/spf13/cobra"
@@ -119,6 +120,7 @@ func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
 	}
 	h.cleanupDnsHijack()
 	if err := h.startedService.StartOrReloadService(h.ctx, string(content), nil); err != nil {
+		flushAndroidDnsCache()
 		return err
 	}
 	h.setupDnsHijack(content)
@@ -179,6 +181,9 @@ func runNaraboxRoot() error {
 		configPath: configPath,
 		ctx:        ctx,
 		stopChan:   make(chan struct{}),
+		dnsHijack: rootDnsHijack{
+			prioFile: filepath.Join(naraboxBaseDir, "root-tun-dns.prio"),
+		},
 	}
 	startedService := daemon.NewStartedService(daemon.ServiceOptions{
 		Context:     ctx,
@@ -219,6 +224,7 @@ func runNaraboxRoot() error {
 	})
 	if err != nil {
 		handler.cleanupDnsHijack()
+		_ = startedService.CloseService()
 		startedService.Close()
 		flushAndroidDnsCache()
 		if naraboxPIDFile != "" {
@@ -231,6 +237,7 @@ func runNaraboxRoot() error {
 			_ = listener.Close()
 			_ = os.Remove(sockPath)
 			handler.cleanupDnsHijack()
+			_ = startedService.CloseService()
 			startedService.Close()
 			flushAndroidDnsCache()
 			if naraboxPIDFile != "" {
@@ -260,6 +267,7 @@ func runNaraboxRoot() error {
 		handler.cleanupDnsHijack()
 		grpcServer.Stop()
 		common.Close(listener)
+		_ = startedService.CloseService()
 		startedService.Close()
 		flushAndroidDnsCache()
 		_ = os.Remove(sockPath)
@@ -329,7 +337,9 @@ func intToString(v int) string {
 type rootDnsConfig struct {
 	ifaceName              string
 	autoRedirect           bool
+	autoRedirectInputMark  uint32
 	autoRedirectOutputMark uint32
+	autoRedirectResetMark  uint32
 	tableIndex             int
 	ruleIndex              int
 	mark                   uint32
@@ -342,15 +352,17 @@ type rootDnsConfig struct {
 func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 	var raw struct {
 		Inbounds []struct {
-			Type                   string          `json:"type"`
-			InterfaceName          string          `json:"interface_name"`
-			AutoRedirect           bool            `json:"auto_redirect"`
-			AutoRedirectOutputMark json.RawMessage `json:"auto_redirect_output_mark"`
-			DNSMode                string          `json:"dns_mode"`
-			Address                []string        `json:"address"`
-			DNSAddress             []string        `json:"dns_address"`
-			IPRoute2TableIndex     int             `json:"iproute2_table_index"`
-			IPRoute2RuleIndex      int             `json:"iproute2_rule_index"`
+			Type                   string                     `json:"type"`
+			InterfaceName          string                     `json:"interface_name"`
+			AutoRedirect           bool                       `json:"auto_redirect"`
+			AutoRedirectInputMark  json.RawMessage            `json:"auto_redirect_input_mark"`
+			AutoRedirectOutputMark json.RawMessage            `json:"auto_redirect_output_mark"`
+			AutoRedirectResetMark  json.RawMessage            `json:"auto_redirect_reset_mark"`
+			DNSMode                string                     `json:"dns_mode"`
+			Address                badoption.Listable[string] `json:"address"`
+			DNSAddress             badoption.Listable[string] `json:"dns_address"`
+			IPRoute2TableIndex     int                        `json:"iproute2_table_index"`
+			IPRoute2RuleIndex      int                        `json:"iproute2_rule_index"`
 		} `json:"inbounds"`
 		Route struct {
 			DefaultMark json.RawMessage `json:"default_mark"`
@@ -363,7 +375,7 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 		if inb.Type != "tun" {
 			continue
 		}
-		if inb.DNSMode == tun.DNSModeDisabled {
+		if inb.DNSMode == tun.DNSModeDisabled || inb.DNSMode == tun.DNSModeNative {
 			return nil, nil
 		}
 		var inet4Prefixes, inet6Prefixes []netip.Prefix
@@ -414,7 +426,9 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 		return &rootDnsConfig{
 			ifaceName:              inb.InterfaceName,
 			autoRedirect:           inb.AutoRedirect,
+			autoRedirectInputMark:  parseOptionalMark(inb.AutoRedirectInputMark, tun.DefaultAutoRedirectInputMarkAndroid),
 			autoRedirectOutputMark: parseOptionalMark(inb.AutoRedirectOutputMark, tun.DefaultAutoRedirectOutputMarkAndroid),
+			autoRedirectResetMark:  parseOptionalMark(inb.AutoRedirectResetMark, tun.DefaultAutoRedirectResetMarkAndroid),
 			tableIndex:             tableIndex,
 			ruleIndex:              ruleIndex,
 			mark:                   parseOptionalMark(raw.Route.DefaultMark, defaultRootTunMark),
@@ -475,6 +489,7 @@ func findTunLink(ifaceName string, tunAddr4, tunAddr6 netip.Addr) (netlink.Link,
 }
 
 type rootDnsHijack struct {
+	prioFile      string
 	tableIndex    int
 	rulePrio      int
 	dns4          netip.Addr
@@ -505,10 +520,7 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) {
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
 		if !cfg.dns6.IsValid() && r.ip6tablesPath != "" {
-			markMask := cfg.autoRedirectOutputMark
-			if cfg.autoRedirectOutputMark == tun.DefaultAutoRedirectOutputMarkAndroid {
-				markMask = tun.DefaultAutoRedirectInputMarkAndroid | tun.DefaultAutoRedirectOutputMarkAndroid | tun.DefaultAutoRedirectResetMarkAndroid
-			}
+			markMask := cfg.autoRedirectInputMark | cfg.autoRedirectOutputMark | cfg.autoRedirectResetMark
 			markExpr := fmt.Sprintf("0x%x/0x%x", cfg.autoRedirectOutputMark, markMask)
 			if err := r.setupIPv6Block(markExpr, appUID); err != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
@@ -528,6 +540,9 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) {
 
 	r.tableIndex = cfg.tableIndex
 	r.rulePrio = max(cfg.ruleIndex-1, 100)
+	if r.prioFile != "" {
+		_ = os.WriteFile(r.prioFile, []byte(strconv.Itoa(r.rulePrio)), 0o644)
+	}
 	r.dns4 = cfg.dns4
 	r.dns6 = cfg.dns6
 	r.tunLinkIndex = tunLink.Attrs().Index
@@ -765,6 +780,9 @@ func (r *rootDnsHijack) cleanup() {
 				Table:     r.tableIndex,
 			})
 		}
+	}
+	if r.prioFile != "" {
+		_ = os.Remove(r.prioFile)
 	}
 	r.v4Active = false
 	r.v6NatActive = false

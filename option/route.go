@@ -8,7 +8,7 @@ type RouteOptions struct {
 	Rules                      []Rule                            `json:"rules,omitempty"`
 	RuleSet                    []RuleSet                         `json:"rule_set,omitempty"`
 	Final                      OutboundReference                 `json:"final,omitzero"`
-	FindProcess                bool                              `json:"find_process,omitempty"`
+	FindProcess                *bool                             `json:"find_process,omitempty"`
 	FindNeighbor               bool                              `json:"find_neighbor,omitempty"`
 	DHCPLeaseFiles             LegacyListable[string]            `json:"dhcp_lease_files,omitempty"`
 	AutoDetectInterface        bool                              `json:"auto_detect_interface,omitempty"`

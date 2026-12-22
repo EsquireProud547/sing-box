@@ -58,7 +58,15 @@ type Router struct {
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
 	var findProcessLevel process.FindLevel
-	if options.FindProcess || hasRule(options.Rules, isProcessPathRule) || hasDNSRule(dnsOptions.Rules, isProcessPathDNSRule) {
+	if options.FindProcess != nil && *options.FindProcess {
+		findProcessLevel = process.FindLevelPath
+	} else if options.FindProcess != nil && !*options.FindProcess {
+		if hasRule(options.Rules, isProcessPathRule) || hasDNSRule(dnsOptions.Rules, isProcessPathDNSRule) {
+			findProcessLevel = process.FindLevelPath
+		} else if hasRule(options.Rules, isProcessOwnerRule) || hasDNSRule(dnsOptions.Rules, isProcessOwnerDNSRule) {
+			findProcessLevel = process.FindLevelOwner
+		}
+	} else if hasRule(options.Rules, isProcessPathRule) || hasDNSRule(dnsOptions.Rules, isProcessPathDNSRule) {
 		findProcessLevel = process.FindLevelPath
 	} else if hasRule(options.Rules, isProcessOwnerRule) || hasDNSRule(dnsOptions.Rules, isProcessOwnerDNSRule) || C.IsAndroid && platformInterface != nil {
 		findProcessLevel = process.FindLevelOwner
