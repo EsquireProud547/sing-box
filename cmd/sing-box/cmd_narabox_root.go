@@ -19,7 +19,6 @@ import (
 
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-box/daemon"
-	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-tun"
@@ -27,7 +26,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
-	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
@@ -173,7 +171,8 @@ func runNaraboxRoot() error {
 
 	ctx := context.Background()
 	ctx = filemanager.WithDefault(ctx, naraboxWorkingDir, tempDir, naraboxUID, naraboxGID)
-	ctx = service.ContextWith(ctx, deprecated.NewStderrManager(log.StdLogger()))
+	// Match libbox/boxdd: let daemon's deprecated.ContextWithCollector report warnings
+	// to the UI instead of fatally terminating the daemon via stderrManager.
 	// Do NOT register adapter.PlatformInterface so protocol/tun uses native Linux/Android TUN + auto_route/auto_redirect.
 	ctx = include.Context(ctx)
 
