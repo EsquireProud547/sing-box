@@ -5,7 +5,8 @@
   "exclude": ["NewLeakReporter", "OOMRecorderOptions", "PowerReportOptions"],
   "variables": {
     "VERSION": "unknown",
-    "OUT": "../../build/ffi"
+    "OUT": "../../build/ffi",
+    "NDK_VERSION": "28.0.13004108"
   },
   "build": {
     "tags": [
@@ -29,7 +30,7 @@
       "id": "android-main",
       "type": "android",
       "min_sdk": 24,
-      "ndk_version": "28.0.13004108",
+      "ndk_version": "${NDK_VERSION}",
       "lib_name": "box",
       "java_package": "io.nekohasekai.libbox",
       "targets": ["arm64", "amd64", "arm", "386"],
@@ -39,7 +40,7 @@
       "id": "android-legacy",
       "type": "android",
       "min_sdk": 21,
-      "ndk_version": "28.0.13004108",
+      "ndk_version": "${NDK_VERSION}",
       "lib_name": "box",
       "java_package": "io.nekohasekai.libbox",
       "targets": ["arm64", "amd64", "arm", "386"],
