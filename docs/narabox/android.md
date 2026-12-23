@@ -1,0 +1,93 @@
+# Android 客户端定制说明（`clients/android`）
+
+`clients/android` 是一个独立的 Git 子模块，远端为 `EsquireProud547/sing-box-for-android`（上游为 `SagerNet/sing-box-for-android`）。它与上游最大的区别是：**除了保留原版 VpnService 模式，还增加了通过 Root（`su`）运行 `narabox-root` 独立守护进程的模式，以及一整套 Profile 配置覆写流水线。**
+
+在 Android 目录内执行 Git 命令时请注意：提交发生在子模块仓库，父仓只记录子模块 commit 指针（gitlink）。
+
+## 1. 应用基本信息
+
+- 应用名称：`NaraBox`（`settings.gradle.kts` 中 `rootProject.name = "NaraBox"`）。
+- Application ID：`io.narabox.android`（注意与 Kotlin 包名 `io.nekohasekai.sfa` 不同）。
+- 当前版本：见 `clients/android/version.properties`（`VERSION_NAME` 与上游核心版本对齐，例如 `1.15.0-beta.5`）。
+- ABI 限制：**仅支持 `arm64-v8a`**（`abiFilters` 和 `splits.abi` 均已写死，与 `scripts/build_core.sh` 只产出 arm64 二进制/AAR 对应）。
+- minSdk：默认 `24`；`otherLegacy` flavor 为 `23`（受 `quickjs-kt-android` 最低要求限制）。
+- 构建工具链：JDK 21、NDK `28.0.13004108`、Gradle Wrapper `9.7.0`、AGP/Kotlin Compose/KSP，已启用 detekt 与 Spotless（ktlint）。
+
+## 2. Flavor 与 Build Type
+
+`app/build.gradle.kts` 定义了 `vendor` 维度下的三个 flavor：
+
+| Flavor | minSdk | 源码目录叠加 | 说明 |
+| --- | --- | --- | --- |
+| `play` | 24 | `main` + `minApi24` | Google Play 渠道（无 `src/github` 源码，通常对应无自更新渠道包） |
+| `other` | 24 | `main` + `minApi24` + `github` | 通用/自更新渠道包（日常使用最常用） |
+| `otherLegacy` | 23 | `main` + `minApi21` + `github` | 低版本兼容渠道；使用 `libbox-legacy.aar`，`minSdk = 23`（注释说明 23 来自 QuickJS 覆写引擎要求，而非核心） |
+
+构建变体示例：
+
+- 编译代码：`./gradlew :app:compileOtherDebugKotlin`
+- Debug 打包（无需 keystore）：`./gradlew :app:assembleOtherDebug`
+- Release 打包：默认开启 R8/ProGuard，并使用名为 `release` 的签名配置。需要在 `local.properties`（或 base64 编码的环境变量 `LOCAL_PROPERTIES`）中提供：
+  - `STORE_FILE`（可选，默认 `release.keystore`）
+  - `KEYSTORE_PASS`
+  - `ALIAS_NAME`
+  - `ALIAS_PASS`
+
+本地自测时若不配 keystore，`debug` 构建不会强制使用 release 签名，可直接安装调试。
+
+## 3. Root TUN 启动链路
+
+Android 侧核心控制类位于 `app/src/main/java/io/nekohasekai/sfa/bg/`：
+
+- `RootDaemonController.kt`：负责 Root 守护进程的完整生命周期。
+  - **启动**：检查并清理上次残留的 socket/pid/rules 文件后，通过 libsu（`Shell.cmd`）在 `su` 中执行 `nohup <bin> narabox-root --config-file ... > root-stderr.log 2>&1 </dev/null &`，并轮询等待 `command.sock` 就绪及进程存活状态稳定。
+  - **二进制来源**：打包在 `jniLibs/arm64-v8a/libboxcore.so`，安装后从 APK nativeLibraryDir 提取或直接使用。它虽然叫 `.so`，实质是可执行 ELF。
+  - **停止/保活**：除主动停止外，支持写入 Magisk 开机脚本 `/data/adb/service.d/narabox_start.sh`（`BOOT_SCRIPT_PATH`），用于重启后拉起；App 被强杀时由核心侧的 UID 看门狗兜底关闭。
+  - **配置文件名**：传给核心的运行时配置叫 `runtime-root.json`，核心不直接读取用户原始订阅配置，而是读取经覆写与 TUN 注入后的最终产物。
+- `VPNService.kt`：普通 Android VpnService 模式，继续使用 `libbox.aar`。本 fork 有一条重要原则：**保证上游 VPN 和 NORMAL 模式的行为不被 Root TUN 改动污染**（2026-12-23 已加固并落实到代码）：
+  - `BoxService` 的 `overrideOptions()` 恢复上游原生实现，`Settings.autoRedirect` 和按应用包列表统一交给 libbox Go 侧 `daemon/instance.go` 应用（`AutoRedirect && AutoRoute`、包列表 append 语义完全一致）。若列表中残留 Root 多用户 `pkg#userId` 格式，会先去掉 `#` 后缀防止 VpnService API 抛异常。
+  - **默认零改动直通**：当没有启用的自定义覆写、也没有显式修改网络调参项（或开启了 `disableAllOverrides`）时，`compileForVpnOrNormal` 直接返回原始配置字节给 libbox，不做 JSON 往返、不剥离用户 TUN 字段、不强插 TUN inbound。
+  - 即使用户启用了自定义覆写或调参，VPN 模式下 `RuntimeTunInjector` 也只处理覆写与显式调参，绝不删 `include_uid`/`exclude_interface` 等字段、绝不给非 TUN 配置造 TUN，且 `auto_redirect` 与包列表不重复注入。
+  - 订阅更新默认（`useProxy=false`）走上游 libbox 原生 HTTP 客户端（modernTLS、HTTP/2、Go 重定向）；只有用户显式打开“通过代理更新”开关时才使用本地 HTTP 代理连接（并读取 `subscription-userinfo`）。
+
+## 4. 配置覆写流水线（`sfa/override/`）
+
+包路径：`clients/android/app/src/main/java/io/nekohasekai/sfa/override/`。用户配置的转换不是零散正则替换，而是固定顺序的处理链：
+
+| 文件 | 职责 |
+| --- | --- |
+| `JsOverrideEngine.kt` | 使用 QuickJS 执行用户自定义 JavaScript 覆写脚本；已启用**原生求值超时**（commit `56125c4`），防止死循环脚本卡死 App |
+| `YamlJsonCodec.kt` | YAML 与 JSON 互转，用于覆写片段或规则集格式转换 |
+| `DeclarativePatcher.kt` | 声明式补丁：按声明式配置对 JSON 节点做增删改，替代易碎的字符串替换 |
+| `ProfileMerger.kt` | 合并配置片段（如多个覆写片段、订阅配置与追加片段合并） |
+| `RuntimeTunInjector.kt` | **运行时 TUN 注入器**：即使关闭了其他覆写选项，只要走 Root TUN 模式，也会保证注入必要的 TUN inbound 与路由参数（见 commit `7d3b2e0`），保证交给 `narabox-root` 的配置满足 `dns_mode`/`auto_route` 等前置条件 |
+| `ConfigCompiler.kt` | 上述步骤的总编排/编译入口，产出最终可执行 JSON |
+
+对应 UI 页面位于 `compose/screen/settings/ProfileOverrideScreen.kt`。覆写失败时要求回滚，不允许把 App 置于“半生效”的坏配置状态（对应单测：`DeclarativePatcherTest`、`ProfileMergerTest`、`RuntimeTunInjectorTest` 等）。
+
+## 5. 开发与测试命令
+
+在 `clients/android` 目录下执行：
+
+```bash
+# 单元测试（override 和 RootPackageResolver 的单测都在这里跑）
+./gradlew :app:testOtherDebugUnitTest
+
+# Kotlin 编译检查
+./gradlew :app:compileOtherDebugKotlin
+
+# 格式化与静态检查（Spotless = ktlint；detekt 规则在 config/detekt/）
+./gradlew spotlessApply spotlessCheck detekt
+
+# 修改核心 Go 代码后，重编三个原生库（回到仓库根目录执行更方便）
+cd ../.. && ./clients/android/scripts/build_core.sh
+```
+
+代码风格以 `.editorconfig` 为准：4 空格缩进、单行上限 140 字符、允许尾随逗号、禁用部分 ktlint 严格命名限制（为 Compose 函数放行）。
+
+## 6. 提交纪律（子模块两层提交）
+
+Android 改动必须按下面顺序提交，顺序错了父仓会指向不存在的子模块 commit：
+
+1. 在 `clients/android` 内完成 `git add` 和 `git commit`（必要时 `git push origin <branch>`）。
+2. 回到主仓库根目录，确认 `git diff clients/android` 只显示预期的子模块指针变化，再提交一个 `chore(android): update clients/android submodule ...`（或对应 `fix`/`feat`）的 commit。

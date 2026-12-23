@@ -1,0 +1,129 @@
+# NaraBox Fork 总览与快速构建
+
+## 1. 这是什么
+
+本仓库（`origin` = `https://github.com/EsquireProud547/sing-box.git`，`upstream` = `https://github.com/SagerNet/sing-box.git`）是上游 sing-box 的 fork，服务于 **NaraBox** Android 客户端（applicationId：`io.narabox.android`）。
+
+当前上游基线为 **`v1.15.0-beta.5`**，开发分支为 `feat/android-1.15.0-beta.5`。相对上游，本 fork 的核心增量很小且刻意保持克制：
+
+- 新增隐藏子命令 **`sing-box narabox-root`**（仅 `linux` build tag）：在 Android Root（`su`）环境下作为独立 TUN 守护进程运行，复用上游 `daemon.StartedService` 的 gRPC 控制面，并接管 DNS 劫持 iptables 规则。实现按职责拆分为 5 个文件（见下表）。
+- 调整 `experimental/libbox/ffi.json`：加入 `with_gvisor` 构建标签，将 NDK 版本提取为 `${NDK_VERSION}` 变量供脚本注入。
+- 将 `clients/android` 子模块指向个人 fork `EsquireProud547/sing-box-for-android`，承载 Root TUN 生命周期与配置覆写流水线。
+
+**上游功能零触碰承诺（2026-12-23 起生效）**：
+- Go 侧 `option/` 与 `route/` 目录与上游 `v1.15.0-beta.5` **完全一致（0 字节差异）**，`FindProcess` 保持上游 `bool` 类型。Root TUN 的进程查找由 `narabox-root` 不注册 `PlatformInterface` 天然隔离。
+- Android 侧 VPN / NORMAL 模式在无自定义覆写、无显式调参时**原样透传配置字节**，`auto_redirect` 与按应用代理由 libbox 原生 `OverrideOptions` 处理（与上游 `daemon/instance.go` 一致）；默认订阅更新也使用上游 libbox HTTP 客户端。
+
+> 除上述内容外的全部协议、路由、DNS、TUN、TProxy 能力均来自上游。开发时严禁把这些定制扩散到普通 VPN / libbox 模式中。
+
+## 2. 仓库与子模块结构
+
+| 路径 | 说明 | 是否初始化 |
+| --- | --- | --- |
+| `cmd/sing-box/cmd_narabox_root.go` | `narabox-root` cobra 入口、参数校验、`runNaraboxRoot` 与信号循环 | 主仓代码（仅 `linux` tag） |
+| `cmd/sing-box/narabox_root_service.go` | `naraboxRootHandler` gRPC 接口、配置重载互斥与回滚 | 主仓代码 |
+| `cmd/sing-box/narabox_root_dns_config.go` | DNS 劫持配置纯函数解析（`ForOS`）、mark/UID 工具与 netlink 测试注入点 | 主仓代码 |
+| `cmd/sing-box/narabox_root_dns_hijack.go` | iptables/netlink 规则安装与精确清理、`runIptablesContext` 超时执行 | 主仓代码 |
+| `cmd/sing-box/narabox_root_sys.go` | App UID 看门狗、跳过软链接的 `chownRecursive` | 主仓代码 |
+| `cmd/sing-box/*narabox*_test.go` | `narabox-root` 单元与加固测试（不触碰真实 netlink/iptables） | 主仓代码 |
+| `clients/android` | NaraBox Android 客户端（Git 子模块，独立仓库与提交历史） | 已初始化（fork 分支 `feat/1.15.0-beta.5`） |
+| `clients/apple`、`clients/desktop`、`clients/windows` | 上游客户端子模块 | **空目录（未初始化）**，日常开发无需拉取 |
+
+克隆/更新建议：
+
+```bash
+# 只拉取 Android 子模块，不要无脑 git submodule update --init --recursive
+git submodule update --init clients/android
+```
+
+## 3. 构建环境要求
+
+- **Go**：`go.mod` 声明 `go 1.26.11`（本机已验证 `go1.27.5` 可用）。注意项目依赖大量 `go:linkname` 与 `-checklinkname=0`，**不要随意指定自动升级 toolchain 去编正式发布包**；Makefile 默认 `GOTOOLCHAIN=local`。
+- **Android 构建**：JDK 21、Android SDK（compileSdk 37）、NDK **`28.0.13004108`**（`clients/android/scripts/build_core.sh` 与 `app/build.gradle.kts` 默认使用该版本）。
+- **系统依赖**：运行 `narabox-root` 的环境（Android Root shell 或 Linux 测试机）需要 `ip`（iproute2）、`iptables`/`ip6tables`、`ndc`（Android DNS 缓存刷新，非 Android 平台自动跳过）。
+
+## 4. 常用构建命令
+
+### 4.1 编译桌面 / Linux CLI（开发自测）
+
+在仓库根目录执行：
+
+```bash
+# 无额外 tag 的基础编译（必须能通过）
+go build ./cmd/sing-box
+
+# 带默认完整标签编译（与 CI 一致）
+go build -tags "$(cat release/DEFAULT_BUILD_TAGS_OTHERS)" \
+  -ldflags "$(cat release/LDFLAGS)" \
+  -o sing-box ./cmd/sing-box
+
+# 交叉编译 Android arm64 版 sing-box 二进制（Root TUN 核心，tags 与 build_core.sh 对齐）
+CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build \
+  -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_ikev2,with_sstp,with_usbip,with_tailscale,badlinkname,tfogo_checklinkname0" \
+  -ldflags "$(cat release/LDFLAGS)" \
+  -o /tmp/libboxcore ./cmd/sing-box
+```
+
+> 提示：日常直接编 Android 包请使用下面的一键脚本 `scripts/build_core.sh`，它里面写死了与 AAR 匹配的完整 tag 和 `ldflags`，不容易漏。
+
+### 4.2 一键构建 Android 原生核心（推荐）
+
+脚本位置：`clients/android/scripts/build_core.sh`（从 Android 子模块内或根目录调用均可，脚本会自动定位仓库根目录）。
+
+它会生成三份产物（**全部只编 `arm64-v8a`**）：
+
+1. `clients/android/app/libs/libbox.aar`：普通非 Root VPN Service 使用的 libbox。
+2. `clients/android/app/libs/libbox-legacy.aar`：`otherLegacy` flavor 使用（minSdk 21/23 兼容线）。
+3. `clients/android/app/src/main/jniLibs/arm64-v8a/libboxcore.so`：**名为 `.so`，实际是 Go 编译出的可执行二进制**，打包进 APK 后由 Root shell 提取执行 `narabox-root` 子命令。
+
+```bash
+cd /path/to/sing-box
+./clients/android/scripts/build_core.sh
+
+# 可通过环境变量覆盖版本号和 NDK
+VERSION=1.15.0-beta.5 NDK_VERSION=28.0.13004108 ./clients/android/scripts/build_core.sh
+```
+
+### 4.3 构建 Android APK
+
+先进入子模块目录，并确认 `local.properties` 中的 `sdk.dir` 指向本机 Android SDK：
+
+```bash
+cd clients/android
+
+# Debug 包（不配置 keystore 也能直接打）
+./gradlew :app:assembleOtherDebug
+
+# Release 包（需要 local.properties 中配置 STORE_FILE / KEYSTORE_PASS / ALIAS_NAME / ALIAS_PASS）
+./gradlew :app:assembleOtherRelease
+```
+
+APK 文件名形如 `NaraBox-1.15.0-beta.5-arm64-v8a-release.apk`（`abiFilters` 已强制限制为 `arm64-v8a`）。三个 flavor 的区别见 [android.md](android.md)。
+
+> 本机内存提示：当前开发机内存约 6.6GB，而默认 `gradle.properties` 堆配置偏大，若一次并行构建多个 release 变体（R8 压缩阶段）容易 OOM 杀掉 Gradle daemon。遇到 OOM 时加上低内存参数串行跑：
+> ```bash
+> ./gradlew :app:assembleOtherRelease :app:assemblePlayRelease -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m" --max-workers=2
+> ```
+
+## 5. 本地验证与测试
+
+由于 **fork 当前阶段不做 CI 更改**（上游 workflow 不会在本仓库的 `feat/*` 分支 push 时触发），所有改动都依赖本地验证：
+
+```bash
+# 1. 定制代码单元测试（在仓库根目录）
+go test ./cmd/sing-box/ ./route/...
+
+# 2. Android 定制代码编译与单元测试（在 clients/android 目录）
+cd clients/android
+./gradlew :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest
+
+# 3. Android 代码格式与静态检查
+./gradlew spotlessApply   # 自动修格式；提交前可用 spotlessCheck 校验
+./gradlew detekt
+```
+
+## 6. 进一步阅读
+
+- [root-tun.md](root-tun.md)：`narabox-root` 运行参数、gRPC/SIGHUP 重载、DNS 劫持与 iptables 清理机制。
+- [android.md](android.md)：Root/VPN/NORMAL 三种服务模式、配置覆写流水线、flavor 与签名说明。
+- [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)：**写给 AI 编码助手的严格开发规范（含“暂不做 CI 更改”红线）**，人类开发者同样建议遵守。
