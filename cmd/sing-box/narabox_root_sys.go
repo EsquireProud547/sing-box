@@ -55,6 +55,9 @@ func hasProcessWithUID(uid int) bool {
 	return false
 }
 
+// lchown is indirected for unit tests so symlink handling can be verified without root.
+var lchown = os.Lchown
+
 func chownRecursive(root string, uid, gid int) {
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
@@ -65,7 +68,7 @@ func chownRecursive(root string, uid, gid int) {
 		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
-		_ = os.Lchown(path, uid, gid)
+		_ = lchown(path, uid, gid)
 		return nil
 	})
 }

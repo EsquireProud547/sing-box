@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"os"
@@ -292,7 +293,7 @@ func TestRootDnsHijackSetupAndCleanupExactTracking(t *testing.T) {
 		}],
 		"route": {"default_mark": "0x04000000"}
 	}`)
-	require.NoError(t, h.setup(cfg, 10000))
+	require.NoError(t, h.setup(context.Background(), cfg, 10000))
 	require.True(t, h.v4Active)
 	require.Len(t, h.addedRules, 1)
 	require.Len(t, h.addedRoutes, 1)
@@ -308,6 +309,10 @@ func TestRootDnsHijackSetupAndCleanupExactTracking(t *testing.T) {
 	require.Contains(t, logStr, "--uid-owner 10123-10124 -j RETURN")
 	require.Contains(t, logStr, "--uid-owner 20000-20010 -j RETURN")
 	require.Contains(t, logStr, "--uid-owner 0 -j RETURN")
+	require.Contains(t, logStr, "nat -A narabox-dns-out -d 169.254.0.0/16 -j RETURN")
+	require.Contains(t, logStr, "nat -A narabox-dns-out -d 224.0.0.0/4 -j RETURN")
+	require.Contains(t, logStr, "nat -A narabox-dns-out ! -o lo -p udp --dport 53 -j DNAT --to-destination 172.19.0.2:53")
+	require.Contains(t, logStr, "nat -A narabox-dns-out ! -o lo -p tcp --dport 53 -j DNAT --to-destination 172.19.0.2:53")
 
 	h.cleanup()
 	require.Zero(t, h.tableIndex)
@@ -352,20 +357,23 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 			"auto_redirect_reset_mark": "0x600000"
 		}]
 	}`)
-	require.NoError(t, h.setup(cfg, 10000))
+	require.NoError(t, h.setup(context.Background(), cfg, 10000))
 	ip6Log, err := os.ReadFile(filepath.Join(dir, "ip6tables.log"))
 	require.NoError(t, err)
 	require.True(t, h.v6BlockActive)
 	// Must exempt inputMark (0x400000), not only outputMark.
 	require.Contains(t, string(ip6Log), "narabox-dns-v6blk -m mark --mark 0x400000/")
+	require.Contains(t, string(ip6Log), "narabox-dns-v6blk ! -o lo -p udp --dport 53 -j REJECT")
+	require.Contains(t, string(ip6Log), "narabox-dns-v6blk ! -o lo -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
 	h.cleanup()
 
-	// Android mark mask includes the tproxy free bit and exemptions cover TUN-handled marks.
-	exemptions, tproxy := autoRedirectIPv6BlockMarksForOS(&rootDnsConfig{
+	cfgDefault := &rootDnsConfig{
 		autoRedirectInputMark:  0x400000,
 		autoRedirectOutputMark: 0x200000,
 		autoRedirectResetMark:  0x600000,
-	}, true)
+	}
+	// enableTProxy=true (full TUN with IPv6 family): tproxy free bit is included.
+	exemptions, tproxy := autoRedirectIPv6BlockMarksForOS(cfgDefault, true, true)
 	require.Equal(t, uint32(0x800000), tproxy)
 	require.Equal(t, []markExemption{
 		{value: 0x400000, mask: 0xe00000},
@@ -373,9 +381,14 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 		{value: 0x600000, mask: 0xe00000},
 		{value: 0x800000, mask: 0xe00000},
 	}, exemptions)
-	// With mask 0xe00000, inputMark 0x400000 matches value 0x400000 while outputMark-only 0x200000 does not.
-	require.Equal(t, uint32(0x400000), uint32(0x400000)&0xe00000)
-	require.NotEqual(t, uint32(0x400000), uint32(0x200000)&0xe00000)
+	// enableTProxy=false (IPv4-only TUN block branch): sing-tun never sets tproxy marks.
+	exemptionsNoTproxy, tproxyNo := autoRedirectIPv6BlockMarksForOS(cfgDefault, true, false)
+	require.Zero(t, tproxyNo)
+	require.Equal(t, []markExemption{
+		{value: 0x400000, mask: 0x600000},
+		{value: 0x200000, mask: 0x600000},
+		{value: 0x600000, mask: 0x600000},
+	}, exemptionsNoTproxy)
 }
 
 func TestAutoRedirectIPv6BlockMarksNonAndroidMatchesPacketMarkMask(t *testing.T) {
@@ -385,7 +398,7 @@ func TestAutoRedirectIPv6BlockMarksNonAndroidMatchesPacketMarkMask(t *testing.T)
 		autoRedirectOutputMark: tun.DefaultAutoRedirectOutputMark,
 		autoRedirectResetMark:  tun.DefaultAutoRedirectResetMark,
 	}
-	exemptions, tproxyMark := autoRedirectIPv6BlockMarksForOS(cfg, false)
+	exemptions, tproxyMark := autoRedirectIPv6BlockMarksForOS(cfg, false, true)
 	require.NotEqual(t, uint32(0), tproxyMark)
 	expectedOutputMask := autoRedirectOutputMarkMask(cfg.autoRedirectInputMark, cfg.autoRedirectOutputMark, cfg.autoRedirectResetMark)
 	require.Contains(t, exemptions, markExemption{value: cfg.autoRedirectInputMark, mask: ^uint32(0)})
@@ -430,16 +443,55 @@ func TestParseRootDnsConfigWarningsAndCounts(t *testing.T) {
 }
 
 func TestChownRecursiveSkipsSymlinkTargets(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	targetDir := t.TempDir()
 	target := filepath.Join(targetDir, "outside.txt")
 	require.NoError(t, os.WriteFile(target, []byte("secret"), 0o644))
 	link := filepath.Join(dir, "link-to-outside")
 	require.NoError(t, os.Symlink(target, link))
+	sub := filepath.Join(dir, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	subFile := filepath.Join(sub, "cache.db")
+	require.NoError(t, os.WriteFile(subFile, []byte("x"), 0o644))
 
+	oldLchown := lchown
+	var changed []string
+	lchown = func(path string, uid, gid int) error {
+		changed = append(changed, path)
+		require.Equal(t, 12345, uid)
+		require.Equal(t, 12345, gid)
+		return nil
+	}
+	t.Cleanup(func() { lchown = oldLchown })
 	chownRecursive(dir, 12345, 12345)
-	st, err := os.Stat(target)
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o644), st.Mode().Perm())
+	require.ElementsMatch(t, []string{dir, sub, subFile}, changed)
+	require.NotContains(t, changed, link)
+	require.NotContains(t, changed, target)
+}
+
+func TestNaraboxRootHandlerServiceStopAndReloadAfterStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	handler := &naraboxRootHandler{
+		ctx:      ctx,
+		cancel:   cancel,
+		stopChan: make(chan struct{}),
+	}
+	require.NoError(t, handler.ServiceStop())
+	require.NoError(t, handler.ServiceStop())
+	require.True(t, handler.stopping.Load())
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	select {
+	case <-handler.stopChan:
+	default:
+		require.Fail(t, "stopChan should be closed")
+	}
+	err := handler.ServiceReload(context.Background())
+	require.ErrorIs(t, err, os.ErrClosed)
+}
+
+func TestRollbackWithoutLastGoodConfigReturnsError(t *testing.T) {
+	handler := &naraboxRootHandler{ctx: context.Background()}
+	serviceErr, hijackErr := handler.rollbackConfigLocked("test")
+	require.Error(t, serviceErr)
+	require.NoError(t, hijackErr)
 }

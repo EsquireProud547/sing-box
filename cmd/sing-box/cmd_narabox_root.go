@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -74,9 +75,17 @@ func init() {
 // narabox-* iptables chains. The kernel releases the lock automatically on process exit.
 func acquireInstanceLock(baseDir string) (*os.File, error) {
 	lockPath := filepath.Join(baseDir, "root-tun.lock")
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, E.Cause(err, "open instance lock file")
+	}
+	info, statErr := lockFile.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
+		_ = lockFile.Close()
+		if statErr != nil {
+			return nil, E.Cause(statErr, "stat instance lock file")
+		}
+		return nil, E.New("instance lock file is not a regular file")
 	}
 	if err = unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = lockFile.Close()
@@ -85,6 +94,27 @@ func acquireInstanceLock(baseDir string) (*os.File, error) {
 	_ = lockFile.Truncate(0)
 	_, _ = lockFile.WriteString(strconv.Itoa(os.Getpid()))
 	return lockFile, nil
+}
+
+// writePIDFile writes pid without following symlinks (baseDir may be app-controlled).
+func writePIDFile(path string, pid int) error {
+	pidFile, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return err
+	}
+	defer pidFile.Close()
+	info, err := pidFile.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return E.New("pid file is not a regular file")
+	}
+	if err = pidFile.Truncate(0); err != nil {
+		return err
+	}
+	_, err = pidFile.WriteString(strconv.Itoa(pid))
+	return err
 }
 
 func runNaraboxRoot(cmd *cobra.Command) error {
@@ -122,6 +152,52 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		tempDir = os.TempDir()
 	}
 
+	// Register signals before any side effects so SIGTERM/SIGINT during startup cancels the
+	// startup context and still runs failCleanup instead of the default immediate exit.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigChan := make(chan os.Signal, 4)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	sigDone := make(chan struct{})
+	defer func() {
+		close(sigDone)
+		signal.Stop(sigChan)
+	}()
+	termChan := make(chan struct{}, 1)
+	hupChan := make(chan struct{}, 1)
+	var handlerPtr atomic.Pointer[naraboxRootHandler]
+	var startupDone atomic.Bool
+	go func() {
+		for {
+			select {
+			case sig := <-sigChan:
+				switch sig {
+				case syscall.SIGINT, syscall.SIGTERM:
+					select {
+					case termChan <- struct{}{}:
+					default:
+					}
+					cancel()
+					if h := handlerPtr.Load(); h != nil {
+						h.stopping.Store(true)
+						h.cancel()
+					}
+				case syscall.SIGHUP:
+					if !startupDone.Load() {
+						log.StdLogger().Warn("SIGHUP during startup ignored")
+						continue
+					}
+					select {
+					case hupChan <- struct{}{}:
+					default:
+					}
+				}
+			case <-sigDone:
+				return
+			}
+		}
+	}()
+
 	if err := os.MkdirAll(absBaseDir, 0o755); err != nil {
 		return E.Cause(err, "create base dir")
 	}
@@ -133,17 +209,18 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		return err
 	}
 	defer lockFile.Close()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return E.Cause(ctxErr, "startup interrupted")
+	}
 	if err := os.Chdir(absWorkingDir); err != nil {
 		return E.Cause(err, "chdir working dir")
 	}
 
-	ctx := context.Background()
 	ctx = filemanager.WithDefault(ctx, absWorkingDir, tempDir, naraboxUID, naraboxGID)
 	// Match libbox/boxdd: let daemon's deprecated.ContextWithCollector report warnings
 	// to the UI instead of fatally terminating the daemon via stderrManager.
 	// Do NOT register adapter.PlatformInterface so protocol/tun uses native Linux/Android TUN + auto_route/auto_redirect.
 	ctx = include.Context(ctx)
-	ctx, cancel := context.WithCancel(ctx)
 
 	handler := &naraboxRootHandler{
 		configPath: configPath,
@@ -154,6 +231,7 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 			rulesFile: filepath.Join(absBaseDir, "root-tun-dns.rules"),
 		},
 	}
+	handlerPtr.Store(handler)
 	startedService := daemon.NewStartedService(daemon.ServiceOptions{
 		Context:     ctx,
 		Handler:     handler,
@@ -183,7 +261,16 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 	}
 
 	if naraboxPIDFile != "" {
-		_ = os.WriteFile(naraboxPIDFile, []byte(strconv.Itoa(os.Getpid())), 0o644)
+		if pidErr := writePIDFile(naraboxPIDFile, os.Getpid()); pidErr != nil {
+			log.StdLogger().Warn("write pid file failed: ", pidErr)
+		}
+	}
+
+	startupInterrupted := func() error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return nil
 	}
 
 	configBytes, err := os.ReadFile(configPath)
@@ -191,14 +278,26 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		failCleanup()
 		return E.Cause(err, "read config")
 	}
+	if ctxErr := startupInterrupted(); ctxErr != nil {
+		failCleanup()
+		return E.Cause(ctxErr, "startup interrupted")
+	}
 	if err := startedService.StartOrReloadService(ctx, string(configBytes), nil); err != nil {
 		failCleanup()
 		return E.Cause(err, "start root tun service")
 	}
 	handler.lastGoodConfig = append([]byte(nil), configBytes...)
-	if err := handler.setupDnsHijack(configBytes); err != nil {
+	if ctxErr := startupInterrupted(); ctxErr != nil {
+		failCleanup()
+		return E.Cause(ctxErr, "startup interrupted")
+	}
+	if err := handler.setupDnsHijack(ctx, configBytes); err != nil {
 		failCleanup()
 		return E.Cause(err, "setup root dns hijack")
+	}
+	if ctxErr := startupInterrupted(); ctxErr != nil {
+		failCleanup()
+		return E.Cause(ctxErr, "startup interrupted")
 	}
 
 	sockPath := filepath.Join(absBaseDir, "command.sock")
@@ -221,7 +320,18 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 			return E.Cause(chownErr, "chown command socket")
 		}
 	}
-	_ = os.Chmod(sockPath, 0o660)
+	if err := os.Chmod(sockPath, 0o660); err != nil {
+		_ = listener.Close()
+		_ = os.Remove(sockPath)
+		failCleanup()
+		return E.Cause(err, "chmod command socket")
+	}
+	if ctxErr := startupInterrupted(); ctxErr != nil {
+		_ = listener.Close()
+		_ = os.Remove(sockPath)
+		failCleanup()
+		return E.Cause(ctxErr, "startup interrupted")
+	}
 
 	grpcServer := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(daemon.UnaryLocaleInterceptor),
@@ -275,29 +385,26 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		}
 	}
 
-	sigChan := make(chan os.Signal, 4)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigChan)
-
+	startupDone.Store(true)
 	for {
 		select {
 		case <-handler.stopChan:
 			cleanup()
 			return nil
-		case sig := <-sigChan:
-			switch sig {
-			case syscall.SIGHUP:
-				// Run reload off the signal loop so SIGTERM/SIGINT and ServiceStop stay responsive;
-				// ServiceReload serializes concurrent reloads with reloadMu.
-				go func() {
-					if reloadErr := handler.ServiceReload(ctx); reloadErr != nil {
-						log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
-					}
-				}()
-			case syscall.SIGINT, syscall.SIGTERM:
-				cleanup()
-				return nil
-			}
+		case <-termChan:
+			cleanup()
+			return nil
+		case <-ctx.Done():
+			cleanup()
+			return nil
+		case <-hupChan:
+			// Run reload off the signal loop so SIGTERM/SIGINT and ServiceStop stay responsive;
+			// ServiceReload serializes concurrent reloads with reloadMu.
+			go func() {
+				if reloadErr := handler.ServiceReload(ctx); reloadErr != nil {
+					log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
+				}
+			}()
 		}
 	}
 }

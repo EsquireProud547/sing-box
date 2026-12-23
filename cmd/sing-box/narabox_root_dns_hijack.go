@@ -36,7 +36,7 @@ type rootDnsHijack struct {
 	attempted     bool
 }
 
-func (r *rootDnsHijack) setup(configBytes []byte, appUID int) error {
+func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID int) error {
 	r.cleanup()
 
 	cfg, err := parseRootDnsConfig(configBytes)
@@ -52,6 +52,11 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) error {
 	if cfg.unsupportedFilters {
 		log.StdLogger().Warn("root dns hijack: include/exclude package, android user, mac or interface filters are not applied to dns hijack owner rules; only uid rules are exempted")
 	}
+	ctx, cancel := context.WithTimeout(parent, iptablesSetupBudget)
+	defer cancel()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return E.Cause(ctxErr, "setup dns hijack")
+	}
 
 	r.iptablesPath = resolveBinary("/system/bin/iptables", "iptables")
 	r.ip6tablesPath = resolveBinary("/system/bin/ip6tables", "ip6tables")
@@ -62,9 +67,14 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) error {
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
 		if !cfg.dns6.IsValid() && r.ip6tablesPath != "" {
-			exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, runtime.GOOS == "android")
-			if err := r.setupIPv6Block(exemptions, appUID, cfg.excludedUIDRanges); err != nil {
+			// The block branch only runs for an IPv4-only TUN, where sing-tun keeps enableIPv6=false and
+			// never enables TPROXY, so tproxy marks are disabled to match configureMarks().
+			exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, runtime.GOOS == "android", false)
+			if err := r.setupIPv6Block(ctx, exemptions, appUID, cfg.excludedUIDRanges); err != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
+				if ctx.Err() != nil {
+					return E.Cause(ctx.Err(), "setup ipv6 dns block")
+				}
 			} else {
 				r.v6BlockActive = true
 			}
@@ -89,7 +99,7 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) error {
 			r.cleanup()
 			return E.New("iptables binary not found for ipv4 dns hijack")
 		}
-		if err := r.setupIPv4(tunLink, cfg.dns4, cfg.mark, appUID, cfg.excludedUIDRanges); err != nil {
+		if err := r.setupIPv4(ctx, tunLink, cfg.dns4, cfg.mark, appUID, cfg.excludedUIDRanges); err != nil {
 			r.cleanup()
 			return E.Cause(err, "ipv4 dns hijack")
 		}
@@ -98,14 +108,20 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) error {
 
 	if r.ip6tablesPath != "" {
 		if cfg.dns6.IsValid() {
-			if err := r.setupIPv6Nat(tunLink, cfg.dns6, cfg.mark, appUID, cfg.excludedUIDRanges); err != nil {
+			if err := r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, appUID, cfg.excludedUIDRanges); err != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable: ", err)
 				r.cleanupIPv6Nat()
+				if ctx.Err() != nil {
+					return E.Cause(ctx.Err(), "setup ipv6 dns nat")
+				}
 				// Blocking ipv6 DNS only makes sense when an ipv4 DNS fallback exists.
 				if cfg.dns4.IsValid() {
 					log.StdLogger().Warn("blocking ipv6 dns to force ipv4 fallback")
-					if blockErr := r.setupIPv6Block(fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
+					if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
 						log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
+						if ctx.Err() != nil {
+							return E.Cause(ctx.Err(), "setup ipv6 dns block")
+						}
 					} else {
 						r.v6BlockActive = true
 					}
@@ -116,8 +132,11 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) error {
 				r.v6NatActive = true
 			}
 		} else {
-			if blockErr := r.setupIPv6Block(fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
+			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
+				if ctx.Err() != nil {
+					return E.Cause(ctx.Err(), "setup ipv6 dns block")
+				}
 			} else {
 				r.v6BlockActive = true
 			}
@@ -149,7 +168,7 @@ func (r *rootDnsHijack) addRouteAndRule(route *netlink.Route, rule *netlink.Rule
 	return nil
 }
 
-func (r *rootDnsHijack) setupIPv4(tunLink netlink.Link, dns4 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns4 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns4.AsSlice(), Mask: net.CIDRMask(32, 32)},
@@ -164,24 +183,27 @@ func (r *rootDnsHijack) setupIPv4(tunLink netlink.Link, dns4 netip.Addr, mark ui
 		return E.Cause(err, "add ipv4 dns route/rule")
 	}
 
-	_ = runIptables(r.iptablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain)
-	if err := runIptables(r.iptablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain); err != nil {
+	_ = runIptablesContext(ctx, iptablesCommandTimeout, r.iptablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain)
+	if err := runIptablesContext(ctx, iptablesCommandTimeout, r.iptablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain); err != nil {
 		return err
 	}
 	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 	steps := [][]string{
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "127.0.0.0/8", "-j", "RETURN"},
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "169.254.0.0/16", "-j", "RETURN"},
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "224.0.0.0/4", "-j", "RETURN"},
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "255.255.255.255", "-j", "RETURN"},
 	}
 	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, excludedRanges)
 	target := net.JoinHostPort(dns4.String(), "53")
 	steps = append(steps,
-		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
-		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
+		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
+		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
 		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-j", naraboxDnsOutChain},
 	)
 	for _, args := range steps {
-		if err := runIptables(r.iptablesPath, args...); err != nil {
+		if err := runIptablesContext(ctx, iptablesCommandTimeout, r.iptablesPath, args...); err != nil {
 			deleteChainFully(r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
 			return err
 		}
@@ -189,7 +211,7 @@ func (r *rootDnsHijack) setupIPv4(tunLink netlink.Link, dns4 netip.Addr, mark ui
 	return nil
 }
 
-func (r *rootDnsHijack) setupIPv6Nat(tunLink netlink.Link, dns6 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns6.AsSlice(), Mask: net.CIDRMask(128, 128)},
@@ -204,24 +226,26 @@ func (r *rootDnsHijack) setupIPv6Nat(tunLink netlink.Link, dns6 netip.Addr, mark
 		return E.Cause(err, "add ipv6 dns route/rule")
 	}
 
-	_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain)
-	if err := runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain); err != nil {
+	_ = runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain)
+	if err := runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain); err != nil {
 		return err
 	}
 	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 	steps := [][]string{
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "::1/128", "-j", "RETURN"},
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "fe80::/10", "-j", "RETURN"},
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "ff00::/8", "-j", "RETURN"},
 	}
 	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, excludedRanges)
 	target := net.JoinHostPort(dns6.String(), "53")
 	steps = append(steps,
-		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
-		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
+		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
+		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
 		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-j", naraboxDnsOutChain},
 	)
 	for _, args := range steps {
-		if err := runIptables(r.ip6tablesPath, args...); err != nil {
+		if err := runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, args...); err != nil {
 			deleteChainFully(r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
 			return err
 		}
@@ -229,9 +253,9 @@ func (r *rootDnsHijack) setupIPv6Nat(tunLink netlink.Link, dns6 netip.Addr, mark
 	return nil
 }
 
-func (r *rootDnsHijack) setupIPv6Block(exemptions []markExemption, appUID int, excludedRanges []ranges.Range[uint32]) error {
-	_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "filter", "-N", naraboxDnsV6BlockChain)
-	if err := runIptables(r.ip6tablesPath, "-w", "2", "-t", "filter", "-F", naraboxDnsV6BlockChain); err != nil {
+func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, excludedRanges []ranges.Range[uint32]) error {
+	_ = runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, "-w", "2", "-t", "filter", "-N", naraboxDnsV6BlockChain)
+	if err := runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, "-w", "2", "-t", "filter", "-F", naraboxDnsV6BlockChain); err != nil {
 		return err
 	}
 	steps := [][]string{}
@@ -242,18 +266,21 @@ func (r *rootDnsHijack) setupIPv6Block(exemptions []markExemption, appUID int, e
 	steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "::1/128", "-j", "RETURN"})
 	steps = appendOwnerExcludeSteps(steps, "filter", naraboxDnsV6BlockChain, appUID, excludedRanges)
 	steps = append(steps,
-		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-p", "udp", "--dport", "53", "-j", "REJECT"},
-		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "REJECT"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
 		[]string{"-w", "2", "-t", "filter", "-I", "OUTPUT", "1", "-j", naraboxDnsV6BlockChain},
 	)
 	for _, args := range steps {
-		if err := runIptables(r.ip6tablesPath, args...); err != nil {
+		if err := runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, args...); err != nil {
 			deleteChainFully(r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain)
 			return err
 		}
 	}
 	return nil
 }
+
+// iptablesSetupBudget bounds the total time spent installing one DNS hijack configuration.
+var iptablesSetupBudget = 8 * time.Second
 
 // iptablesCleanupBudget bounds the total time spent tearing down chains (including hung
 // iptables binaries or held xtables locks); overridable in tests.
@@ -359,8 +386,13 @@ func (r *rootDnsHijack) saveRulesFile() {
 		return
 	}
 	tmp := r.rulesFile + ".tmp"
-	if err := os.WriteFile(tmp, []byte(sb.String()), 0o644); err == nil {
-		_ = os.Rename(tmp, r.rulesFile)
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0o644); err != nil {
+		log.StdLogger().Warn("root dns hijack: write rules file failed: ", err)
+		return
+	}
+	if err := os.Rename(tmp, r.rulesFile); err != nil {
+		log.StdLogger().Warn("root dns hijack: rename rules file failed: ", err)
+		_ = os.Remove(tmp)
 	}
 }
 
@@ -410,7 +442,7 @@ func flushAndroidDnsCache() {
 	if ndc == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = exec.CommandContext(ctx, ndc, "resolver", "flushdefaultif").Run()
 }

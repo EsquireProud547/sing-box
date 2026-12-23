@@ -27,11 +27,11 @@ type naraboxRootHandler struct {
 	dnsHijack      rootDnsHijack
 }
 
-func (h *naraboxRootHandler) setupDnsHijack(configBytes []byte) error {
+func (h *naraboxRootHandler) setupDnsHijack(ctx context.Context, configBytes []byte) error {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
 	h.dnsHijack.attempted = true
-	return h.dnsHijack.setup(configBytes, naraboxUID)
+	return h.dnsHijack.setup(ctx, configBytes, naraboxUID)
 }
 
 func (h *naraboxRootHandler) cleanupDnsHijack() {
@@ -63,48 +63,70 @@ func (h *naraboxRootHandler) ServiceStop() error {
 func (h *naraboxRootHandler) closeServices() {
 	// CloseService is internally serialized and idempotent; do not guard with sync.Once
 	// because a failed reload rollback can close the service while the daemon keeps running.
+	if h.startedService == nil {
+		return
+	}
 	_ = h.startedService.CloseService()
 }
 
-// applyConfigLocked applies newContent and rolls back to lastGoodConfig on failure.
-// Caller must hold reloadMu.
-func (h *naraboxRootHandler) applyConfigLocked(newContent []byte) error {
+// applyConfigLocked applies newContent and rolls back to lastGoodConfig on failure or
+// cancellation (e.g. gRPC timeout). Caller must hold reloadMu.
+func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent []byte) error {
 	h.cleanupDnsHijack()
-	err := h.startedService.StartOrReloadService(h.ctx, string(newContent), nil)
-	if err != nil {
-		_ = h.rollbackConfigLocked("reload failed")
-		flushAndroidDnsCache()
-		return err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return E.Cause(ctxErr, "reload canceled before apply")
 	}
-	if hijackErr := h.setupDnsHijack(newContent); hijackErr != nil {
+	err := h.startedService.StartOrReloadService(ctx, string(newContent), nil)
+	if err != nil {
+		return h.reportReloadFailure(err, "reload failed", "start new configuration")
+	}
+	if hijackErr := h.setupDnsHijack(ctx, newContent); hijackErr != nil {
 		log.StdLogger().Error(E.Cause(hijackErr, "setup dns hijack after reload"))
-		if rbErr := h.rollbackConfigLocked("dns hijack failed"); rbErr == nil {
-			flushAndroidDnsCache()
-			return E.Cause(hijackErr, "setup dns hijack (rolled back)")
-		}
-		flushAndroidDnsCache()
-		return E.Cause(hijackErr, "setup dns hijack (rollback also failed)")
+		return h.reportReloadFailure(hijackErr, "dns hijack failed", "setup dns hijack")
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// The caller gave up (e.g. client timeout): restore the previous working configuration
+		// so the running config does not diverge from what the caller believes is active.
+		return h.reportReloadFailure(ctxErr, "reload canceled", "reload canceled")
 	}
 	h.lastGoodConfig = append(h.lastGoodConfig[:0], newContent...)
 	return nil
 }
 
-func (h *naraboxRootHandler) rollbackConfigLocked(reason string) error {
+// reportReloadFailure rolls back after a failed/canceled reload and returns an error that
+// distinguishes service rollback failure from a service rollback that lost DNS hijack.
+func (h *naraboxRootHandler) reportReloadFailure(cause error, reason, stage string) error {
+	// Roll back with the daemon lifetime context: the request ctx may already be canceled.
+	serviceErr, hijackErr := h.rollbackConfigLocked(reason)
+	flushAndroidDnsCache()
+	switch {
+	case serviceErr != nil:
+		return E.Cause(cause, stage, ", rollback failed: ", serviceErr)
+	case hijackErr != nil:
+		return E.Cause(cause, stage, ", service rolled back but dns hijack restore failed: ", hijackErr)
+	default:
+		return E.Cause(cause, stage, " (rolled back)")
+	}
+}
+
+// rollbackConfigLocked restores lastGoodConfig. It separates a failed service rollback from
+// a service rollback whose DNS hijack restore failed; the caller decides how to report both.
+func (h *naraboxRootHandler) rollbackConfigLocked(reason string) (serviceErr error, hijackErr error) {
 	if len(h.lastGoodConfig) == 0 {
 		h.closeServices()
-		return E.New("no working configuration recorded for rollback")
+		return E.New("no working configuration recorded for rollback"), nil
 	}
 	log.StdLogger().Warn(reason, ", rolling back to last working configuration")
 	if rbErr := h.startedService.StartOrReloadService(h.ctx, string(h.lastGoodConfig), nil); rbErr != nil {
 		log.StdLogger().Error(E.Cause(rbErr, "rollback root tun service failed"))
 		h.closeServices()
-		return rbErr
+		return rbErr, nil
 	}
-	if hijackErr := h.setupDnsHijack(h.lastGoodConfig); hijackErr != nil {
+	if hijackErr := h.setupDnsHijack(h.ctx, h.lastGoodConfig); hijackErr != nil {
 		log.StdLogger().Error(E.Cause(hijackErr, "restore dns hijack on rollback failed"))
-		return hijackErr
+		return nil, hijackErr
 	}
-	return nil
+	return nil, nil
 }
 
 func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
@@ -117,7 +139,7 @@ func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
 	if err != nil {
 		return E.Cause(err, "read config for reload")
 	}
-	return h.applyConfigLocked(content)
+	return h.applyConfigLocked(ctx, content)
 }
 
 func (h *naraboxRootHandler) SystemProxyStatus() (*daemon.SystemProxyStatus, error) {

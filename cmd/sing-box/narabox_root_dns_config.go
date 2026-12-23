@@ -317,7 +317,7 @@ func autoRedirectTunFlowMark(inputMark, outputMark uint32) uint32 {
 // autoRedirectIPv6BlockMarksForOS mirrors sing-tun's configureMarks + packetMarkMask so the
 // filter OUTPUT chain exempts every mark sing-tun's redirect layer can set on outbound packets
 // (input/output/reset/tproxy) and only catches unmarked packets that escaped NFQUEUE.
-func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool) ([]markExemption, uint32) {
+func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableTProxy bool) ([]markExemption, uint32) {
 	inputMark := cfg.autoRedirectInputMark
 	outputMark := cfg.autoRedirectOutputMark
 	resetMark := cfg.autoRedirectResetMark
@@ -326,22 +326,24 @@ func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool) ([]mark
 	var tproxyMark uint32
 	if isAndroid {
 		androidMarkMask := inputMark | outputMark | resetMark
-		freeBits := ^uint32(androidReservedMarkMask)
-		for bit := uint32(1); bit != 0; bit <<= 1 {
-			if freeBits&bit != 0 && androidMarkMask&bit == 0 {
-				tproxyMark = bit
-				break
-			}
-		}
-		if tproxyMark == 0 {
-			for candidate := freeBits; candidate != 0; candidate = (candidate - 1) & freeBits {
-				if candidate != inputMark && candidate != outputMark && candidate != resetMark && candidate != tunFlowMark {
-					tproxyMark = candidate
+		if enableTProxy {
+			freeBits := ^uint32(androidReservedMarkMask)
+			for bit := uint32(1); bit != 0; bit <<= 1 {
+				if freeBits&bit != 0 && androidMarkMask&bit == 0 {
+					tproxyMark = bit
 					break
 				}
 			}
+			if tproxyMark == 0 {
+				for candidate := freeBits; candidate != 0; candidate = (candidate - 1) & freeBits {
+					if candidate != inputMark && candidate != outputMark && candidate != resetMark && candidate != tunFlowMark {
+						tproxyMark = candidate
+						break
+					}
+				}
+			}
+			androidMarkMask |= tproxyMark
 		}
-		androidMarkMask |= tproxyMark
 		exemptions := []markExemption{
 			{value: inputMark, mask: androidMarkMask},
 			{value: outputMark, mask: androidMarkMask},
@@ -353,30 +355,32 @@ func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool) ([]mark
 		return exemptions, tproxyMark
 	}
 	outputMarkMask := autoRedirectOutputMarkMask(inputMark, outputMark, resetMark)
-	valid := func(candidate uint32) bool {
-		return candidate != 0 &&
-			candidate != inputMark &&
-			candidate != outputMark &&
-			candidate != resetMark &&
-			candidate != tunFlowMark &&
-			candidate&outputMarkMask != outputMark
-	}
-	for bit := uint32(1); bit != 0 && tproxyMark == 0; bit <<= 1 {
-		if ctMarkMask&bit == 0 {
-			continue
+	if enableTProxy {
+		valid := func(candidate uint32) bool {
+			return candidate != 0 &&
+				candidate != inputMark &&
+				candidate != outputMark &&
+				candidate != resetMark &&
+				candidate != tunFlowMark &&
+				candidate&outputMarkMask != outputMark
 		}
-		if valid(bit) {
-			tproxyMark = bit
-		} else if valid(ctMarkMask &^ bit) {
-			tproxyMark = ctMarkMask &^ bit
-		}
-	}
-	if tproxyMark == 0 {
-		for bit := uint32(1); bit != 0; bit <<= 1 {
-			if ctMarkMask&bit == 0 && valid(bit) {
+		for bit := uint32(1); bit != 0 && tproxyMark == 0; bit <<= 1 {
+			if ctMarkMask&bit == 0 {
+				continue
+			}
+			if valid(bit) {
 				tproxyMark = bit
-				ctMarkMask |= bit
-				break
+			} else if valid(ctMarkMask &^ bit) {
+				tproxyMark = ctMarkMask &^ bit
+			}
+		}
+		if tproxyMark == 0 {
+			for bit := uint32(1); bit != 0; bit <<= 1 {
+				if ctMarkMask&bit == 0 && valid(bit) {
+					tproxyMark = bit
+					ctMarkMask |= bit
+					break
+				}
 			}
 		}
 	}

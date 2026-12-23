@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,70 @@ func TestAcquireInstanceLockRejectsSecondInstance(t *testing.T) {
 	third, err := acquireInstanceLock(dir)
 	require.NoError(t, err)
 	require.NoError(t, third.Close())
+}
+
+func TestAcquireInstanceLockRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
+	require.NoError(t, os.Symlink(target, filepath.Join(dir, "root-tun.lock")))
+	lock, err := acquireInstanceLock(dir)
+	require.Error(t, err)
+	require.Nil(t, lock)
+	data, readErr := os.ReadFile(target)
+	require.NoError(t, readErr)
+	require.Equal(t, "keep", string(data))
+}
+
+func TestWritePIDFileRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
+	link := filepath.Join(dir, "pid")
+	require.NoError(t, os.Symlink(target, link))
+	require.Error(t, writePIDFile(link, 123))
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(data))
+
+	pidPath := filepath.Join(dir, "pid2")
+	require.NoError(t, writePIDFile(pidPath, 123))
+	data, err = os.ReadFile(pidPath)
+	require.NoError(t, err)
+	require.Equal(t, "123", string(data))
+}
+
+func TestDeleteChainFullyStopsAfterJumpRemoval(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-iptables-repeat")
+	body := `#!/bin/sh
+dir="<DIR>"
+echo "$*" >> "$dir/log"
+is_delete=0
+for a in "$@"; do
+  if [ "$a" = "-D" ]; then is_delete=1; fi
+done
+if [ "$is_delete" = "1" ]; then
+  n=$(cat "$dir/count" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" > "$dir/count"
+  if [ "$n" -le 3 ]; then exit 0; fi
+  exit 1
+fi
+exit 0
+`
+	require.NoError(t, os.WriteFile(script, []byte(strings.ReplaceAll(body, "<DIR>", dir)), 0o755))
+	deleteChainFully(script, "nat", "OUTPUT", "narabox-dns-out")
+	countData, err := os.ReadFile(filepath.Join(dir, "count"))
+	require.NoError(t, err)
+	require.Equal(t, "4", strings.TrimSpace(string(countData)))
+	logData, err := os.ReadFile(filepath.Join(dir, "log"))
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(logData)), "\n")
+	require.Len(t, lines, 6)
+	require.Contains(t, lines[3], "-D OUTPUT -j narabox-dns-out")
+	require.Contains(t, lines[4], "-F narabox-dns-out")
+	require.Contains(t, lines[5], "-X narabox-dns-out")
 }
 
 func TestDeleteChainFullyBoundedByCleanupBudget(t *testing.T) {
