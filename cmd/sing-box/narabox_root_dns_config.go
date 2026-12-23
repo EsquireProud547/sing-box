@@ -42,6 +42,8 @@ type rootDnsConfig struct {
 	dns4                   netip.Addr
 	dns6                   netip.Addr
 	excludedUIDRanges      []ranges.Range[uint32]
+	hijackTunCount         int
+	unsupportedFilters     bool
 }
 
 func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
@@ -65,6 +67,13 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 			IncludeUIDRange        badoption.Listable[string] `json:"include_uid_range"`
 			ExcludeUID             badoption.Listable[uint32] `json:"exclude_uid"`
 			ExcludeUIDRange        badoption.Listable[string] `json:"exclude_uid_range"`
+			IncludeAndroidUser     badoption.Listable[int]    `json:"include_android_user"`
+			IncludePackage         badoption.Listable[string] `json:"include_package"`
+			ExcludePackage         badoption.Listable[string] `json:"exclude_package"`
+			IncludeMACAddress      badoption.Listable[string] `json:"include_mac_address"`
+			ExcludeMACAddress      badoption.Listable[string] `json:"exclude_mac_address"`
+			IncludeInterface       badoption.Listable[string] `json:"include_interface"`
+			ExcludeInterface       badoption.Listable[string] `json:"exclude_interface"`
 			IPRoute2TableIndex     int                        `json:"iproute2_table_index"`
 			IPRoute2RuleIndex      int                        `json:"iproute2_rule_index"`
 		} `json:"inbounds"`
@@ -76,6 +85,8 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 		return nil, err
 	}
 	defaultInputMark, defaultOutputMark, defaultResetMark := defaultAutoRedirectMarksForOS(isAndroid)
+	var result *rootDnsConfig
+	hijackTunCount := 0
 	for _, inb := range raw.Inbounds {
 		if inb.Type != "tun" {
 			continue
@@ -84,6 +95,10 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 		tunOpts := tun.Options{DNSMode: inb.DNSMode, AutoRoute: autoRoute}
 		dnsMode := tunOpts.DNSModeOrDefault()
 		if dnsMode != tun.DNSModeHijack {
+			continue
+		}
+		hijackTunCount++
+		if result != nil {
 			continue
 		}
 		var inet4Prefixes, inet6Prefixes []netip.Prefix
@@ -148,7 +163,7 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 		}
 		excludedRanges := uidTunOpts.ExcludedRanges()
 
-		return &rootDnsConfig{
+		result = &rootDnsConfig{
 			ifaceName:              inb.InterfaceName,
 			autoRedirect:           inb.AutoRedirect,
 			autoRedirectInputMark:  parseAutoRedirectMarkForOS(inb.AutoRedirectInputMark, defaultInputMark, isAndroid),
@@ -162,9 +177,16 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 			dns4:                   dns4,
 			dns6:                   dns6,
 			excludedUIDRanges:      excludedRanges,
-		}, nil
+			unsupportedFilters: len(inb.IncludeAndroidUser) > 0 ||
+				len(inb.IncludePackage) > 0 || len(inb.ExcludePackage) > 0 ||
+				len(inb.IncludeMACAddress) > 0 || len(inb.ExcludeMACAddress) > 0 ||
+				len(inb.IncludeInterface) > 0 || len(inb.ExcludeInterface) > 0,
+		}
 	}
-	return nil, nil
+	if result != nil {
+		result.hijackTunCount = hijackTunCount
+	}
+	return result, nil
 }
 
 func firstPrefixAddr(prefixes []netip.Prefix) netip.Addr {
@@ -263,17 +285,47 @@ func findTunLink(ifaceName string, tunAddr4, tunAddr6 netip.Addr) (netlink.Link,
 	return nil, E.New("tun interface not found")
 }
 
-// autoRedirectIPv6BlockMarkMask computes the sing-tun packet mark mask and tproxy mark
-// so our filter OUTPUT chain can exempt TUN-handled/bypassed packets and only catch
-// unmarked packets that escaped NFQUEUE (e.g. --queue-bypass).
-func autoRedirectIPv6BlockMarkMaskForOS(cfg *rootDnsConfig, isAndroid bool) (uint32, uint32) {
-	inMark := cfg.autoRedirectInputMark
-	outMark := cfg.autoRedirectOutputMark
+// markExemption is one iptables "-m mark --mark value/mask -j RETURN" exemption.
+type markExemption struct {
+	value uint32
+	mask  uint32
+}
+
+// autoRedirectOutputMarkMask mirrors sing-tun's autoRedirectOutputMarkMask.
+func autoRedirectOutputMarkMask(inputMark, outputMark, resetMark uint32) uint32 {
+	mask := outputMark
+	for _, other := range []uint32{inputMark, resetMark} {
+		if other&mask == outputMark {
+			diff := other ^ outputMark
+			mask |= diff & -diff
+		}
+	}
+	return mask
+}
+
+func autoRedirectTunFlowMark(inputMark, outputMark uint32) uint32 {
+	ctMarkMask := inputMark | outputMark
+	switch ctMarkMask {
+	case inputMark:
+		return ctMarkMask &^ outputMark
+	case outputMark:
+		return ctMarkMask &^ inputMark
+	}
+	return ctMarkMask
+}
+
+// autoRedirectIPv6BlockMarksForOS mirrors sing-tun's configureMarks + packetMarkMask so the
+// filter OUTPUT chain exempts every mark sing-tun's redirect layer can set on outbound packets
+// (input/output/reset/tproxy) and only catches unmarked packets that escaped NFQUEUE.
+func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool) ([]markExemption, uint32) {
+	inputMark := cfg.autoRedirectInputMark
+	outputMark := cfg.autoRedirectOutputMark
 	resetMark := cfg.autoRedirectResetMark
-	markMask := inMark | outMark | resetMark
+	ctMarkMask := inputMark | outputMark
+	tunFlowMark := autoRedirectTunFlowMark(inputMark, outputMark)
 	var tproxyMark uint32
 	if isAndroid {
-		androidMarkMask := markMask
+		androidMarkMask := inputMark | outputMark | resetMark
 		freeBits := ^uint32(androidReservedMarkMask)
 		for bit := uint32(1); bit != 0; bit <<= 1 {
 			if freeBits&bit != 0 && androidMarkMask&bit == 0 {
@@ -281,9 +333,68 @@ func autoRedirectIPv6BlockMarkMaskForOS(cfg *rootDnsConfig, isAndroid bool) (uin
 				break
 			}
 		}
-		markMask |= tproxyMark
+		if tproxyMark == 0 {
+			for candidate := freeBits; candidate != 0; candidate = (candidate - 1) & freeBits {
+				if candidate != inputMark && candidate != outputMark && candidate != resetMark && candidate != tunFlowMark {
+					tproxyMark = candidate
+					break
+				}
+			}
+		}
+		androidMarkMask |= tproxyMark
+		exemptions := []markExemption{
+			{value: inputMark, mask: androidMarkMask},
+			{value: outputMark, mask: androidMarkMask},
+			{value: resetMark, mask: androidMarkMask},
+		}
+		if tproxyMark != 0 {
+			exemptions = append(exemptions, markExemption{value: tproxyMark, mask: androidMarkMask})
+		}
+		return exemptions, tproxyMark
 	}
-	return markMask, tproxyMark
+	outputMarkMask := autoRedirectOutputMarkMask(inputMark, outputMark, resetMark)
+	valid := func(candidate uint32) bool {
+		return candidate != 0 &&
+			candidate != inputMark &&
+			candidate != outputMark &&
+			candidate != resetMark &&
+			candidate != tunFlowMark &&
+			candidate&outputMarkMask != outputMark
+	}
+	for bit := uint32(1); bit != 0 && tproxyMark == 0; bit <<= 1 {
+		if ctMarkMask&bit == 0 {
+			continue
+		}
+		if valid(bit) {
+			tproxyMark = bit
+		} else if valid(ctMarkMask &^ bit) {
+			tproxyMark = ctMarkMask &^ bit
+		}
+	}
+	if tproxyMark == 0 {
+		for bit := uint32(1); bit != 0; bit <<= 1 {
+			if ctMarkMask&bit == 0 && valid(bit) {
+				tproxyMark = bit
+				ctMarkMask |= bit
+				break
+			}
+		}
+	}
+	packetMarkMask := func(mark uint32) uint32 {
+		if mark == outputMark {
+			return outputMarkMask
+		}
+		return ^uint32(0)
+	}
+	exemptions := []markExemption{
+		{value: inputMark, mask: packetMarkMask(inputMark)},
+		{value: outputMark, mask: packetMarkMask(outputMark)},
+		{value: resetMark, mask: packetMarkMask(resetMark)},
+	}
+	if tproxyMark != 0 {
+		exemptions = append(exemptions, markExemption{value: tproxyMark, mask: packetMarkMask(tproxyMark)})
+	}
+	return exemptions, tproxyMark
 }
 
 func uidRangeString(r ranges.Range[uint32]) string {

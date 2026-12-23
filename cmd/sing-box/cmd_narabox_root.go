@@ -69,6 +69,24 @@ func init() {
 	mainCommand.AddCommand(commandNaraboxRoot)
 }
 
+// acquireInstanceLock takes an exclusive advisory lock in baseDir so a second narabox-root
+// instance cannot unlink the live socket, overwrite the PID file, or fight over shared
+// narabox-* iptables chains. The kernel releases the lock automatically on process exit.
+func acquireInstanceLock(baseDir string) (*os.File, error) {
+	lockPath := filepath.Join(baseDir, "root-tun.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, E.Cause(err, "open instance lock file")
+	}
+	if err = unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		return nil, E.Cause(err, "another narabox-root instance is already running")
+	}
+	_ = lockFile.Truncate(0)
+	_, _ = lockFile.WriteString(strconv.Itoa(os.Getpid()))
+	return lockFile, nil
+}
+
 func runNaraboxRoot(cmd *cobra.Command) error {
 	configPath := naraboxConfigFile
 	explicitFlag := naraboxConfigFile != "" || cmd.Flags().Changed("config-file")
@@ -110,6 +128,11 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 	if err := os.MkdirAll(absWorkingDir, 0o755); err != nil {
 		return E.Cause(err, "create working dir")
 	}
+	lockFile, err := acquireInstanceLock(absBaseDir)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
 	if err := os.Chdir(absWorkingDir); err != nil {
 		return E.Cause(err, "chdir working dir")
 	}
@@ -154,6 +177,9 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		startedService.Close()
 		flushAndroidDnsCache()
 		cleanupPIDFile()
+		if naraboxUID >= 0 || naraboxGID >= 0 {
+			chownRecursive(absWorkingDir, naraboxUID, naraboxGID)
+		}
 	}
 
 	if naraboxPIDFile != "" {
@@ -187,7 +213,7 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		failCleanup()
 		return E.Cause(err, "listen command socket")
 	}
-	if naraboxUID >= 0 && naraboxGID >= 0 {
+	if naraboxUID >= 0 || naraboxGID >= 0 {
 		if chownErr := os.Chown(sockPath, naraboxUID, naraboxGID); chownErr != nil {
 			_ = listener.Close()
 			_ = os.Remove(sockPath)
@@ -222,8 +248,9 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 
 	cleanup := func() {
 		handler.stopping.Store(true)
-		handler.reloadMu.Lock()
+		// Cancel before waiting for reloadMu so an in-flight reload aborts promptly.
 		handler.cancel()
+		handler.reloadMu.Lock()
 		handler.cleanupDnsHijack()
 		handler.closeServices()
 		startedService.Close()
@@ -243,7 +270,7 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		flushAndroidDnsCache()
 		_ = os.Remove(sockPath)
 		cleanupPIDFile()
-		if naraboxUID >= 0 && naraboxGID >= 0 {
+		if naraboxUID >= 0 || naraboxGID >= 0 {
 			chownRecursive(absWorkingDir, naraboxUID, naraboxGID)
 		}
 	}
@@ -260,9 +287,13 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		case sig := <-sigChan:
 			switch sig {
 			case syscall.SIGHUP:
-				if reloadErr := handler.ServiceReload(ctx); reloadErr != nil {
-					log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
-				}
+				// Run reload off the signal loop so SIGTERM/SIGINT and ServiceStop stay responsive;
+				// ServiceReload serializes concurrent reloads with reloadMu.
+				go func() {
+					if reloadErr := handler.ServiceReload(ctx); reloadErr != nil {
+						log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
+					}
+				}()
 			case syscall.SIGINT, syscall.SIGTERM:
 				cleanup()
 				return nil

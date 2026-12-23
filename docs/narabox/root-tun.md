@@ -34,11 +34,13 @@ libboxcore.so narabox-root \
 
 守护进程在 `<base-dir>/command.sock` 监听 Unix Domain Socket：
 
-- 权限：`umask(0o077)` 创建，随后 `chown <uid>:<gid>` 并 `chmod 0660`，只允许 root 和 App 自己访问。
+- 单实例保护：在 `<base-dir>/root-tun.lock` 上持有 `flock(LOCK_EX|LOCK_NB)` 独占锁（进程退出自动释放，锁文件本身保留）。第二个实例启动会直接以 `another narabox-root instance is already running` 失败退出，不会 unlink 已运行实例的 socket、覆盖 PID 文件或争抢同名 iptables 链。
+- 权限：`umask(0o077)` 创建，随后 `chown <uid>:<gid>`（`--uid`/`--gid` 任一传入即可，未传的一方保持原属主）并 `chmod 0660`，只允许 root 和 App 自己访问。
 - 协议：gRPC，注册了两个上游服务外加标准健康检查：
-  - `daemon.StartedService`：查询状态、连接列表、日志流、`ServiceReload` 等（与 libbox 客户端同一套接口）。
-  - `daemon.ManagedService`：托管服务接口。
+  - `daemon.StartedService`：查询状态、连接列表、日志流等（与 libbox 客户端同一套接口；不包含重载/停止方法）。
+  - `daemon.ManagedService`：`ReloadService` / `StopService` 等托管服务接口。
   - `grpc_health_v1.Health`：`StartedService` 和 `ManagedService` 均报告 `SERVING`。
+- 客户端连接约定：Android 侧 libbox 的命令客户端默认拨 `<basePath>/command.sock`（`basePath` 为 `filesDir`），与 root 专用的 `<filesDir>/root-tun/command.sock` 不同。Root TUN 运行期间由 `RootDaemonController` 调用 Go 侧新增的 `libbox.SetCommandSocketPath`（实现在 `experimental/libbox/command_socket_override.go`）把客户端拨号路径切到 root socket；退出/停止时传空字符串恢复默认。
 
 **与 Android 客户端的握手方式**：Android 端没有走复杂协议去发现进程，而是轮询等待 `command.sock` 出现并检查 `/proc/<pid>/cmdline` 包含 `narabox-root`；若进程提前退出，会读取 stderr 日志尾部（`root-stderr.log` / 重定向输出）并抛错清理。
 
@@ -48,17 +50,18 @@ libboxcore.so narabox-root \
 
 | 方式 | 行为 |
 | --- | --- |
-| 信号 `SIGHUP` | 同步调用 `ServiceReload(ctx)`，从 `--config-file` 重新读取配置 |
-| gRPC `ServiceReload` / `ManagedService` 重载 | 重新读取 `configPath` 并应用 |
-| 信号 `SIGINT` / `SIGTERM` | 走 `cleanup()` 完整退出：停 TUN/核心 → 清理 iptables → 优雅停 gRPC（超时 1 秒强停）→ 刷 DNS 缓存 → 删 socket/PID → `chown` 工作目录 |
-| gRPC `ServiceStop` / App 触发停止 | 关闭 `stopChan`（`sync.Once` 保护），触发与 SIGTERM 相同的 `cleanup()` 流程 |
+| 信号 `SIGHUP` | 在独立 goroutine 中调用 `ServiceReload(ctx)`（不阻塞信号循环，SIGTERM/ServiceStop 仍能及时响应；多次 SIGHUP 由 `reloadMu` 串行化），从 `--config-file` 重新读取配置 |
+| gRPC `ManagedService.ReloadService` | 重新读取 `configPath` 并应用 |
+| 信号 `SIGINT` / `SIGTERM` | 走 `cleanup()` 完整退出：置 `stopping` 并 cancel 上下文以打断在途重载 → 停 TUN/核心 → 清理 iptables → 优雅停 gRPC（超时 1 秒强停）→ 刷 DNS 缓存 → 删 socket/PID → `chown` 工作目录 |
+| gRPC `ServiceStop` / App 触发停止 | 置 `stopping`、cancel 上下文并关闭 `stopChan`（`sync.Once` 保护），触发与 SIGTERM 相同的 `cleanup()` 流程 |
 
 **配置回滚机制（`applyConfigLocked`）**：
 
 1. 每次 reload 由 `reloadMu` 串行化，停止中（`stopping.Load()`）直接拒绝。
 2. 应用新配置前先清理当前 DNS 劫持规则，调用 `StartOrReloadService` 启动/重载核心，再按新配置重建 DNS 劫持。
-3. 如果核心启动失败或 DNS 劫持建立失败，会自动回滚到内存中的 `lastGoodConfig`（上一次确认可用的配置，初次启动成功后写入）。
+3. 如果核心启动失败或 DNS 劫持建立失败，会自动回滚到内存中的 `lastGoodConfig`（上一次确认可用的配置，初次启动成功后写入）；没有 `lastGoodConfig` 可用时关闭服务并返回错误，不会谎报“已回滚”。
 4. 回滚也失败时才关闭核心服务；**因此 `CloseService()` 不能用 `sync.Once` 包住**（它自身幂等，但一次失败的 rollback 关闭后 daemon 可能还要继续跑）。
+5. 启动失败路径（`failCleanup`）与正常退出一样会在 `--uid`/`--gid` 已传时对 `working-dir` 递归 `chown`（跳过符号链接），避免 root 新建的缓存文件留给非 root 的 VPN/NORMAL 模式；未尝试过 DNS 劫持时不会额外拉起 iptables。
 
 **废弃配置项不会导致 fatal 退出**：`narabox-root` 启动时故意**不注册 `adapter.PlatformInterface`**，与 libbox/boxdd 对齐，让 `daemon` 的 deprecated collector 把废弃字段警告汇报给 UI，而不是像普通 CLI 那样通过 stderrManager 直接 `fatal` 退出。修改这块逻辑时不要把 `adapter.PlatformInterface` 加回去（否则 TUN 会走平台接口分支，而不是原生 Linux/Android `auto_route`/`auto_redirect`）。
 
@@ -73,8 +76,8 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
   - 自动排除 `exclude_uid` / `exclude_uid_range` 与自身 App UID，避免代理循环。
 - **iptables 链**：
   - `narabox-dns-out`：IPv4/通用 DNS 输出重定向链。
-  - `narabox-dns-v6blk`：IPv6 DNS 阻断链（用于未走 NAT 的 IPv6 侧防泄漏/策略阻断）。
-  - 程序通过 `runIptablesContext`（基于 `exec.CommandContext`）调用外部 `iptables`/`ip6tables`，单次调用带 **15 秒超时**（`iptablesCommandTimeout`）及 **1 秒 `WaitDelay`**（防止包装脚本留下子进程占用输出管道导致无限挂起），避免外部命令卡死拖住 `reloadMu` 或退出清理；`ndc` 刷新 DNS 缓存也带 5 秒超时。删除链时做有界重试（最多 `32` 轮，`maxChainDeletePasses`），防止子规则占用导致删链失败后又清不干净。
+  - `narabox-dns-v6blk`：IPv6 DNS 阻断链（用于未走 NAT 的 IPv6 侧防泄漏/策略阻断）。mark 豁免与上游 `sing-tun` 的 `configureMarks`/`packetMarkMask` 对齐：Android 使用 `input|output|reset|tproxy` 掩码，非 Android 使用 output 专用掩码与全掩码。仅当存在可用 IPv4 DNS（`dns4`）时才在 IPv6 NAT 失败后回退到阻断，避免 IPv6-only TUN 被断 DNS；`ip6tables` 缺失或存在多个 tun hijack inbound、使用包名/MAC/接口过滤时会打 Warn 日志（这些过滤不会体现在 owner 豁免规则中）。
+  - 程序通过 `runIptablesContext`（基于 `exec.CommandContext`）调用外部 `iptables`/`ip6tables`，单次调用带 **15 秒超时**（`iptablesCommandTimeout`）及 **1 秒 `WaitDelay`**（防止包装脚本留下子进程占用输出管道导致无限挂起）；删链/清理额外受整体预算 **`iptablesCleanupBudget = 5s`** 约束（`cleanup()` 内三条链共享同一 deadline，防止 iptables 卡死拖住 `reloadMu` 或退出清理）；`ndc` 刷新 DNS 缓存带 5 秒超时。删除链时做有界重试（最多 `32` 轮，`maxChainDeletePasses`）。Android 侧 `stopInternal` 等待 `SIGTERM` 的时间已放宽到 6 秒以覆盖该清理预算。
 - **残留记录与清理文件**：
   - 安装的路由规则会写入 `<base-dir>/root-tun-dns.rules`（每行格式：`inet|inet6 <priority> <table> <dst_prefix>`，先写 `.tmp` 再原子 `rename`）。
   - Android 端启动前如果检测到 `root-tun-dns.rules`、`root-tun.state`、`root-tun.pid`、`command.sock` 或旧状态文件残留，会执行 `runResidualCleanupShell()` 清理上次异常崩溃留下的路由/规则。

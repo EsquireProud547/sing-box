@@ -49,6 +49,33 @@ func TestRunIptablesRejectsWrapperGrandchildPipeHang(t *testing.T) {
 	require.Less(t, elapsed, 5*time.Second, "grandchild holding pipes must not extend command hang")
 }
 
+func TestAcquireInstanceLockRejectsSecondInstance(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	first, err := acquireInstanceLock(dir)
+	require.NoError(t, err)
+	second, err := acquireInstanceLock(dir)
+	require.Error(t, err)
+	require.Nil(t, second)
+	require.NoError(t, first.Close())
+	third, err := acquireInstanceLock(dir)
+	require.NoError(t, err)
+	require.NoError(t, third.Close())
+}
+
+func TestDeleteChainFullyBoundedByCleanupBudget(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-iptables-hang")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755))
+	oldBudget := iptablesCleanupBudget
+	iptablesCleanupBudget = 200 * time.Millisecond
+	t.Cleanup(func() { iptablesCleanupBudget = oldBudget })
+
+	start := time.Now()
+	deleteChainFully(script, "nat", "OUTPUT", "narabox-dns-out")
+	require.Less(t, time.Since(start), 3*time.Second, "hung iptables must be bounded by the shared cleanup budget")
+}
+
 func TestRouteOptionsFindProcessMatchesUpstreamBoolType(t *testing.T) {
 	t.Parallel()
 	// Upstream option.RouteOptions.FindProcess is bool (not *bool); narabox-root relies on

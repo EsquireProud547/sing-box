@@ -38,7 +38,8 @@
 | `cmd/sing-box/narabox_root_dns_hijack.go` | Fork 自有（iptables/netlink 安装与清理、`runIptablesContext`） | 必须遵守超时、幂等与链清理上限规则 |
 | `cmd/sing-box/narabox_root_sys.go` | Fork 自有（UID 看门狗、`chownRecursive`） | 看门狗容错与符号链接保护不得削弱 |
 | `cmd/sing-box/cmd_narabox_root_test.go`、`narabox_root_hardening_test.go` | Fork 自有测试 | 改功能必须同步补/改这里的测试 |
-| `experimental/libbox/ffi.json` | 构建配置微调（唯一与上游有 diff 的 Go 侧非新增配置） | 保留 `with_gvisor` tag 与 `${NDK_VERSION}` 变量，仅随上游合理同步其余字段 |
+| `experimental/libbox/ffi.json` | 构建配置微调（保留 `with_gvisor` tag 与 `${NDK_VERSION}` 变量，仅随上游合理同步其余字段） | 仅构建配置 |
+| `experimental/libbox/command_socket_override.go` + `command_socket_unix.go` | Fork 自有最小补丁：`SetCommandSocketPath` 让 Android Root TUN 的 standalone 命令客户端能拨到 `<filesDir>/root-tun/command.sock`（默认空值完全走原 `<basePath>/command.sock`，对 VPN/NORMAL 零影响） | 仅此一处允许修改 libbox 拨号路径；不要扩大到其它 libbox 行为 |
 | `.gitmodules` | 指向 Android fork | 不要改动其他三个子模块 URL |
 | `clients/android` | Git 子模块（独立仓库） | 遵循第 5 节 Android 专项规则与两层提交规则 |
 

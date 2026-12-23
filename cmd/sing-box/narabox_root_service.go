@@ -30,12 +30,16 @@ type naraboxRootHandler struct {
 func (h *naraboxRootHandler) setupDnsHijack(configBytes []byte) error {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
+	h.dnsHijack.attempted = true
 	return h.dnsHijack.setup(configBytes, naraboxUID)
 }
 
 func (h *naraboxRootHandler) cleanupDnsHijack() {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
+	if !h.dnsHijack.attempted {
+		return
+	}
 	h.dnsHijack.cleanup()
 }
 
@@ -49,6 +53,8 @@ func (h *naraboxRootHandler) ConnectSSHAgent() (int32, error) {
 
 func (h *naraboxRootHandler) ServiceStop() error {
 	h.stopOnce.Do(func() {
+		h.stopping.Store(true)
+		h.cancel()
 		close(h.stopChan)
 	})
 	return nil
@@ -68,7 +74,7 @@ func (h *naraboxRootHandler) applyConfigLocked(newContent []byte) error {
 	if err != nil {
 		_ = h.rollbackConfigLocked("reload failed")
 		flushAndroidDnsCache()
-		return E.Cause(err, "reload root tun service")
+		return err
 	}
 	if hijackErr := h.setupDnsHijack(newContent); hijackErr != nil {
 		log.StdLogger().Error(E.Cause(hijackErr, "setup dns hijack after reload"))
@@ -86,7 +92,7 @@ func (h *naraboxRootHandler) applyConfigLocked(newContent []byte) error {
 func (h *naraboxRootHandler) rollbackConfigLocked(reason string) error {
 	if len(h.lastGoodConfig) == 0 {
 		h.closeServices()
-		return nil
+		return E.New("no working configuration recorded for rollback")
 	}
 	log.StdLogger().Warn(reason, ", rolling back to last working configuration")
 	if rbErr := h.startedService.StartOrReloadService(h.ctx, string(h.lastGoodConfig), nil); rbErr != nil {

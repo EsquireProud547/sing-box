@@ -360,17 +360,73 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 	require.Contains(t, string(ip6Log), "narabox-dns-v6blk -m mark --mark 0x400000/")
 	h.cleanup()
 
-	// Android mark mask includes the tproxy free bit and exemptions cover TUN-handled inputMark.
-	mask, tproxy := autoRedirectIPv6BlockMarkMaskForOS(&rootDnsConfig{
+	// Android mark mask includes the tproxy free bit and exemptions cover TUN-handled marks.
+	exemptions, tproxy := autoRedirectIPv6BlockMarksForOS(&rootDnsConfig{
 		autoRedirectInputMark:  0x400000,
 		autoRedirectOutputMark: 0x200000,
 		autoRedirectResetMark:  0x600000,
 	}, true)
 	require.Equal(t, uint32(0x800000), tproxy)
-	require.Equal(t, uint32(0xe00000), mask)
+	require.Equal(t, []markExemption{
+		{value: 0x400000, mask: 0xe00000},
+		{value: 0x200000, mask: 0xe00000},
+		{value: 0x600000, mask: 0xe00000},
+		{value: 0x800000, mask: 0xe00000},
+	}, exemptions)
 	// With mask 0xe00000, inputMark 0x400000 matches value 0x400000 while outputMark-only 0x200000 does not.
-	require.Equal(t, uint32(0x400000), uint32(0x400000)&mask)
-	require.NotEqual(t, uint32(0x400000), uint32(0x200000)&mask)
+	require.Equal(t, uint32(0x400000), uint32(0x400000)&0xe00000)
+	require.NotEqual(t, uint32(0x400000), uint32(0x200000)&0xe00000)
+}
+
+func TestAutoRedirectIPv6BlockMarksNonAndroidMatchesPacketMarkMask(t *testing.T) {
+	t.Parallel()
+	cfg := &rootDnsConfig{
+		autoRedirectInputMark:  tun.DefaultAutoRedirectInputMark,
+		autoRedirectOutputMark: tun.DefaultAutoRedirectOutputMark,
+		autoRedirectResetMark:  tun.DefaultAutoRedirectResetMark,
+	}
+	exemptions, tproxyMark := autoRedirectIPv6BlockMarksForOS(cfg, false)
+	require.NotEqual(t, uint32(0), tproxyMark)
+	expectedOutputMask := autoRedirectOutputMarkMask(cfg.autoRedirectInputMark, cfg.autoRedirectOutputMark, cfg.autoRedirectResetMark)
+	require.Contains(t, exemptions, markExemption{value: cfg.autoRedirectInputMark, mask: ^uint32(0)})
+	require.Contains(t, exemptions, markExemption{value: cfg.autoRedirectOutputMark, mask: expectedOutputMask})
+	require.Contains(t, exemptions, markExemption{value: cfg.autoRedirectResetMark, mask: ^uint32(0)})
+	require.Contains(t, exemptions, markExemption{value: tproxyMark, mask: ^uint32(0)})
+	// Output-mark exemption mask must still match packets carrying the output mark alone.
+	require.Equal(t, cfg.autoRedirectOutputMark, cfg.autoRedirectOutputMark&expectedOutputMask)
+}
+
+func TestAutoRedirectOutputMarkMaskSharedBits(t *testing.T) {
+	t.Parallel()
+	// sing-tun defaults: input 0x2023, output 0x2024, reset 0x2025.
+	mask := autoRedirectOutputMarkMask(0x2023, 0x2024, 0x2025)
+	require.Equal(t, uint32(0x2025), mask)
+	require.Equal(t, uint32(0x2024), uint32(0x2024)&mask)
+	require.NotEqual(t, uint32(0x2024), uint32(0x2023)&mask)
+}
+
+func TestParseRootDnsConfigWarningsAndCounts(t *testing.T) {
+	t.Parallel()
+	cfg, err := parseRootDnsConfigForOS([]byte(`{
+		"inbounds": [
+			{
+				"type": "tun",
+				"auto_route": true,
+				"address": "172.19.0.1/30",
+				"include_package": ["com.example.app"]
+			},
+			{
+				"type": "tun",
+				"auto_route": true,
+				"address": "172.20.0.1/30"
+			}
+		]
+	}`), true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Equal(t, 2, cfg.hijackTunCount)
+	require.True(t, cfg.unsupportedFilters)
+	require.Equal(t, "172.19.0.2", cfg.dns4.String())
 }
 
 func TestChownRecursiveSkipsSymlinkTargets(t *testing.T) {
