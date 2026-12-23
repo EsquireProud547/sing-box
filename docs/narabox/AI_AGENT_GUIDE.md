@@ -173,6 +173,11 @@ import (
      - **禁止**在 `bg/` 任何文件里直接写 `Shell.cmd(...)` 或调用 `Shell.setDefaultBuilder(...)`；统一走 `bg/LibsuConfig.kt`（`LibsuConfig.job(...).exec()` 或先 `LibsuConfig.ensure()`）。
      - 只有 `LibsuConfig.kt` 和上游 `RootClient.kt`（`init` 委托 `LibsuConfig.ensure()`）允许触碰 `Shell.setDefaultBuilder` 相关配置。
      - 在主线程 `Handler`/Compose `scope.launch` 中执行 Root 权限检查或切换模式时，必须包 `try/catch` 和超时兜底（参考 `ServiceSettingsScreen` 的 `switchRunMode`），禁止让未捕获异常冒泡到主线程。
+   - **Root TUN 与 VPN Service 隔离铁律（源于 socket 撞车与清理越界审查）**：
+     - **控制 socket 绝不共用**：libbox `CommandServer`（`commandServerListenPort=0`）监听在 `<filesDir>/command.sock`；`narabox-root` 的 `--base-dir` 必须固定为独立子目录 `<filesDir>/root-tun`（通过 `RootDaemonController.rootBaseDir()`），**严禁**改回 `filesDir` 或在清理脚本中删除 `<filesDir>/command.sock`。
+     - **清理边界**：状态探测（`probeRunning()`）只允许清理 `narabox-*` 自有链和自有规则文件（`includeSharedSingTun = false`），严禁在探针里删除全局 `sing-box`/`sing-box-*` 链（上游 `auto_redirect` 链名就叫 `sing-box-*`）或 `table 2022` 的 `ip rule`。
+     - **模式切换必须串行且等待完成**：切换 VPN/Normal/Root TUN 或重启服务时，禁止“发广播 stop 后 sleep 固定 1.5 秒就 start”；统一走 `bg/ServiceTransitions.kt`（`prepareForSwitch` / `prepareNonRootStart`），确保 Root 守护进程退出、清理脚本跑完、libbox 控制面关闭后再启动新服务。非 Root 启动路径先做纯文件检查 `hasLeftoverState()`，避免给无 Root 用户弹 `su` 授权框。
+     - **参数隔离**：Root 专属参数（`tunAutoRedirect`、`tunRootBypassDirect`、`tunOverrideAndroidVpn`、`tunSharedInterfaces`、`tunBypassRuleSetTags`）只允许在 `RootTunService` 和 `RuntimeTunInjector` 的 `ROOT_TUN` 分支生效，禁止传入 `BoxService` 的 VPN 编译参数或在 `VPN` 分支里写入 `default_mark`/`override_android_vpn`/`include_uid` 等 Root 路由项。
 3. **配置覆写安全**：
    - 跑 QuickJS 脚本必须保留超时限制（QuickJS native evaluation timeout），防止用户脚本死循环把主进程卡死。
    - `RuntimeTunInjector` 的保底注入逻辑不能被“关闭覆写开关”跳过（见 commit `7d3b2e0`）：Root TUN 要正常工作，TUN inbound 和 DNS 路由注入必须始终生效。
