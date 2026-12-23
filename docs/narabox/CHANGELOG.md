@@ -2,6 +2,20 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.5`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-24 — Root TUN / VPN 启动失败修复（热修复）
+
+真机反馈：ROOT TUN 打开后立即进入“停止中”，VPN Service 报 `configure tun interface: Bad address`。定位到两个独立缺陷并修复：
+
+- **ROOT TUN 自取消**：`RootTunService.startInternal()` 启动内核 TUN 前调用 `BoxService.stop()`，其向整个包广播 `SERVICE_CLOSE`，被 `RootTunService` 自己的 receiver 收到后调用 `stopService()`，把正在运行的 `startJob` cancel 掉并置 `Status.Stopping`。修复：新增 `BoxService.stopBoxOnly()`（附 `EXTRA_SKIP_ROOT` extra 的 `SERVICE_CLOSE`），`RootTunService` receiver 对该 extra 直接忽略；`startInternal` 改调 `stopBoxOnly()`。
+- **VPN Service `Bad address`**：`RuntimeTunInjector` 在开启 `bypassPrivateNetwork` 时把 `127.0.0.0/8`、`::1/128` 写入 `route_exclude_address`；Android 37 的 `VpnService.Builder.excludeRoute()` → `check()` 对 loopback 地址抛 `IllegalArgumentException("Bad address")`，整个 VPN 启动失败。修复：移除私网排除列表中的 loopback 条目（loopback 本就不会进 TUN）；同时 `VPNService.openTun()` 对 `addAddress`/`addDnsServer`/`addRoute`/`excludeRoute`（含 API<33 的 legacy range）加带日志的 `IllegalArgumentException` 兜底，避免用户 profile 内的非法/loopback 路由中断 VPN 启动。
+- 补充 `RuntimeTunInjectorTest` 断言排除列表不含 loopback。本轮仅修改 `clients/android`，未触碰 Go 核心；`compileOtherDebugKotlin`、`testOtherDebugUnitTest`、`spotlessCheck`、`assembleOtherRelease` 全部通过。
+
+### 热修复 Release 构建（2026-12-24 02:32）
+
+- `assembleOtherRelease`（5m15s）产物同路径 `clients/android/app/build/outputs/apk/other/release/`：
+  - `NaraBox-1.15.0-beta.5-arm64-v8a.apk` / `NaraBox-1.15.0-beta.5-universal.apk` — 59,951,286 bytes，SHA-256 `501a92d53a2a9ab04d0842a65e8d3f27659caecfc6e714e08365bc0df38c7fc4`
+- 签名证书同上（`CN=NaraBox Temp`，V2 校验通过）；内置 `libbox.so` 与 `libboxcore.so` 未变（仅 Kotlin 层修复）。
+
 ## 2026-12-24 — Root TUN 控制面、生命周期与 DNS 劫持加固
 
 ### 修复与加固
