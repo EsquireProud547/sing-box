@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,9 +37,10 @@ import (
 )
 
 const (
-	naraboxDnsOutChain     = "narabox-dns-out"
-	naraboxDnsV6BlockChain = "narabox-dns-v6blk"
-	defaultRootTunMark     = uint32(0x04000000)
+	naraboxDnsOutChain      = "narabox-dns-out"
+	naraboxDnsV6BlockChain  = "narabox-dns-v6blk"
+	defaultRootTunMark      = uint32(0x04000000)
+	androidReservedMarkMask = uint32(0xE31FFFFF)
 )
 
 var (
@@ -400,12 +402,18 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 			if !dns4.IsValid() && tun.HasNextAddress(inet4Prefixes[0], 1) {
 				dns4 = inet4Prefixes[0].Addr().Next()
 			}
+		} else {
+			// Match sing-tun Options.Inet4DNSAddress(): ignore IPv4 dns_address when TUN has no IPv4 prefix.
+			dns4 = netip.Addr{}
 		}
 		if len(inet6Prefixes) > 0 {
 			tunAddr6 = inet6Prefixes[0].Addr()
 			if !dns6.IsValid() && tun.HasNextAddress(inet6Prefixes[0], 1) {
 				dns6 = inet6Prefixes[0].Addr().Next()
 			}
+		} else {
+			// Match sing-tun Options.Inet6DNSAddress(): ignore IPv6 dns_address when TUN has no IPv6 prefix.
+			dns6 = netip.Addr{}
 		}
 		tableIndex := inb.IPRoute2TableIndex
 		if tableIndex == 0 {
@@ -418,9 +426,9 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 		return &rootDnsConfig{
 			ifaceName:              inb.InterfaceName,
 			autoRedirect:           inb.AutoRedirect,
-			autoRedirectInputMark:  parseOptionalMark(inb.AutoRedirectInputMark, tun.DefaultAutoRedirectInputMarkAndroid),
-			autoRedirectOutputMark: parseOptionalMark(inb.AutoRedirectOutputMark, tun.DefaultAutoRedirectOutputMarkAndroid),
-			autoRedirectResetMark:  parseOptionalMark(inb.AutoRedirectResetMark, tun.DefaultAutoRedirectResetMarkAndroid),
+			autoRedirectInputMark:  parseAutoRedirectMark(inb.AutoRedirectInputMark, tun.DefaultAutoRedirectInputMarkAndroid),
+			autoRedirectOutputMark: parseAutoRedirectMark(inb.AutoRedirectOutputMark, tun.DefaultAutoRedirectOutputMarkAndroid),
+			autoRedirectResetMark:  parseAutoRedirectMark(inb.AutoRedirectResetMark, tun.DefaultAutoRedirectResetMarkAndroid),
 			tableIndex:             tableIndex,
 			ruleIndex:              ruleIndex,
 			mark:                   parseOptionalMark(raw.Route.DefaultMark, defaultRootTunMark),
@@ -431,6 +439,19 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 		}, nil
 	}
 	return nil, nil
+}
+
+func parseAutoRedirectMark(raw json.RawMessage, fallback uint32) uint32 {
+	return parseAutoRedirectMarkForOS(raw, fallback, runtime.GOOS == "android")
+}
+
+func parseAutoRedirectMarkForOS(raw json.RawMessage, fallback uint32, isAndroid bool) uint32 {
+	value := parseOptionalMark(raw, fallback)
+	// Match sing-tun effectiveMark(): on Android, marks overlapping netd/connmark reserved bits fall back.
+	if value == 0 || (isAndroid && value&androidReservedMarkMask != 0) {
+		return fallback
+	}
+	return value
 }
 
 func parseOptionalMark(raw json.RawMessage, fallback uint32) uint32 {

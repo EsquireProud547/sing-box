@@ -66,6 +66,27 @@ func TestParseRootDnsConfigListableAndModes(t *testing.T) {
 	cfgDisabled, err := parseRootDnsConfig(disabledCfg)
 	require.NoError(t, err)
 	require.Nil(t, cfgDisabled)
+
+	v4OnlyWithV6DnsCfg := []byte(`{
+		"inbounds": [
+			{
+				"type": "tun",
+				"address": ["172.19.0.1/30"],
+				"dns_address": ["172.19.0.2", "fdfe:dcba:9876::2"],
+				"auto_redirect": true
+			}
+		]
+	}`)
+	cfgV4Only, err := parseRootDnsConfig(v4OnlyWithV6DnsCfg)
+	require.NoError(t, err)
+	require.NotNil(t, cfgV4Only)
+	require.Equal(t, "172.19.0.2", cfgV4Only.dns4.String())
+	require.False(t, cfgV4Only.dns6.IsValid())
+
+	// Verify Android reserved fwmark masking matches sing-tun effectiveMark().
+	require.Equal(t, uint32(tun.DefaultAutoRedirectOutputMarkAndroid), parseAutoRedirectMarkForOS([]byte(`"0x2024"`), tun.DefaultAutoRedirectOutputMarkAndroid, true))
+	require.Equal(t, uint32(0x04000000), parseAutoRedirectMarkForOS([]byte(`"0x04000000"`), tun.DefaultAutoRedirectOutputMarkAndroid, true))
+	require.Equal(t, uint32(0x2024), parseAutoRedirectMarkForOS([]byte(`"0x2024"`), tun.DefaultAutoRedirectOutputMarkAndroid, false))
 }
 
 func TestRootDnsHijackCleanupResetsState(t *testing.T) {
