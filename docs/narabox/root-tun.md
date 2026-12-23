@@ -69,11 +69,11 @@ libboxcore.so narabox-root \
 
 sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 Android Root 模式下需要 `narabox-root` 自己补齐 iptables 规则（`rootDnsHijack`）。
 
-- **触发条件**：解析 JSON 中第一个 `type == "tun"` 的 inbound，要求其 `auto_route` 或 `auto_redirect` 为真（或者显式指定了 `dns_mode`），且计算出的 `dns_mode` 为 `hijack`（`auto_route: true` 时 `dns_mode` 默认为 `hijack`）。不满足条件则不装 iptables 规则。
+- **触发条件**：解析 JSON 中第一个 `type == "tun"` 的 inbound，要求其 `auto_route` 或 `auto_redirect` 为真（或者显式指定了 `dns_mode`），且计算出的 `dns_mode` 为 `hijack`（`auto_route: true` 时 `dns_mode` 默认为 `hijack`）。不满足条件则不装 iptables 规则；存在多个 `dns_mode: hijack` 的 tun inbound 时只为第一个安装并打 Warn。
 - **地址与标记对齐上游 sing-tun**：
   - TUN DNS 地址优先取 `dns_address`（严格过滤，与 sing-tun 行为一致），未指定时取 `address` 对应网段的 `.Next()`（仅当该地址族有 TUN 前缀时）。
   - `fwmark`：默认 `0x04000000`（`defaultRootTunMark`），Android 保留掩码 `0xE31FFFFF` 用于避让系统标记。
-  - 自动排除 `exclude_uid` / `exclude_uid_range` 与自身 App UID，避免代理循环。
+  - 自动排除 `exclude_uid` / `exclude_uid_range` 与自身 App UID，避免代理循环；UID range 解析支持十进制与 `0x` 前缀，`start > end` 视为非法并拒绝该配置（比上游严格，避免 `ranges.Revert` 异常把全部 UID 纳入排除）。
 - **iptables 链**：
   - `narabox-dns-out`：IPv4/通用 DNS 输出重定向链。除 mark/UID/loopback 外，与上游本地绕过语义对齐：RETURN `127.0.0.0/8`、`169.254.0.0/16`、`224.0.0.0/4`、`255.255.255.255`（IPv6 为 `::1/128`、`fe80::/10`、`ff00::/8`），且 DNAT 规则带 `! -o lo`，不劫持发往本机/局域网服务的 DNS。
   - `narabox-dns-v6blk`：IPv6 DNS 阻断链（用于未走 NAT 的 IPv6 侧防泄漏/策略阻断），REJECT 同样带 `! -o lo` 只拦非本机目的地。mark 豁免按上游 `configureMarks`/`packetMarkMask` 对齐并显式接收 `enableTProxy`：Android 使用 `input|output|reset`（enableTProxy 时并入 `tproxy`）掩码，非 Android 使用 output 专用掩码与全掩码；auto_redirect 阻断分支进入时 IPv6 地址族缺失（上游 enableIPv6=false、tproxy 关闭），传 `enableTProxy=false`。仅当存在可用 IPv4 DNS（`dns4`）时才在 IPv6 NAT 失败后回退到阻断，避免 IPv6-only TUN 被断 DNS；`ip6tables` 缺失或存在多个 tun hijack inbound、使用包名/MAC/接口过滤时会打 Warn 日志（这些过滤不会体现在 owner 豁免规则中）。

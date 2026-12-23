@@ -35,15 +35,23 @@
 
 本地自测时若不配 keystore，`debug` 构建不会强制使用 release 签名，可直接安装调试。
 
+Release 构建开启 R8（`isMinifyEnabled = true`）并强制使用 `release` 签名配置：
+
+- `STORE_FILE` 相对于 `app/` 目录解析（本机现有 `app/narabox-temp.keystore`，`local.properties` 已指向它）；未配置时回退 `app/release.keystore`。
+- 产物：`app/build/outputs/apk/other/release/NaraBox-<version>-arm64-v8a.apk`（Gradle 打包脚本去掉了 `-release` 后缀；`universal` 版本同内容，仅 arm64 ABI）；Debug 在 `.../other/debug/`（`NaraBox-<version>-arm64-v8a-debug.apk` 与 `universal-debug.apk`）。
+- `local.properties` 与 keystore 均被 `.gitignore` 忽略，禁止提交。
+
 ## 3. Root TUN 启动链路
 
 Android 侧核心控制类位于 `app/src/main/java/io/nekohasekai/sfa/bg/`：
 
 - `RootDaemonController.kt`：负责 Root 守护进程的完整生命周期。
-  - **启动**：检查并清理上次残留的 socket/pid/rules 文件后，通过 libsu（`Shell.cmd`）在 `su` 中执行 `nohup <bin> narabox-root --config-file ... > root-stderr.log 2>&1 </dev/null &`，并轮询等待 `command.sock` 就绪及进程存活状态稳定。
+  - **启动**：检查并清理上次残留的 socket/pid/rules（含 `.tmp`）后，通过 libsu（`Shell.cmd`）在 `su` 中执行 `nohup <bin> narabox-root --config-file ... --base-dir <filesDir>/root-tun --working-dir <getExternalFilesDir> --temp-dir <cacheDir> --uid/--gid <AppUID> --pid-file <filesDir>/root-tun.pid > root-stderr.log 2>&1 </dev/null &`，并轮询等待 `<root-tun>/command.sock` 可连接、用 `/proc/<pid>/stat` 的 starttime 状态确认进程存活（非 zombie）；启动失败/超时会走 `stopInternal()` 清理残留并 `chown` 回工作目录。
+  - **控制面 socket 路径**：libbox 的 standalone 命令客户端默认拨 `<filesDir>/command.sock`，Root daemon 监听 `<filesDir>/root-tun/command.sock`。`RootDaemonController.applyCommandSocketPath`（加锁 + 去重状态机）在 daemon 运行/探测成功时调用 `libbox.SetCommandSocketPath` 切到 root socket，停止/确认无进程时恢复默认；`Application.setupLibbox()` 在 `Settings.runMode == ROOT_TUN` 时按磁盘状态同步一次；daemon 存活但 socket 瞬时未就绪时不清 override。
+  - **单实例与残留**：Go 侧 `<base-dir>/root-tun.lock` `flock` 独占（`O_NOFOLLOW` + 普通文件校验）；Kotlin 侧 `runResidualCleanupShell` 清理 `narabox-*` 链（每条链最多 32 轮跳转删除，与 Go 对齐）、旧 `sing-box*` 链、table 2022 规则与 rules 文件/`.tmp`；`root-tun.lock` 有意保留。`probeRunning()` 在只读探测失败时只返回 false 并清理本地残留，不清 root socket override（除非确认无存活 daemon）。
   - **二进制来源**：打包在 `jniLibs/arm64-v8a/libboxcore.so`，安装后从 APK nativeLibraryDir 提取或直接使用。它虽然叫 `.so`，实质是可执行 ELF。
-  - **停止/保活**：除主动停止外，支持写入 Magisk 开机脚本 `/data/adb/service.d/narabox_start.sh`（`BOOT_SCRIPT_PATH`），用于重启后拉起；App 被强杀时由核心侧的 UID 看门狗兜底关闭。
-  - **配置文件名**：传给核心的运行时配置叫 `runtime-root.json`，核心不直接读取用户原始订阅配置，而是读取经覆写与 TUN 注入后的最终产物。
+  - **停止/保活**：除主动停止外，支持写入 Magisk 开机脚本 `/data/adb/service.d/narabox_start.sh`（`BOOT_SCRIPT_PATH`），用于重启后拉起；App 被强杀时由核心侧的 UID 看门狗兜底关闭。`stopInternal()` 先恢复默认 socket 路径，发 `SIGTERM` 后最多等 9 秒（覆盖 Go 侧 5s iptables + 1s gRPC + 2s ndc 清理预算）再 `SIGKILL`，清理文件与 chown 放 `finally`；`RootTunService.onDestroy` 在独立线程里最多等 15 秒，避免主线程 `runBlocking` 触发 ANR。
+  - **配置文件名**：传给核心的运行时配置叫 `runtime-root.json`，核心不直接读取用户原始订阅配置，而是读取经覆写与 TUN 注入后的最终产物。重载时先调 Go 侧 `ManagedService.ReloadService`（Go 用请求 `ctx` 贯穿并在取消/超时时自动回滚，45 秒超时由 Kotlin 兜底），失败再恢复磁盘旧配置。
 - `VPNService.kt`：普通 Android VpnService 模式，继续使用 `libbox.aar`。本 fork 有一条重要原则：**保证上游 VPN 和 NORMAL 模式的行为不被 Root TUN 改动污染**（2026-12-23 已加固并落实到代码）：
   - `BoxService` 的 `overrideOptions()` 恢复上游原生实现，`Settings.autoRedirect` 和按应用包列表统一交给 libbox Go 侧 `daemon/instance.go` 应用（`AutoRedirect && AutoRoute`、包列表 append 语义完全一致）。若列表中残留 Root 多用户 `pkg#userId` 格式，会先去掉 `#` 后缀防止 VpnService API 抛异常。
   - **默认零改动直通**：当配置本身已含 `tun` 入站，且没有启用的自定义覆写、也没有显式修改网络调参项（或开启了 `disableAllOverrides`）时，`compileForVpnOrNormal` 直接返回原始配置字节给 libbox，不做 JSON 往返、不剥离用户 TUN 字段。
@@ -77,12 +85,20 @@ Android 侧核心控制类位于 `app/src/main/java/io/nekohasekai/sfa/bg/`：
 # Kotlin 编译检查
 ./gradlew :app:compileOtherDebugKotlin
 
-# 格式化与静态检查（Spotless = ktlint；detekt 规则在 config/detekt/）
-./gradlew spotlessApply spotlessCheck detekt
+# 格式化检查（Spotless = ktlint；提交前先 spotlessApply 再 spotlessCheck）
+./gradlew :app:spotlessApply spotlessCheck
+
+# Debug / Release 打包
+./gradlew :app:assembleOtherDebug
+./gradlew :app:assembleOtherRelease    # 需要 local.properties 配好 keystore
 
 # 修改核心 Go 代码后，重编三个原生库（回到仓库根目录执行更方便）
 cd ../.. && ./clients/android/scripts/build_core.sh
 ```
+
+> `detekt` 说明：fork 未维护 `baseline.xml`，`./gradlew detekt` 在干净 HEAD 上即报约 2500+ 条历史存量问题（当前基线 2528 条，含大量上游文件与历史 Kotlin 代码），不作为门禁；请以 `spotlessCheck` + Kotlin 编译 + 单元测试作为门禁，若运行 detekt 仅作增量参考并如实报告。
+>
+> 本机内存约 6.6GB，Release 的 R8 阶段较重，建议加 `-Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m" --max-workers=2` 串行打包。
 
 代码风格以 `.editorconfig` 为准：4 空格缩进、单行上限 140 字符、允许尾随逗号、禁用部分 ktlint 严格命名限制（为 Compose 函数放行）。
 

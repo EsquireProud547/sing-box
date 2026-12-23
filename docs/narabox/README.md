@@ -8,6 +8,7 @@
 
 - 新增隐藏子命令 **`sing-box narabox-root`**（仅 `linux` build tag）：在 Android Root（`su`）环境下作为独立 TUN 守护进程运行，复用上游 `daemon.StartedService` 的 gRPC 控制面，并接管 DNS 劫持 iptables 规则。实现按职责拆分为 5 个文件（见下表）。
 - 调整 `experimental/libbox/ffi.json`：加入 `with_gvisor` 构建标签，将 NDK 版本提取为 `${NDK_VERSION}` 变量供脚本注入。
+- 调整 `experimental/libbox/command_socket_override.go` + `command_socket_unix.go`：新增 `SetCommandSocketPath` 覆盖本地命令客户端拨号路径，供 Root TUN 切换到 `<filesDir>/root-tun/command.sock`（默认空值完全保持上游行为）。
 - 将 `clients/android` 子模块指向个人 fork `EsquireProud547/sing-box-for-android`，承载 Root TUN 生命周期与配置覆写流水线。
 
 **上游功能零触碰承诺（2026-12-23 起生效）**：
@@ -20,12 +21,13 @@
 
 | 路径 | 说明 | 是否初始化 |
 | --- | --- | --- |
-| `cmd/sing-box/cmd_narabox_root.go` | `narabox-root` cobra 入口、参数校验、`runNaraboxRoot` 与信号循环 | 主仓代码（仅 `linux` tag） |
-| `cmd/sing-box/narabox_root_service.go` | `naraboxRootHandler` gRPC 接口、配置重载互斥与回滚 | 主仓代码 |
+| `cmd/sing-box/cmd_narabox_root.go` | `narabox-root` cobra 入口、参数校验、`runNaraboxRoot`、单实例锁、信号分发与清理生命周期 | 主仓代码（仅 `linux` tag） |
+| `cmd/sing-box/narabox_root_service.go` | `naraboxRootHandler` gRPC 接口、配置重载互斥、请求 ctx 贯穿与回滚结果区分 | 主仓代码 |
 | `cmd/sing-box/narabox_root_dns_config.go` | DNS 劫持配置纯函数解析（`ForOS`）、mark/UID 工具与 netlink 测试注入点 | 主仓代码 |
-| `cmd/sing-box/narabox_root_dns_hijack.go` | iptables/netlink 规则安装与精确清理、`runIptablesContext` 超时执行 | 主仓代码 |
-| `cmd/sing-box/narabox_root_sys.go` | App UID 看门狗、跳过软链接的 `chownRecursive` | 主仓代码 |
-| `cmd/sing-box/*narabox*_test.go` | `narabox-root` 单元与加固测试（不触碰真实 netlink/iptables） | 主仓代码 |
+| `cmd/sing-box/narabox_root_dns_hijack.go` | iptables/netlink 规则安装与精确清理、setup/cleanup 总预算与 `runIptablesContext` 超时执行 | 主仓代码 |
+| `cmd/sing-box/narabox_root_sys.go` | App UID 看门狗、跳过软链接的 `chownRecursive`（`lchown` 可注入测试） | 主仓代码 |
+| `cmd/sing-box/*narabox*_test.go` | `narabox-root` 单元与加固测试（不触碰真实 netlink/iptables；覆盖 mark 掩码、锁/符号链接、清理预算、handler 生命周期等） | 主仓代码 |
+| `experimental/libbox/ffi.json`、`command_socket_override.go`、`command_socket_unix.go`、`command_socket_override_test.go` | libbox 构建配置与最小拨号路径补丁（`SetCommandSocketPath`） | 主仓代码（`command_socket_unix.go` 为修改的上游文件） |
 | `clients/android` | NaraBox Android 客户端（Git 子模块，独立仓库与提交历史） | 已初始化（fork 分支 `feat/1.15.0-beta.5`） |
 | `clients/apple`、`clients/desktop`、`clients/windows` | 上游客户端子模块 | **空目录（未初始化）**，日常开发无需拉取 |
 
@@ -39,7 +41,7 @@ git submodule update --init clients/android
 ## 3. 构建环境要求
 
 - **Go**：`go.mod` 声明 `go 1.26.11`（本机已验证 `go1.27.5` 可用）。注意项目依赖大量 `go:linkname` 与 `-checklinkname=0`，**不要随意指定自动升级 toolchain 去编正式发布包**；Makefile 默认 `GOTOOLCHAIN=local`。
-- **Android 构建**：JDK 21、Android SDK（compileSdk 37）、NDK **`28.0.13004108`**（`clients/android/scripts/build_core.sh` 与 `app/build.gradle.kts` 默认使用该版本）。
+- **Android 构建**：JDK 21、Android SDK（compileSdk 37）、NDK **`28.0.13004108`**（`app/build.gradle.kts` 与文档默认使用该版本；`build_core.sh` 未找到 28 时会自动选用本机 `ndk/` 下最新版本，本轮本机验证实际使用 `30.0.16248370`）。
 - **系统依赖**：运行 `narabox-root` 的环境（Android Root shell 或 Linux 测试机）需要 `ip`（iproute2）、`iptables`/`ip6tables`、`ndc`（Android DNS 缓存刷新，非 Android 平台自动跳过）。
 
 ## 4. 常用构建命令
@@ -94,11 +96,12 @@ cd clients/android
 # Debug 包（不配置 keystore 也能直接打）
 ./gradlew :app:assembleOtherDebug
 
-# Release 包（需要 local.properties 中配置 STORE_FILE / KEYSTORE_PASS / ALIAS_NAME / ALIAS_PASS）
+# Release 包（需要 local.properties 中配置 STORE_FILE / KEYSTORE_PASS / ALIAS_NAME / ALIAS_PASS；
+# STORE_FILE/缺省 release.keystore 相对 app/ 目录解析，本机现有 app/narabox-temp.keystore）
 ./gradlew :app:assembleOtherRelease
 ```
 
-APK 文件名形如 `NaraBox-1.15.0-beta.5-arm64-v8a-release.apk`（`abiFilters` 已强制限制为 `arm64-v8a`）。三个 flavor 的区别见 [android.md](android.md)。
+APK 输出在 `clients/android/app/build/outputs/apk/other/release/`，文件名形如 `NaraBox-1.15.0-beta.5-arm64-v8a.apk`（Gradle 的 `fileName.replace("-release", "")` 会去掉 `-release` 后缀；`arm64-v8a` 与 `universal` 仅含 arm64 ABI，内容一致）。（release 使用 R8 `isMinifyEnabled=true` + release 签名；debug 输出在 `.../other/debug/`，文件名保留 `-debug` 后缀。）三个 flavor 的区别见 [android.md](android.md)。
 
 > 本机内存提示：当前开发机内存约 6.6GB，而默认 `gradle.properties` 堆配置偏大，若一次并行构建多个 release 变体（R8 压缩阶段）容易 OOM 杀掉 Gradle daemon。遇到 OOM 时加上低内存参数串行跑：
 > ```bash
@@ -110,20 +113,28 @@ APK 文件名形如 `NaraBox-1.15.0-beta.5-arm64-v8a-release.apk`（`abiFilters`
 由于 **fork 当前阶段不做 CI 更改**（上游 workflow 不会在本仓库的 `feat/*` 分支 push 时触发），所有改动都依赖本地验证：
 
 ```bash
-# 1. 定制代码单元测试（在仓库根目录）
-go test ./cmd/sing-box/ ./route/...
+# 1. 定制代码格式/vet/竞态单元测试（在仓库根目录）
+gofmt -l cmd/sing-box
+go vet ./cmd/sing-box/
+go test -race ./cmd/sing-box/
 
-# 2. Android 定制代码编译与单元测试（在 clients/android 目录）
+# 1.1 libbox 拨号路径补丁单测（该包含上游 linkname，需带 -checklinkname=0）
+go test -ldflags "-checklinkname=0" ./experimental/libbox/
+
+# 2. Android 定制代码编译、单元测试与格式检查（在 clients/android 目录）
 cd clients/android
-./gradlew :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest
+./gradlew :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:spotlessCheck
 
-# 3. Android 代码格式与静态检查
-./gradlew spotlessApply   # 自动修格式；提交前可用 spotlessCheck 校验
-./gradlew detekt
+# 2.1 Debug / Release 打包（Release 需要 keystore 配置）
+./gradlew :app:assembleOtherDebug
+./gradlew :app:assembleOtherRelease
 ```
+
+> `detekt` 说明：仓库未配置 `baseline.xml`，`detekt` 在干净 HEAD 上就会报约 2500+ 条历史存量告警（当前实测 2528 条，涉及大量上游未改文件），不作为合并门禁；门禁为 `spotlessCheck` + Kotlin 编译 + 单元测试。详见 [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) 第 6.2 节。
 
 ## 6. 进一步阅读
 
 - [root-tun.md](root-tun.md)：`narabox-root` 运行参数、gRPC/SIGHUP 重载、DNS 劫持与 iptables 清理机制。
 - [android.md](android.md)：Root/VPN/NORMAL 三种服务模式、配置覆写流水线、flavor 与签名说明。
+- [CHANGELOG.md](CHANGELOG.md)：fork 修复/加固记录、验证结果与已知基线。
 - [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)：**写给 AI 编码助手的严格开发规范（含“暂不做 CI 更改”红线）**，人类开发者同样建议遵守。
