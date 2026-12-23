@@ -168,6 +168,10 @@ import (
    - **VPN / NORMAL 默认直通规则（硬性）**：`BoxService` 中 `overrideOptions()` 必须保留上游原生实现（把 `Settings.autoRedirect` 与按应用包列表交给 libbox Go 侧 `daemon/instance.go` 处理），不得再返回 `OverrideOptions(false, emptyList(), emptyList())` 清空上游配置。默认无自定义覆写、无显式调参（或开启 `disableAllOverrides`）时，`compileForVpnOrNormal` 必须原样返回 `rawContent` 字节，不做 JSON 往返。
    - `RuntimeTunInjector` 在 `runMode == ServiceMode.VPN` 下禁止删除用户配置里的 `include_uid`/`exclude_interface` 等 TUN 字段，禁止给没有 TUN inbound 的配置强插默认 TUN。VPN 下使用 `Settings.perAppProxyList` 时必须先 `substringBefore('#')` 去掉 ROOT_TUN 多用户后缀，防止污染 VpnService 包名 API。
    - **订阅更新网络栈规则**：`HTTPClient.getWithHeaders` 在 `useProxy == false`（默认）时必须使用 libbox 原生 HTTP 客户端（与上游 `getString` 同栈），禁止退回 Java `HttpURLConnection` 破坏上游 modernTLS/Go 拨号行为；`HttpURLConnection` 仅允许用于用户显式开启的 `useProxy == true` 本地代理路径。
+   - **libsu `Shell` 调用铁律（源于线上崩溃教训）**：libsu 一旦创建过主 Shell，再调用 `Shell.setDefaultBuilder` 会抛 `IllegalStateException("The main shell was already created")`，若发生在 Kotlin `object` 的 `init`（`<clinit>`）中会导致整个 App 以 `ExceptionInInitializerError` 闪退且该类永久不可用。
+     - **禁止**在 `bg/` 任何文件里直接写 `Shell.cmd(...)` 或调用 `Shell.setDefaultBuilder(...)`；统一走 `bg/LibsuConfig.kt`（`LibsuConfig.job(...).exec()` 或先 `LibsuConfig.ensure()`）。
+     - 只有 `LibsuConfig.kt` 和上游 `RootClient.kt`（`init` 委托 `LibsuConfig.ensure()`）允许触碰 `Shell.setDefaultBuilder` 相关配置。
+     - 在主线程 `Handler`/Compose `scope.launch` 中执行 Root 权限检查或切换模式时，必须包 `try/catch` 和超时兜底（参考 `ServiceSettingsScreen` 的 `switchRunMode`），禁止让未捕获异常冒泡到主线程。
 3. **配置覆写安全**：
    - 跑 QuickJS 脚本必须保留超时限制（QuickJS native evaluation timeout），防止用户脚本死循环把主进程卡死。
    - `RuntimeTunInjector` 的保底注入逻辑不能被“关闭覆写开关”跳过（见 commit `7d3b2e0`）：Root TUN 要正常工作，TUN inbound 和 DNS 路由注入必须始终生效。
