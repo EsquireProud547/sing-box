@@ -3,10 +3,16 @@
 package main
 
 import (
+	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
+	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/ranges"
 	"github.com/stretchr/testify/require"
 )
 
@@ -89,28 +95,295 @@ func TestParseRootDnsConfigListableAndModes(t *testing.T) {
 	require.Equal(t, uint32(0x2024), parseAutoRedirectMarkForOS([]byte(`"0x2024"`), tun.DefaultAutoRedirectOutputMarkAndroid, false))
 }
 
-func TestRootDnsHijackCleanupResetsState(t *testing.T) {
+func TestParseRootDnsConfigStrictDNSAddressAndAutoRoute(t *testing.T) {
 	t.Parallel()
 
-	h := rootDnsHijack{
-		tableIndex:    2022,
-		rulePrio:      9099,
-		dns4:          netip.MustParseAddr("172.19.0.2"),
-		dns6:          netip.MustParseAddr("fdfe:dcba:9876::2"),
-		tunLinkIndex:  42,
-		iptablesPath:  "/nonexistent/iptables",
-		ip6tablesPath: "/nonexistent/ip6tables",
-		v4Active:      true,
-		v6NatActive:   true,
-		v6BlockActive: true,
+	// 1) dns_address only IPv4, TUN dual-stack: must NOT synthesize dns6 via Next().
+	cfg, err := parseRootDnsConfigForOS([]byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+			"dns_address": ["172.19.0.2"]
+		}]
+	}`), true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Equal(t, "172.19.0.2", cfg.dns4.String())
+	require.False(t, cfg.dns6.IsValid(), "missing family in explicit dns_address must not fall back to Next()")
+
+	// 2) dns_address only IPv6, TUN dual-stack: must NOT synthesize dns4.
+	cfg, err = parseRootDnsConfigForOS([]byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+			"dns_address": ["fdfe:dcba:9876::2"]
+		}]
+	}`), true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.False(t, cfg.dns4.IsValid())
+	require.Equal(t, "fdfe:dcba:9876::2", cfg.dns6.String())
+
+	// 3) Empty dns_address: Next() fallback applies.
+	cfg, err = parseRootDnsConfigForOS([]byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`), true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Equal(t, "172.19.0.2", cfg.dns4.String())
+	require.Equal(t, "fdfe:dcba:9876::2", cfg.dns6.String())
+
+	// 4) auto_route=false with omitted dns_mode defaults to disabled; next TUN inbound still considered.
+	cfg, err = parseRootDnsConfigForOS([]byte(`{
+		"inbounds": [
+			{"type": "tun", "interface_name": "tun-off", "auto_route": false, "address": "172.20.0.1/30"},
+			{"type": "tun", "interface_name": "tun-on", "auto_route": true, "address": "172.21.0.1/30"}
+		]
+	}`), true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Equal(t, "tun-on", cfg.ifaceName)
+
+	cfgOnlyDisabled, err := parseRootDnsConfigForOS([]byte(`{
+		"inbounds": [{"type": "tun", "auto_route": false, "address": "172.20.0.1/30"}]
+	}`), true)
+	require.NoError(t, err)
+	require.Nil(t, cfgOnlyDisabled)
+
+	// 5) Non-Android defaults use Linux auto_redirect marks rather than Android marks.
+	inCfg := []byte(`{"inbounds":[{"type":"tun","auto_route":true,"address":"172.19.0.1/30"}]}`)
+	linuxCfg, err := parseRootDnsConfigForOS(inCfg, false)
+	require.NoError(t, err)
+	require.Equal(t, uint32(tun.DefaultAutoRedirectInputMark), linuxCfg.autoRedirectInputMark)
+	require.Equal(t, uint32(tun.DefaultAutoRedirectOutputMark), linuxCfg.autoRedirectOutputMark)
+	require.Equal(t, uint32(tun.DefaultAutoRedirectResetMark), linuxCfg.autoRedirectResetMark)
+
+	// 6) UID include/exclude effective excluded ranges use colon ranges.
+	uidCfg, err := parseRootDnsConfigForOS([]byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"address": "172.19.0.1/30",
+			"include_uid": [1000, 3000],
+			"include_uid_range": ["5000:5005"],
+			"exclude_uid": [1000]
+		}]
+	}`), true)
+	require.NoError(t, err)
+	// Effective included UIDs are {3000, 5000..5005}; excluded ranges must exclude them.
+	for _, ex := range uidCfg.excludedUIDRanges {
+		require.False(t, rangeContains(ex, 3000), "included uid 3000 must not be in excluded ranges")
+		require.False(t, rangeContains(ex, 5002), "included uid range 5000:5005 must not be in excluded ranges")
 	}
+	require.True(t, rangesContainAny(uidCfg.excludedUIDRanges, 1000), "excluded uid 1000 must be in excluded ranges")
+}
+
+func rangeContains(r ranges.Range[uint32], v uint32) bool {
+	return v >= r.Start && v <= r.End
+}
+
+func rangesContainAny(rs []ranges.Range[uint32], v uint32) bool {
+	for _, r := range rs {
+		if rangeContains(r, v) {
+			return true
+		}
+	}
+	return false
+}
+
+type fakeLink struct {
+	netlink.Link
+	attrs netlink.LinkAttrs
+}
+
+func (f *fakeLink) Attrs() *netlink.LinkAttrs { return &f.attrs }
+func (f *fakeLink) Type() string              { return "tun" }
+
+type fakeNetlinkRecorder struct {
+	mu           sync.Mutex
+	addedRules   []*netlink.Rule
+	addedRoutes  []*netlink.Route
+	deletedRules []*netlink.Rule
+	deletedRoute []*netlink.Route
+}
+
+func (r *fakeNetlinkRecorder) install(t *testing.T) {
+	t.Helper()
+	ruleAdd, ruleDel := netlinkRuleAdd, netlinkRuleDel
+	routeReplace, routeDel := netlinkRouteReplace, netlinkRouteDel
+	linkByName := netlinkLinkByName
+	t.Cleanup(func() {
+		netlinkRuleAdd, netlinkRuleDel = ruleAdd, ruleDel
+		netlinkRouteReplace, netlinkRouteDel = routeReplace, routeDel
+		netlinkLinkByName = linkByName
+	})
+	netlinkRuleAdd = func(rule *netlink.Rule) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.addedRules = append(r.addedRules, rule)
+		return nil
+	}
+	netlinkRuleDel = func(rule *netlink.Rule) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.deletedRules = append(r.deletedRules, rule)
+		return nil
+	}
+	netlinkRouteReplace = func(route *netlink.Route) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.addedRoutes = append(r.addedRoutes, route)
+		return nil
+	}
+	netlinkRouteDel = func(route *netlink.Route) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.deletedRoute = append(r.deletedRoute, route)
+		return nil
+	}
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &fakeLink{attrs: netlink.LinkAttrs{Index: 77, Name: name}}, nil
+	}
+}
+
+func writeFakeBinary(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	content := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "-D" ]; then
+    exit 1
+  fi
+done
+echo "$*" >> "` + filepath.Join(dir, name+".log") + `"
+exit 0
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o755))
+	return path
+}
+
+func TestRootDnsHijackSetupAndCleanupExactTracking(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	writeFakeBinary(t, dir, "ndc")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	rulesFile := filepath.Join(dir, "root-tun-dns.rules")
+	h := rootDnsHijack{rulesFile: rulesFile}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"address": "172.19.0.1/30",
+			"dns_address": "172.19.0.2",
+			"exclude_uid": [10123, 10124],
+			"exclude_uid_range": ["20000:20010"]
+		}],
+		"route": {"default_mark": "0x04000000"}
+	}`)
+	require.NoError(t, h.setup(cfg, 10000))
+	require.True(t, h.v4Active)
+	require.Len(t, h.addedRules, 1)
+	require.Len(t, h.addedRoutes, 1)
+
+	data, err := os.ReadFile(rulesFile)
+	require.NoError(t, err)
+	require.Contains(t, string(data), fmt.Sprintf("inet %d 2022 172.19.0.2/32", h.rulePrio))
+
+	iptLog, err := os.ReadFile(filepath.Join(dir, "iptables.log"))
+	require.NoError(t, err)
+	logStr := string(iptLog)
+	require.Contains(t, logStr, "--uid-owner 10000 -j RETURN")
+	require.Contains(t, logStr, "--uid-owner 10123-10124 -j RETURN")
+	require.Contains(t, logStr, "--uid-owner 20000-20010 -j RETURN")
+	require.Contains(t, logStr, "--uid-owner 0 -j RETURN")
+
 	h.cleanup()
 	require.Zero(t, h.tableIndex)
 	require.Zero(t, h.rulePrio)
 	require.False(t, h.dns4.IsValid())
-	require.False(t, h.dns6.IsValid())
-	require.Zero(t, h.tunLinkIndex)
 	require.False(t, h.v4Active)
-	require.False(t, h.v6NatActive)
-	require.False(t, h.v6BlockActive)
+	require.Empty(t, h.addedRules)
+	require.Empty(t, h.addedRoutes)
+	// Exact only: one rule and one route deleted, matching the exact objects we added.
+	require.Len(t, rec.deletedRules, 1)
+	require.Len(t, rec.deletedRoute, 1)
+	require.Equal(t, netip.MustParsePrefix("172.19.0.2/32"), rec.deletedRules[0].Dst)
+	require.Equal(t, 77, rec.deletedRoute[0].LinkIndex)
+	_, statErr := os.Stat(rulesFile)
+	require.True(t, os.IsNotExist(statErr))
+
+	// Second cleanup on zero state must not touch netlink again.
+	h.cleanup()
+	require.Len(t, rec.deletedRules, 1)
+	require.Len(t, rec.deletedRoute, 1)
+}
+
+func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	writeFakeBinary(t, dir, "ndc")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns.rules")}
+	// IPv4-only TUN with explicit Android default marks.
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_redirect": true,
+			"address": "172.19.0.1/30",
+			"auto_redirect_input_mark": "0x400000",
+			"auto_redirect_output_mark": "0x200000",
+			"auto_redirect_reset_mark": "0x600000"
+		}]
+	}`)
+	require.NoError(t, h.setup(cfg, 10000))
+	ip6Log, err := os.ReadFile(filepath.Join(dir, "ip6tables.log"))
+	require.NoError(t, err)
+	require.True(t, h.v6BlockActive)
+	// Must exempt inputMark (0x400000), not only outputMark.
+	require.Contains(t, string(ip6Log), "narabox-dns-v6blk -m mark --mark 0x400000/")
+	h.cleanup()
+
+	// Android mark mask includes the tproxy free bit and exemptions cover TUN-handled inputMark.
+	mask, tproxy := autoRedirectIPv6BlockMarkMaskForOS(&rootDnsConfig{
+		autoRedirectInputMark:  0x400000,
+		autoRedirectOutputMark: 0x200000,
+		autoRedirectResetMark:  0x600000,
+	}, true)
+	require.Equal(t, uint32(0x800000), tproxy)
+	require.Equal(t, uint32(0xe00000), mask)
+	// With mask 0xe00000, inputMark 0x400000 matches value 0x400000 while outputMark-only 0x200000 does not.
+	require.Equal(t, uint32(0x400000), uint32(0x400000)&mask)
+	require.NotEqual(t, uint32(0x400000), uint32(0x200000)&mask)
+}
+
+func TestChownRecursiveSkipsSymlinkTargets(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	targetDir := t.TempDir()
+	target := filepath.Join(targetDir, "outside.txt")
+	require.NoError(t, os.WriteFile(target, []byte("secret"), 0o644))
+	link := filepath.Join(dir, "link-to-outside")
+	require.NoError(t, os.Symlink(target, link))
+
+	chownRecursive(dir, 12345, 12345)
+	st, err := os.Stat(target)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o644), st.Mode().Perm())
 }

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
+	"github.com/sagernet/sing/common/ranges"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
@@ -41,6 +43,7 @@ const (
 	naraboxDnsV6BlockChain  = "narabox-dns-v6blk"
 	defaultRootTunMark      = uint32(0x04000000)
 	androidReservedMarkMask = uint32(0xE31FFFFF)
+	maxChainDeletePasses    = 32
 )
 
 var (
@@ -59,7 +62,7 @@ var commandNaraboxRoot = &cobra.Command{
 	Short:  "Run sing-box as NaraBox root TUN daemon",
 	Hidden: true,
 	Run: func(cmd *cobra.Command, args []string) {
-		if err := runNaraboxRoot(); err != nil {
+		if err := runNaraboxRoot(cmd); err != nil {
 			log.Fatal(err)
 		}
 	},
@@ -77,21 +80,35 @@ func init() {
 	mainCommand.AddCommand(commandNaraboxRoot)
 }
 
+// Indirections for unit tests so they never touch host netlink state.
+var (
+	netlinkRouteReplace = netlink.RouteReplace
+	netlinkRouteDel     = netlink.RouteDel
+	netlinkRuleAdd      = netlink.RuleAdd
+	netlinkRuleDel      = netlink.RuleDel
+	netlinkLinkByName   = netlink.LinkByName
+	netlinkLinkList     = netlink.LinkList
+	netlinkAddrList     = netlink.AddrList
+)
+
 type naraboxRootHandler struct {
 	configPath     string
 	ctx            context.Context
+	cancel         context.CancelFunc
 	startedService *daemon.StartedService
 	stopOnce       sync.Once
 	stopChan       chan struct{}
 	reloadMu       sync.Mutex
+	stopping       atomic.Bool
+	lastGoodConfig []byte
 	dnsMu          sync.Mutex
 	dnsHijack      rootDnsHijack
 }
 
-func (h *naraboxRootHandler) setupDnsHijack(configBytes []byte) {
+func (h *naraboxRootHandler) setupDnsHijack(configBytes []byte) error {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
-	h.dnsHijack.setup(configBytes, naraboxUID)
+	return h.dnsHijack.setup(configBytes, naraboxUID)
 }
 
 func (h *naraboxRootHandler) cleanupDnsHijack() {
@@ -115,20 +132,64 @@ func (h *naraboxRootHandler) ServiceStop() error {
 	return nil
 }
 
+func (h *naraboxRootHandler) closeServices() {
+	// CloseService is internally serialized and idempotent; do not guard with sync.Once
+	// because a failed reload rollback can close the service while the daemon keeps running.
+	_ = h.startedService.CloseService()
+}
+
+// applyConfigLocked applies newContent and rolls back to lastGoodConfig on failure.
+// Caller must hold reloadMu.
+func (h *naraboxRootHandler) applyConfigLocked(newContent []byte) error {
+	h.cleanupDnsHijack()
+	err := h.startedService.StartOrReloadService(h.ctx, string(newContent), nil)
+	if err != nil {
+		_ = h.rollbackConfigLocked("reload failed")
+		flushAndroidDnsCache()
+		return E.Cause(err, "reload root tun service")
+	}
+	if hijackErr := h.setupDnsHijack(newContent); hijackErr != nil {
+		log.StdLogger().Error(E.Cause(hijackErr, "setup dns hijack after reload"))
+		if rbErr := h.rollbackConfigLocked("dns hijack failed"); rbErr == nil {
+			flushAndroidDnsCache()
+			return E.Cause(hijackErr, "setup dns hijack (rolled back)")
+		}
+		flushAndroidDnsCache()
+		return E.Cause(hijackErr, "setup dns hijack (rollback also failed)")
+	}
+	h.lastGoodConfig = append(h.lastGoodConfig[:0], newContent...)
+	return nil
+}
+
+func (h *naraboxRootHandler) rollbackConfigLocked(reason string) error {
+	if len(h.lastGoodConfig) == 0 {
+		h.closeServices()
+		return nil
+	}
+	log.StdLogger().Warn(reason, ", rolling back to last working configuration")
+	if rbErr := h.startedService.StartOrReloadService(h.ctx, string(h.lastGoodConfig), nil); rbErr != nil {
+		log.StdLogger().Error(E.Cause(rbErr, "rollback root tun service failed"))
+		h.closeServices()
+		return rbErr
+	}
+	if hijackErr := h.setupDnsHijack(h.lastGoodConfig); hijackErr != nil {
+		log.StdLogger().Error(E.Cause(hijackErr, "restore dns hijack on rollback failed"))
+		return hijackErr
+	}
+	return nil
+}
+
 func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
 	h.reloadMu.Lock()
 	defer h.reloadMu.Unlock()
+	if h.stopping.Load() {
+		return os.ErrClosed
+	}
 	content, err := os.ReadFile(h.configPath)
 	if err != nil {
 		return E.Cause(err, "read config for reload")
 	}
-	h.cleanupDnsHijack()
-	if err := h.startedService.StartOrReloadService(h.ctx, string(content), nil); err != nil {
-		flushAndroidDnsCache()
-		return err
-	}
-	h.setupDnsHijack(content)
-	return nil
+	return h.applyConfigLocked(content)
 }
 
 func (h *naraboxRootHandler) SystemProxyStatus() (*daemon.SystemProxyStatus, error) {
@@ -146,48 +207,66 @@ func (h *naraboxRootHandler) TriggerNativeCrash() error {
 	return E.New("native crash trigger unavailable")
 }
 
-func runNaraboxRoot() error {
+func runNaraboxRoot(cmd *cobra.Command) error {
 	configPath := naraboxConfigFile
-	if configPath == "" && len(configPaths) > 0 {
+	explicitFlag := naraboxConfigFile != "" || cmd.Flags().Changed("config-file")
+	if !explicitFlag && cmd.Flags().Changed("config") && len(configPaths) > 0 {
 		configPath = configPaths[0]
+		explicitFlag = true
 	}
-	if configPath == "" {
+	if !explicitFlag || configPath == "" {
 		return E.New("--config-file is required")
 	}
+	// Resolve absolute path before chdir into working dir.
+	absConfigPath, err := filepath.Abs(configPath)
+	if err != nil {
+		return E.Cause(err, "resolve config path")
+	}
+	configPath = absConfigPath
 	if naraboxBaseDir == "" {
 		return E.New("--base-dir is required")
 	}
 	if naraboxWorkingDir == "" {
 		return E.New("--working-dir is required")
 	}
+	absBaseDir, err := filepath.Abs(naraboxBaseDir)
+	if err != nil {
+		return E.Cause(err, "resolve base dir")
+	}
+	absWorkingDir, err := filepath.Abs(naraboxWorkingDir)
+	if err != nil {
+		return E.Cause(err, "resolve working dir")
+	}
 	tempDir := naraboxTempDir
 	if tempDir == "" {
 		tempDir = os.TempDir()
 	}
 
-	if err := os.MkdirAll(naraboxBaseDir, 0o755); err != nil {
+	if err := os.MkdirAll(absBaseDir, 0o755); err != nil {
 		return E.Cause(err, "create base dir")
 	}
-	if err := os.MkdirAll(naraboxWorkingDir, 0o755); err != nil {
+	if err := os.MkdirAll(absWorkingDir, 0o755); err != nil {
 		return E.Cause(err, "create working dir")
 	}
-	if err := os.Chdir(naraboxWorkingDir); err != nil {
+	if err := os.Chdir(absWorkingDir); err != nil {
 		return E.Cause(err, "chdir working dir")
 	}
 
 	ctx := context.Background()
-	ctx = filemanager.WithDefault(ctx, naraboxWorkingDir, tempDir, naraboxUID, naraboxGID)
+	ctx = filemanager.WithDefault(ctx, absWorkingDir, tempDir, naraboxUID, naraboxGID)
 	// Match libbox/boxdd: let daemon's deprecated.ContextWithCollector report warnings
 	// to the UI instead of fatally terminating the daemon via stderrManager.
 	// Do NOT register adapter.PlatformInterface so protocol/tun uses native Linux/Android TUN + auto_route/auto_redirect.
 	ctx = include.Context(ctx)
+	ctx, cancel := context.WithCancel(ctx)
 
 	handler := &naraboxRootHandler{
 		configPath: configPath,
 		ctx:        ctx,
+		cancel:     cancel,
 		stopChan:   make(chan struct{}),
 		dnsHijack: rootDnsHijack{
-			prioFile: filepath.Join(naraboxBaseDir, "root-tun-dns.prio"),
+			rulesFile: filepath.Join(absBaseDir, "root-tun-dns.rules"),
 		},
 	}
 	startedService := daemon.NewStartedService(daemon.ServiceOptions{
@@ -200,28 +279,41 @@ func runNaraboxRoot() error {
 		Handler: handler,
 	})
 
+	cleanupPIDFile := func() {
+		if naraboxPIDFile != "" {
+			_ = os.Remove(naraboxPIDFile)
+		}
+	}
+	failCleanup := func() {
+		handler.stopping.Store(true)
+		handler.cancel()
+		handler.cleanupDnsHijack()
+		handler.closeServices()
+		startedService.Close()
+		flushAndroidDnsCache()
+		cleanupPIDFile()
+	}
+
 	if naraboxPIDFile != "" {
 		_ = os.WriteFile(naraboxPIDFile, []byte(strconv.Itoa(os.Getpid())), 0o644)
 	}
 
 	configBytes, err := os.ReadFile(configPath)
 	if err != nil {
-		startedService.Close()
-		if naraboxPIDFile != "" {
-			_ = os.Remove(naraboxPIDFile)
-		}
+		failCleanup()
 		return E.Cause(err, "read config")
 	}
 	if err := startedService.StartOrReloadService(ctx, string(configBytes), nil); err != nil {
-		startedService.Close()
-		if naraboxPIDFile != "" {
-			_ = os.Remove(naraboxPIDFile)
-		}
+		failCleanup()
 		return E.Cause(err, "start root tun service")
 	}
-	handler.setupDnsHijack(configBytes)
+	handler.lastGoodConfig = append([]byte(nil), configBytes...)
+	if err := handler.setupDnsHijack(configBytes); err != nil {
+		failCleanup()
+		return E.Cause(err, "setup root dns hijack")
+	}
 
-	sockPath := filepath.Join(naraboxBaseDir, "command.sock")
+	sockPath := filepath.Join(absBaseDir, "command.sock")
 	_ = os.Remove(sockPath)
 	oldUmask := unix.Umask(0o077)
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{
@@ -230,26 +322,14 @@ func runNaraboxRoot() error {
 	})
 	unix.Umask(oldUmask)
 	if err != nil {
-		handler.cleanupDnsHijack()
-		_ = startedService.CloseService()
-		startedService.Close()
-		flushAndroidDnsCache()
-		if naraboxPIDFile != "" {
-			_ = os.Remove(naraboxPIDFile)
-		}
+		failCleanup()
 		return E.Cause(err, "listen command socket")
 	}
 	if naraboxUID >= 0 && naraboxGID >= 0 {
 		if chownErr := os.Chown(sockPath, naraboxUID, naraboxGID); chownErr != nil {
 			_ = listener.Close()
 			_ = os.Remove(sockPath)
-			handler.cleanupDnsHijack()
-			_ = startedService.CloseService()
-			startedService.Close()
-			flushAndroidDnsCache()
-			if naraboxPIDFile != "" {
-				_ = os.Remove(naraboxPIDFile)
-			}
+			failCleanup()
 			return E.Cause(chownErr, "chown command socket")
 		}
 	}
@@ -270,8 +350,23 @@ func runNaraboxRoot() error {
 		_ = grpcServer.Serve(listener)
 	}()
 
+	// Watchdog: if the owning Android app has no remaining processes (force-stop, uninstall,
+	// SIGKILL of app process), stop cleanly so TUN/iptables rules do not outlive the app forever.
+	if runtime.GOOS == "android" && naraboxUID >= 0 {
+		go runAppUIDWatchdog(ctx, naraboxUID, func() {
+			_ = handler.ServiceStop()
+		})
+	}
+
 	cleanup := func() {
+		handler.stopping.Store(true)
+		handler.reloadMu.Lock()
+		handler.cancel()
 		handler.cleanupDnsHijack()
+		handler.closeServices()
+		startedService.Close()
+		handler.reloadMu.Unlock()
+
 		stopped := make(chan struct{})
 		go func() {
 			grpcServer.GracefulStop()
@@ -283,15 +378,11 @@ func runNaraboxRoot() error {
 			grpcServer.Stop()
 		}
 		common.Close(listener)
-		_ = startedService.CloseService()
-		startedService.Close()
 		flushAndroidDnsCache()
 		_ = os.Remove(sockPath)
-		if naraboxPIDFile != "" {
-			_ = os.Remove(naraboxPIDFile)
-		}
+		cleanupPIDFile()
 		if naraboxUID >= 0 && naraboxGID >= 0 {
-			chownRecursive(naraboxWorkingDir, naraboxUID, naraboxGID)
+			chownRecursive(absWorkingDir, naraboxUID, naraboxGID)
 		}
 	}
 
@@ -318,12 +409,59 @@ func runNaraboxRoot() error {
 	}
 }
 
+func runAppUIDWatchdog(ctx context.Context, uid int, stop func()) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	missingChecks := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if hasProcessWithUID(uid) {
+				missingChecks = 0
+				continue
+			}
+			missingChecks++
+			if missingChecks >= 3 {
+				log.StdLogger().Info("no processes remain for app uid ", uid, ", stopping root daemon")
+				stop()
+				return
+			}
+		}
+	}
+}
+
+func hasProcessWithUID(uid int) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		// If /proc cannot be read, do not kill the daemon spuriously.
+		return true
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "" || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		var st syscall.Stat_t
+		if err := syscall.Stat("/proc/"+name, &st); err == nil && int(st.Uid) == uid {
+			return true
+		}
+	}
+	return false
+}
+
 func chownRecursive(root string, uid, gid int) {
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
+		if err != nil || d == nil {
 			return nil
 		}
-		_ = os.Chown(path, uid, gid)
+		// Never follow symlinks here: chowning a symlink target outside workingDir
+		// could hand ownership of arbitrary root-owned files to the app UID.
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		_ = os.Lchown(path, uid, gid)
 		return nil
 	})
 }
@@ -341,13 +479,19 @@ type rootDnsConfig struct {
 	tunAddr6               netip.Addr
 	dns4                   netip.Addr
 	dns6                   netip.Addr
+	excludedUIDRanges      []ranges.Range[uint32]
 }
 
 func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
+	return parseRootDnsConfigForOS(configBytes, runtime.GOOS == "android")
+}
+
+func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig, error) {
 	var raw struct {
 		Inbounds []struct {
 			Type                   string                     `json:"type"`
 			InterfaceName          string                     `json:"interface_name"`
+			AutoRoute              bool                       `json:"auto_route"`
 			AutoRedirect           bool                       `json:"auto_redirect"`
 			AutoRedirectInputMark  json.RawMessage            `json:"auto_redirect_input_mark"`
 			AutoRedirectOutputMark json.RawMessage            `json:"auto_redirect_output_mark"`
@@ -355,6 +499,10 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 			DNSMode                string                     `json:"dns_mode"`
 			Address                badoption.Listable[string] `json:"address"`
 			DNSAddress             badoption.Listable[string] `json:"dns_address"`
+			IncludeUID             badoption.Listable[uint32] `json:"include_uid"`
+			IncludeUIDRange        badoption.Listable[string] `json:"include_uid_range"`
+			ExcludeUID             badoption.Listable[uint32] `json:"exclude_uid"`
+			ExcludeUIDRange        badoption.Listable[string] `json:"exclude_uid_range"`
 			IPRoute2TableIndex     int                        `json:"iproute2_table_index"`
 			IPRoute2RuleIndex      int                        `json:"iproute2_rule_index"`
 		} `json:"inbounds"`
@@ -365,12 +513,16 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 	if err := json.Unmarshal(configBytes, &raw); err != nil {
 		return nil, err
 	}
+	defaultInputMark, defaultOutputMark, defaultResetMark := defaultAutoRedirectMarksForOS(isAndroid)
 	for _, inb := range raw.Inbounds {
 		if inb.Type != "tun" {
 			continue
 		}
-		if inb.DNSMode == tun.DNSModeDisabled || inb.DNSMode == tun.DNSModeNative {
-			return nil, nil
+		autoRoute := inb.AutoRoute || inb.AutoRedirect
+		tunOpts := tun.Options{DNSMode: inb.DNSMode, AutoRoute: autoRoute}
+		dnsMode := tunOpts.DNSModeOrDefault()
+		if dnsMode != tun.DNSModeHijack {
+			continue
 		}
 		var inet4Prefixes, inet6Prefixes []netip.Prefix
 		for _, s := range inb.Address {
@@ -385,6 +537,8 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 			}
 		}
 		var dns4, dns6 netip.Addr
+		// Match sing-tun Inet4/6DNSAddress(): when dns_address is non-empty, filter it
+		// strictly without Next() fallback; and a family requires a TUN prefix of that family.
 		for _, s := range inb.DNSAddress {
 			addr, err := netip.ParseAddr(s)
 			if err != nil {
@@ -396,24 +550,19 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 				dns6 = addr
 			}
 		}
-		var tunAddr4, tunAddr6 netip.Addr
-		if len(inet4Prefixes) > 0 {
-			tunAddr4 = inet4Prefixes[0].Addr()
-			if !dns4.IsValid() && tun.HasNextAddress(inet4Prefixes[0], 1) {
-				dns4 = inet4Prefixes[0].Addr().Next()
-			}
-		} else {
-			// Match sing-tun Options.Inet4DNSAddress(): ignore IPv4 dns_address when TUN has no IPv4 prefix.
+		if len(inet4Prefixes) == 0 {
 			dns4 = netip.Addr{}
 		}
-		if len(inet6Prefixes) > 0 {
-			tunAddr6 = inet6Prefixes[0].Addr()
-			if !dns6.IsValid() && tun.HasNextAddress(inet6Prefixes[0], 1) {
+		if len(inet6Prefixes) == 0 {
+			dns6 = netip.Addr{}
+		}
+		if len(inb.DNSAddress) == 0 {
+			if len(inet4Prefixes) > 0 && tun.HasNextAddress(inet4Prefixes[0], 1) {
+				dns4 = inet4Prefixes[0].Addr().Next()
+			}
+			if len(inet6Prefixes) > 0 && tun.HasNextAddress(inet6Prefixes[0], 1) {
 				dns6 = inet6Prefixes[0].Addr().Next()
 			}
-		} else {
-			// Match sing-tun Options.Inet6DNSAddress(): ignore IPv6 dns_address when TUN has no IPv6 prefix.
-			dns6 = netip.Addr{}
 		}
 		tableIndex := inb.IPRoute2TableIndex
 		if tableIndex == 0 {
@@ -423,26 +572,77 @@ func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
 		if ruleIndex == 0 {
 			ruleIndex = tun.DefaultIPRoute2RuleIndex
 		}
+		includeUID, err := parseUIDListAndRanges(inb.IncludeUID, inb.IncludeUIDRange)
+		if err != nil {
+			return nil, E.Cause(err, "parse include_uid")
+		}
+		excludeUID, err := parseUIDListAndRanges(inb.ExcludeUID, inb.ExcludeUIDRange)
+		if err != nil {
+			return nil, E.Cause(err, "parse exclude_uid")
+		}
+		uidTunOpts := tun.Options{
+			IncludeUID: includeUID,
+			ExcludeUID: excludeUID,
+		}
+		excludedRanges := uidTunOpts.ExcludedRanges()
+
 		return &rootDnsConfig{
 			ifaceName:              inb.InterfaceName,
 			autoRedirect:           inb.AutoRedirect,
-			autoRedirectInputMark:  parseAutoRedirectMark(inb.AutoRedirectInputMark, tun.DefaultAutoRedirectInputMarkAndroid),
-			autoRedirectOutputMark: parseAutoRedirectMark(inb.AutoRedirectOutputMark, tun.DefaultAutoRedirectOutputMarkAndroid),
-			autoRedirectResetMark:  parseAutoRedirectMark(inb.AutoRedirectResetMark, tun.DefaultAutoRedirectResetMarkAndroid),
+			autoRedirectInputMark:  parseAutoRedirectMarkForOS(inb.AutoRedirectInputMark, defaultInputMark, isAndroid),
+			autoRedirectOutputMark: parseAutoRedirectMarkForOS(inb.AutoRedirectOutputMark, defaultOutputMark, isAndroid),
+			autoRedirectResetMark:  parseAutoRedirectMarkForOS(inb.AutoRedirectResetMark, defaultResetMark, isAndroid),
 			tableIndex:             tableIndex,
 			ruleIndex:              ruleIndex,
 			mark:                   parseOptionalMark(raw.Route.DefaultMark, defaultRootTunMark),
-			tunAddr4:               tunAddr4,
-			tunAddr6:               tunAddr6,
+			tunAddr4:               firstPrefixAddr(inet4Prefixes),
+			tunAddr6:               firstPrefixAddr(inet6Prefixes),
 			dns4:                   dns4,
 			dns6:                   dns6,
+			excludedUIDRanges:      excludedRanges,
 		}, nil
 	}
 	return nil, nil
 }
 
-func parseAutoRedirectMark(raw json.RawMessage, fallback uint32) uint32 {
-	return parseAutoRedirectMarkForOS(raw, fallback, runtime.GOOS == "android")
+func firstPrefixAddr(prefixes []netip.Prefix) netip.Addr {
+	if len(prefixes) == 0 {
+		return netip.Addr{}
+	}
+	return prefixes[0].Addr()
+}
+
+func defaultAutoRedirectMarksForOS(isAndroid bool) (uint32, uint32, uint32) {
+	if isAndroid {
+		return tun.DefaultAutoRedirectInputMarkAndroid, tun.DefaultAutoRedirectOutputMarkAndroid, tun.DefaultAutoRedirectResetMarkAndroid
+	}
+	return tun.DefaultAutoRedirectInputMark, tun.DefaultAutoRedirectOutputMark, tun.DefaultAutoRedirectResetMark
+}
+
+func parseUIDListAndRanges(single badoption.Listable[uint32], rangeList badoption.Listable[string]) ([]ranges.Range[uint32], error) {
+	out := make([]ranges.Range[uint32], 0, len(single)+len(rangeList))
+	for _, uid := range single {
+		out = append(out, ranges.NewSingle(uid))
+	}
+	for _, uidRange := range rangeList {
+		subIndex := strings.Index(uidRange, ":")
+		if subIndex <= 0 || subIndex == len(uidRange)-1 {
+			return nil, E.New("invalid uid range (want start:end): ", uidRange)
+		}
+		start, err := strconv.ParseUint(uidRange[:subIndex], 0, 32)
+		if err != nil {
+			return nil, E.Cause(err, "parse uid range start")
+		}
+		end, err := strconv.ParseUint(uidRange[subIndex+1:], 0, 32)
+		if err != nil {
+			return nil, E.Cause(err, "parse uid range end")
+		}
+		if start > end {
+			return nil, E.New("uid range start exceeds end: ", uidRange)
+		}
+		out = append(out, ranges.New(uint32(start), uint32(end)))
+	}
+	return out, nil
 }
 
 func parseAutoRedirectMarkForOS(raw json.RawMessage, fallback uint32, isAndroid bool) uint32 {
@@ -473,14 +673,14 @@ func parseOptionalMark(raw json.RawMessage, fallback uint32) uint32 {
 
 func findTunLink(ifaceName string, tunAddr4, tunAddr6 netip.Addr) (netlink.Link, error) {
 	if ifaceName != "" {
-		return netlink.LinkByName(ifaceName)
+		return netlinkLinkByName(ifaceName)
 	}
-	links, err := netlink.LinkList()
+	links, err := netlinkLinkList()
 	if err != nil {
 		return nil, err
 	}
 	for _, link := range links {
-		addrs, addrErr := netlink.AddrList(link, netlink.FAMILY_ALL)
+		addrs, addrErr := netlinkAddrList(link, netlink.FAMILY_ALL)
 		if addrErr != nil {
 			continue
 		}
@@ -502,29 +702,29 @@ func findTunLink(ifaceName string, tunAddr4, tunAddr6 netip.Addr) (netlink.Link,
 }
 
 type rootDnsHijack struct {
-	prioFile      string
+	rulesFile     string
 	tableIndex    int
 	rulePrio      int
 	dns4          netip.Addr
 	dns6          netip.Addr
-	tunLinkIndex  int
 	iptablesPath  string
 	ip6tablesPath string
 	v4Active      bool
 	v6NatActive   bool
 	v6BlockActive bool
+	addedRules    []*netlink.Rule
+	addedRoutes   []*netlink.Route
 }
 
-func (r *rootDnsHijack) setup(configBytes []byte, appUID int) {
+func (r *rootDnsHijack) setup(configBytes []byte, appUID int) error {
 	r.cleanup()
 
 	cfg, err := parseRootDnsConfig(configBytes)
 	if err != nil {
-		log.StdLogger().Warn("root dns hijack: parse config failed: ", err)
-		return
+		return E.Cause(err, "parse config")
 	}
 	if cfg == nil || (!cfg.dns4.IsValid() && !cfg.dns6.IsValid()) {
-		return
+		return nil
 	}
 
 	r.iptablesPath = resolveBinary("/system/bin/iptables", "iptables")
@@ -533,49 +733,50 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) {
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
 		if !cfg.dns6.IsValid() && r.ip6tablesPath != "" {
-			markMask := cfg.autoRedirectInputMark | cfg.autoRedirectOutputMark | cfg.autoRedirectResetMark
-			markExpr := fmt.Sprintf("0x%x/0x%x", cfg.autoRedirectOutputMark, markMask)
-			if err := r.setupIPv6Block(markExpr, appUID); err != nil {
+			markMask, tproxyMark := autoRedirectIPv6BlockMarkMaskForOS(cfg, runtime.GOOS == "android")
+			marks := []uint32{cfg.autoRedirectInputMark, cfg.autoRedirectOutputMark}
+			if tproxyMark != 0 {
+				marks = append(marks, tproxyMark)
+			}
+			if err := r.setupIPv6Block(markMask, marks, appUID, cfg.excludedUIDRanges); err != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
 			} else {
 				r.v6BlockActive = true
 			}
 		}
 		flushAndroidDnsCache()
-		return
+		return nil
 	}
 
 	tunLink, err := findTunLink(cfg.ifaceName, cfg.tunAddr4, cfg.tunAddr6)
 	if err != nil {
-		log.StdLogger().Warn("root dns hijack: ", err)
-		return
+		return E.Cause(err, "find tun link")
 	}
 
 	r.tableIndex = cfg.tableIndex
 	r.rulePrio = max(cfg.ruleIndex-1, 100)
-	if r.prioFile != "" {
-		_ = os.WriteFile(r.prioFile, []byte(strconv.Itoa(r.rulePrio)), 0o644)
-	}
 	r.dns4 = cfg.dns4
 	r.dns6 = cfg.dns6
-	r.tunLinkIndex = tunLink.Attrs().Index
 
-	markExpr := fmt.Sprintf("0x%x/0x%x", cfg.mark, cfg.mark)
-
-	if cfg.dns4.IsValid() && r.iptablesPath != "" {
-		if err := r.setupIPv4(tunLink, cfg.dns4, markExpr, appUID); err != nil {
-			log.StdLogger().Warn("root dns hijack ipv4 failed: ", err)
-		} else {
-			r.v4Active = true
+	marks := []uint32{cfg.mark}
+	if cfg.dns4.IsValid() {
+		if r.iptablesPath == "" {
+			r.cleanup()
+			return E.New("iptables binary not found for ipv4 dns hijack")
 		}
+		if err := r.setupIPv4(tunLink, cfg.dns4, cfg.mark, appUID, cfg.excludedUIDRanges); err != nil {
+			r.cleanup()
+			return E.Cause(err, "ipv4 dns hijack")
+		}
+		r.v4Active = true
 	}
 
 	if r.ip6tablesPath != "" {
 		if cfg.dns6.IsValid() {
-			if err := r.setupIPv6Nat(tunLink, cfg.dns6, markExpr, appUID); err != nil {
+			if err := r.setupIPv6Nat(tunLink, cfg.dns6, cfg.mark, appUID, cfg.excludedUIDRanges); err != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable, blocking ipv6 dns to force ipv4 fallback: ", err)
 				r.cleanupIPv6Nat()
-				if blockErr := r.setupIPv6Block(markExpr, appUID); blockErr != nil {
+				if blockErr := r.setupIPv6Block(cfg.mark, marks, appUID, cfg.excludedUIDRanges); blockErr != nil {
 					log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 				} else {
 					r.v6BlockActive = true
@@ -584,7 +785,7 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) {
 				r.v6NatActive = true
 			}
 		} else {
-			if blockErr := r.setupIPv6Block(markExpr, appUID); blockErr != nil {
+			if blockErr := r.setupIPv6Block(cfg.mark, marks, appUID, cfg.excludedUIDRanges); blockErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 			} else {
 				r.v6BlockActive = true
@@ -592,45 +793,106 @@ func (r *rootDnsHijack) setup(configBytes []byte, appUID int) {
 		}
 	}
 
+	r.saveRulesFile()
 	flushAndroidDnsCache()
 	log.StdLogger().Info(
 		"root dns hijack configured: iface=", tunLink.Attrs().Name,
 		" table=", r.tableIndex,
 		" prio=", r.rulePrio,
-		" mark=", markExpr,
 		" v4=", r.v4Active, "(", r.dns4, ")",
 		" v6nat=", r.v6NatActive, "(", r.dns6, ")",
 		" v6block=", r.v6BlockActive,
 	)
+	return nil
 }
 
-func (r *rootDnsHijack) setupIPv4(tunLink netlink.Link, dns4 netip.Addr, markExpr string, appUID int) error {
+// autoRedirectIPv6BlockMarkMask computes the sing-tun packet mark mask and tproxy mark
+// so our filter OUTPUT chain can exempt TUN-handled/bypassed packets and only catch
+// unmarked packets that escaped NFQUEUE (e.g. --queue-bypass).
+func autoRedirectIPv6BlockMarkMaskForOS(cfg *rootDnsConfig, isAndroid bool) (uint32, uint32) {
+	inMark := cfg.autoRedirectInputMark
+	outMark := cfg.autoRedirectOutputMark
+	resetMark := cfg.autoRedirectResetMark
+	markMask := inMark | outMark | resetMark
+	var tproxyMark uint32
+	if isAndroid {
+		androidMarkMask := markMask
+		freeBits := ^uint32(androidReservedMarkMask)
+		for bit := uint32(1); bit != 0; bit <<= 1 {
+			if freeBits&bit != 0 && androidMarkMask&bit == 0 {
+				tproxyMark = bit
+				break
+			}
+		}
+		markMask |= tproxyMark
+	}
+	return markMask, tproxyMark
+}
+
+func uidRangeString(r ranges.Range[uint32]) string {
+	if r.Start == r.End {
+		return strconv.FormatUint(uint64(r.Start), 10)
+	}
+	return fmt.Sprintf("%d-%d", r.Start, r.End)
+}
+
+func appendOwnerExcludeSteps(steps [][]string, table string, chain string, appUID int, excludedRanges []ranges.Range[uint32]) [][]string {
+	steps = append(steps, []string{"-w", "2", "-t", table, "-A", chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"})
+	if appUID > 0 {
+		steps = append(steps, []string{"-w", "2", "-t", table, "-A", chain, "-m", "owner", "--uid-owner", strconv.Itoa(appUID), "-j", "RETURN"})
+	}
+	seen := map[string]bool{}
+	for _, r := range excludedRanges {
+		s := uidRangeString(r)
+		if s == "0" || (appUID > 0 && s == strconv.Itoa(appUID)) {
+			continue
+		}
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		steps = append(steps, []string{"-w", "2", "-t", table, "-A", chain, "-m", "owner", "--uid-owner", s, "-j", "RETURN"})
+	}
+	return steps
+}
+
+func (r *rootDnsHijack) addRouteAndRule(route *netlink.Route, rule *netlink.Rule) error {
+	if err := netlinkRouteReplace(route); err != nil {
+		return err
+	}
+	r.addedRoutes = append(r.addedRoutes, route)
+	if err := netlinkRuleAdd(rule); err != nil {
+		return err
+	}
+	r.addedRules = append(r.addedRules, rule)
+	return nil
+}
+
+func (r *rootDnsHijack) setupIPv4(tunLink netlink.Link, dns4 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns4.AsSlice(), Mask: net.CIDRMask(32, 32)},
 		Table:     r.tableIndex,
-	}
-	if err := netlink.RouteReplace(route); err != nil {
-		return E.Cause(err, "add ipv4 dns route")
 	}
 	rule := netlink.NewRule()
 	rule.Family = unix.AF_INET
 	rule.Priority = r.rulePrio
 	rule.Dst = netip.PrefixFrom(dns4, 32)
 	rule.Table = r.tableIndex
-	if err := netlink.RuleAdd(rule); err != nil {
-		return E.Cause(err, "add ipv4 dns rule")
+	if err := r.addRouteAndRule(route, rule); err != nil {
+		return E.Cause(err, "add ipv4 dns route/rule")
 	}
 
 	_ = runIptables(r.iptablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain)
-	_ = runIptables(r.iptablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain)
+	if err := runIptables(r.iptablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain); err != nil {
+		return err
+	}
+	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 	steps := [][]string{
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "127.0.0.0/8", "-j", "RETURN"},
 	}
-	if appUID >= 0 {
-		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "owner", "--uid-owner", strconv.Itoa(appUID), "-j", "RETURN"})
-	}
+	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, excludedRanges)
 	target := net.JoinHostPort(dns4.String(), "53")
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
@@ -639,44 +901,38 @@ func (r *rootDnsHijack) setupIPv4(tunLink netlink.Link, dns4 netip.Addr, markExp
 	)
 	for _, args := range steps {
 		if err := runIptables(r.iptablesPath, args...); err != nil {
+			deleteChainFully(r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *rootDnsHijack) setupIPv6Nat(tunLink netlink.Link, dns6 netip.Addr, markExpr string, appUID int) error {
+func (r *rootDnsHijack) setupIPv6Nat(tunLink netlink.Link, dns6 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns6.AsSlice(), Mask: net.CIDRMask(128, 128)},
 		Table:     r.tableIndex,
-	}
-	if err := netlink.RouteReplace(route); err != nil {
-		return E.Cause(err, "add ipv6 dns route")
 	}
 	rule := netlink.NewRule()
 	rule.Family = unix.AF_INET6
 	rule.Priority = r.rulePrio
 	rule.Dst = netip.PrefixFrom(dns6, 128)
 	rule.Table = r.tableIndex
-	if err := netlink.RuleAdd(rule); err != nil {
-		return E.Cause(err, "add ipv6 dns rule")
+	if err := r.addRouteAndRule(route, rule); err != nil {
+		return E.Cause(err, "add ipv6 dns route/rule")
 	}
 
-	if err := runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain); err != nil {
-		// Chain may already exist or nat table unsupported; flush will verify nat table support.
-		_ = err
-	}
+	_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain)
 	if err := runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain); err != nil {
 		return err
 	}
+	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 	steps := [][]string{
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "::1/128", "-j", "RETURN"},
 	}
-	if appUID >= 0 {
-		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "owner", "--uid-owner", strconv.Itoa(appUID), "-j", "RETURN"})
-	}
+	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, excludedRanges)
 	target := net.JoinHostPort(dns6.String(), "53")
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
@@ -685,24 +941,25 @@ func (r *rootDnsHijack) setupIPv6Nat(tunLink netlink.Link, dns6 netip.Addr, mark
 	)
 	for _, args := range steps {
 		if err := runIptables(r.ip6tablesPath, args...); err != nil {
+			deleteChainFully(r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *rootDnsHijack) setupIPv6Block(markExpr string, appUID int) error {
+func (r *rootDnsHijack) setupIPv6Block(markMask uint32, exemptMarks []uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "filter", "-N", naraboxDnsV6BlockChain)
 	if err := runIptables(r.ip6tablesPath, "-w", "2", "-t", "filter", "-F", naraboxDnsV6BlockChain); err != nil {
 		return err
 	}
-	steps := [][]string{
-		{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
-		{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "::1/128", "-j", "RETURN"},
+	steps := [][]string{}
+	for _, m := range exemptMarks {
+		markExpr := fmt.Sprintf("0x%x/0x%x", m, markMask)
+		steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
-	if appUID >= 0 {
-		steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-m", "owner", "--uid-owner", strconv.Itoa(appUID), "-j", "RETURN"})
-	}
+	steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "::1/128", "-j", "RETURN"})
+	steps = appendOwnerExcludeSteps(steps, "filter", naraboxDnsV6BlockChain, appUID, excludedRanges)
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-p", "udp", "--dport", "53", "-j", "REJECT"},
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
@@ -710,40 +967,53 @@ func (r *rootDnsHijack) setupIPv6Block(markExpr string, appUID int) error {
 	)
 	for _, args := range steps {
 		if err := runIptables(r.ip6tablesPath, args...); err != nil {
+			deleteChainFully(r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain)
 			return err
 		}
 	}
 	return nil
 }
 
+func deleteChainFully(bin, table, hook, chain string) {
+	if bin == "" {
+		return
+	}
+	for i := 0; i < maxChainDeletePasses; i++ {
+		if err := runIptables(bin, "-w", "2", "-t", table, "-D", hook, "-j", chain); err != nil {
+			break
+		}
+	}
+	_ = runIptables(bin, "-w", "2", "-t", table, "-F", chain)
+	_ = runIptables(bin, "-w", "2", "-t", table, "-X", chain)
+}
+
 func (r *rootDnsHijack) cleanupIPv6Nat() {
 	if r.ip6tablesPath == "" {
 		r.ip6tablesPath = resolveBinary("/system/bin/ip6tables", "ip6tables")
 	}
-	if r.ip6tablesPath != "" {
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-D", "OUTPUT", "-j", naraboxDnsOutChain)
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain)
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-X", naraboxDnsOutChain)
-	}
-	if r.dns6.IsValid() && r.tableIndex > 0 && r.tunLinkIndex > 0 {
-		_ = netlink.RouteDel(&netlink.Route{
-			LinkIndex: r.tunLinkIndex,
-			Dst:       &net.IPNet{IP: r.dns6.AsSlice(), Mask: net.CIDRMask(128, 128)},
-			Table:     r.tableIndex,
-		})
-	}
-	targetPrio := r.rulePrio
-	if targetPrio <= 0 {
-		targetPrio = tun.DefaultIPRoute2RuleIndex - 1
-	}
-	if ruleList, err := netlink.RuleList(netlink.FAMILY_V6); err == nil {
-		for _, rule := range ruleList {
-			if rule.Priority == targetPrio && (r.tableIndex <= 0 || rule.Table == r.tableIndex) {
-				del := rule
-				_ = netlink.RuleDel(&del)
-			}
+	deleteChainFully(r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
+
+	// Only remove the exact IPv6 rules/routes we installed (never scan-delete by priority).
+	keptRules := make([]*netlink.Rule, 0, len(r.addedRules))
+	for _, rule := range r.addedRules {
+		if rule.Family == unix.AF_INET6 {
+			_ = netlinkRuleDel(rule)
+		} else {
+			keptRules = append(keptRules, rule)
 		}
 	}
+	r.addedRules = keptRules
+
+	keptRoutes := make([]*netlink.Route, 0, len(r.addedRoutes))
+	for _, route := range r.addedRoutes {
+		if route.Dst != nil && route.Dst.IP.To4() == nil {
+			_ = netlinkRouteDel(route)
+		} else {
+			keptRoutes = append(keptRoutes, route)
+		}
+	}
+	r.addedRoutes = keptRoutes
+	r.v6NatActive = false
 }
 
 func (r *rootDnsHijack) cleanup() {
@@ -753,58 +1023,58 @@ func (r *rootDnsHijack) cleanup() {
 	if r.ip6tablesPath == "" {
 		r.ip6tablesPath = resolveBinary("/system/bin/ip6tables", "ip6tables")
 	}
-	if r.iptablesPath != "" {
-		_ = runIptables(r.iptablesPath, "-w", "2", "-t", "nat", "-D", "OUTPUT", "-j", naraboxDnsOutChain)
-		_ = runIptables(r.iptablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain)
-		_ = runIptables(r.iptablesPath, "-w", "2", "-t", "nat", "-X", naraboxDnsOutChain)
+	deleteChainFully(r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
+	deleteChainFully(r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
+	deleteChainFully(r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain)
+
+	// Delete only the exact netlink rules/routes added by this instance.
+	for _, rule := range r.addedRules {
+		_ = netlinkRuleDel(rule)
 	}
-	if r.ip6tablesPath != "" {
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-D", "OUTPUT", "-j", naraboxDnsOutChain)
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain)
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "nat", "-X", naraboxDnsOutChain)
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "filter", "-D", "OUTPUT", "-j", naraboxDnsV6BlockChain)
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "filter", "-F", naraboxDnsV6BlockChain)
-		_ = runIptables(r.ip6tablesPath, "-w", "2", "-t", "filter", "-X", naraboxDnsV6BlockChain)
+	r.addedRules = nil
+	for _, route := range r.addedRoutes {
+		_ = netlinkRouteDel(route)
 	}
-	targetPrio := r.rulePrio
-	if targetPrio <= 0 {
-		targetPrio = tun.DefaultIPRoute2RuleIndex - 1
-	}
-	if ruleList, err := netlink.RuleList(netlink.FAMILY_ALL); err == nil {
-		for _, rule := range ruleList {
-			if rule.Priority == targetPrio && (r.tableIndex <= 0 || rule.Table == r.tableIndex) {
-				del := rule
-				_ = netlink.RuleDel(&del)
-			}
-		}
-	}
-	if r.tableIndex > 0 && r.tunLinkIndex > 0 {
-		if r.dns4.IsValid() {
-			_ = netlink.RouteDel(&netlink.Route{
-				LinkIndex: r.tunLinkIndex,
-				Dst:       &net.IPNet{IP: r.dns4.AsSlice(), Mask: net.CIDRMask(32, 32)},
-				Table:     r.tableIndex,
-			})
-		}
-		if r.dns6.IsValid() {
-			_ = netlink.RouteDel(&netlink.Route{
-				LinkIndex: r.tunLinkIndex,
-				Dst:       &net.IPNet{IP: r.dns6.AsSlice(), Mask: net.CIDRMask(128, 128)},
-				Table:     r.tableIndex,
-			})
-		}
-	}
-	if r.prioFile != "" {
-		_ = os.Remove(r.prioFile)
-	}
+	r.addedRoutes = nil
+
+	r.removeRulesFile()
 	r.tableIndex = 0
 	r.rulePrio = 0
 	r.dns4 = netip.Addr{}
 	r.dns6 = netip.Addr{}
-	r.tunLinkIndex = 0
 	r.v4Active = false
 	r.v6NatActive = false
 	r.v6BlockActive = false
+}
+
+func (r *rootDnsHijack) saveRulesFile() {
+	if r.rulesFile == "" {
+		return
+	}
+	var sb strings.Builder
+	for _, rule := range r.addedRules {
+		if rule.Dst == (netip.Prefix{}) {
+			continue
+		}
+		family := "inet"
+		if rule.Family == unix.AF_INET6 {
+			family = "inet6"
+		}
+		fmt.Fprintf(&sb, "%s %d %d %s\n", family, rule.Priority, rule.Table, rule.Dst.String())
+	}
+	if sb.Len() == 0 {
+		return
+	}
+	tmp := r.rulesFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0o644); err == nil {
+		_ = os.Rename(tmp, r.rulesFile)
+	}
+}
+
+func (r *rootDnsHijack) removeRulesFile() {
+	if r.rulesFile != "" {
+		_ = os.Remove(r.rulesFile)
+	}
 }
 
 func resolveBinary(preferred, fallbackName string) string {
