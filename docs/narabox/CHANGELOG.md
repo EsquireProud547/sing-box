@@ -2,6 +2,22 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.5`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-24 — 同类启动/停止问题排查与清理
+
+在修复 Root TUN 自取消与 VPN `Bad address` 后，继续按同类问题（广播/状态自取消、非法 TUN 配置导致 `VpnService.Builder` 抛错、启动/停止时机竞态）全量排查客户端：
+
+- **VPN 包名白/黑名单冲突崩溃**：`VpnService.Builder` 同时调用 `addAllowedApplication` 与 `addDisallowedApplication` 会抛 `UnsupportedOperationException`；sing-box 会把 profile 的 `include_package`/`exclude_package` 与 App 的 per-app 设置 append 合并，两者同时非空时整个 VPN 启动失败。新增纯逻辑 `VpnPackagePolicy`：清洗 `#userId`/空项/重复项；冲突时优先 include 并丢弃 exclude（打 Warn），`VPNService.openTun()` 的包名添加改为 `tryAddApplication` 捕获任意异常并记录。
+- **非法 TUN 地址/路由/代理/MTU 导致启动失败**：
+  - `RuntimeTunInjector` 对所有模式清洗 `address`/`dns_address`/`route_address`/`route_exclude_address` 中的 loopback（`127.0.0.0/8`、`::1`）与 unspecified（`0.0.0.0`、`::`）条目；地址全部非法时回退 `172.19.0.1/30`；空路由列表移除键。不再依赖 `VPNService` 单点捕获。
+  - `VPNService.openTun()` 对 `setMtu`（<=0/溢出后为负跳过）、`setHttpProxy`（host 为空或端口不在 1..65535 跳过）、`addAddress`/`addDnsServer`/`addRoute`/`excludeRoute`（含 API<33 legacy range）均兜底；若全部地址被跳过则回退默认地址；若 IPv4/IPv6 路由全部被跳过则回退对应默认路由；`RoutePrefix.toIpPrefix()` 改用 `android.net.InetAddresses.parseNumericAddress`（不做 DNS 解析）。
+- **停止/生命周期响应性**：
+  - `RootTunService.stopService()` 在存在排队/在途 reload 时先 `RootDaemonController.stop()` 打断阻塞的同步命令客户端 RPC，再进清理锁，避免停止按钮被 reload 拖到 45s 超时。
+  - `RootTunService.onStartCommand` 启动协程兜底捕获未预期异常并 `stopAndAlert(Alert.StartService)`，不再卡在 `Starting`；`RootDaemonController.start()` 的兜底 catch 也执行 `stopInternal()` 清理半启动状态。
+  - `ServiceTransitions.awaitLibboxStoppedInternal` 将探测超时按“仍存活”处理，不再把繁忙的旧服务误判为已停止而抢跑 Root TUN 启动。
+  - `VPNService.onRevoke()` 改为向主线程 `Handler.post`，避免主线程 `runBlocking` 死锁/ANR。
+- **测试**：新增 `VpnPackagePolicyTest`（3 例）；`RuntimeTunInjectorTest` 增加 loopback/unspecified 清洗、地址回退、仅 loopback 路由移除键（VPN/ROOT_TUN 双模式，共 14 例）。`compileOtherDebugKotlin`、`testOtherDebugUnitTest`（25 例通过）、`spotlessCheck`、`assembleOtherRelease` 全通过。
+- **本轮 Release 产物**：`NaraBox-1.15.0-beta.5-arm64-v8a.apk` / `universal.apk` — 59,948,350 bytes，SHA-256 `1413207ab01355d9b94a7e25a58b9cca1892757053e512ba7c04ea2a8f9dfc1d`（签名证书不变，仅 Kotlin 层修复）。
+
 ## 2026-12-24 — Root TUN / VPN 启动失败修复（热修复）
 
 真机反馈：ROOT TUN 打开后立即进入“停止中”，VPN Service 报 `configure tun interface: Bad address`。定位到两个独立缺陷并修复：
