@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-box/daemon"
@@ -80,6 +81,7 @@ type naraboxRootHandler struct {
 	startedService *daemon.StartedService
 	stopOnce       sync.Once
 	stopChan       chan struct{}
+	reloadMu       sync.Mutex
 	dnsMu          sync.Mutex
 	dnsHijack      rootDnsHijack
 }
@@ -112,6 +114,8 @@ func (h *naraboxRootHandler) ServiceStop() error {
 }
 
 func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
+	h.reloadMu.Lock()
+	defer h.reloadMu.Unlock()
 	content, err := os.ReadFile(h.configPath)
 	if err != nil {
 		return E.Cause(err, "read config for reload")
@@ -195,7 +199,7 @@ func runNaraboxRoot() error {
 	})
 
 	if naraboxPIDFile != "" {
-		_ = os.WriteFile(naraboxPIDFile, []byte(intToString(os.Getpid())), 0o644)
+		_ = os.WriteFile(naraboxPIDFile, []byte(strconv.Itoa(os.Getpid())), 0o644)
 	}
 
 	configBytes, err := os.ReadFile(configPath)
@@ -217,10 +221,12 @@ func runNaraboxRoot() error {
 
 	sockPath := filepath.Join(naraboxBaseDir, "command.sock")
 	_ = os.Remove(sockPath)
+	oldUmask := unix.Umask(0o077)
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{
 		Name: sockPath,
 		Net:  "unix",
 	})
+	unix.Umask(oldUmask)
 	if err != nil {
 		handler.cleanupDnsHijack()
 		_ = startedService.CloseService()
@@ -264,7 +270,16 @@ func runNaraboxRoot() error {
 
 	cleanup := func() {
 		handler.cleanupDnsHijack()
-		grpcServer.Stop()
+		stopped := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(time.Second):
+			grpcServer.Stop()
+		}
 		common.Close(listener)
 		_ = startedService.CloseService()
 		startedService.Close()
@@ -309,28 +324,6 @@ func chownRecursive(root string, uid, gid int) {
 		_ = os.Chown(path, uid, gid)
 		return nil
 	})
-}
-
-func intToString(v int) string {
-	if v == 0 {
-		return "0"
-	}
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }
 
 type rootDnsConfig struct {
@@ -783,6 +776,11 @@ func (r *rootDnsHijack) cleanup() {
 	if r.prioFile != "" {
 		_ = os.Remove(r.prioFile)
 	}
+	r.tableIndex = 0
+	r.rulePrio = 0
+	r.dns4 = netip.Addr{}
+	r.dns6 = netip.Addr{}
+	r.tunLinkIndex = 0
 	r.v4Active = false
 	r.v6NatActive = false
 	r.v6BlockActive = false

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/sagernet/sing-tun"
@@ -65,4 +66,30 @@ func TestParseRootDnsConfigListableAndModes(t *testing.T) {
 	cfgDisabled, err := parseRootDnsConfig(disabledCfg)
 	require.NoError(t, err)
 	require.Nil(t, cfgDisabled)
+}
+
+func TestRootDnsHijackCleanupResetsState(t *testing.T) {
+	t.Parallel()
+
+	h := rootDnsHijack{
+		tableIndex:    2022,
+		rulePrio:      9099,
+		dns4:          netip.MustParseAddr("172.19.0.2"),
+		dns6:          netip.MustParseAddr("fdfe:dcba:9876::2"),
+		tunLinkIndex:  42,
+		iptablesPath:  "/nonexistent/iptables",
+		ip6tablesPath: "/nonexistent/ip6tables",
+		v4Active:      true,
+		v6NatActive:   true,
+		v6BlockActive: true,
+	}
+	h.cleanup()
+	require.Zero(t, h.tableIndex)
+	require.Zero(t, h.rulePrio)
+	require.False(t, h.dns4.IsValid())
+	require.False(t, h.dns6.IsValid())
+	require.Zero(t, h.tunLinkIndex)
+	require.False(t, h.v4Active)
+	require.False(t, h.v6NatActive)
+	require.False(t, h.v6BlockActive)
 }
