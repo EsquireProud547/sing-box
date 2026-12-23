@@ -46,7 +46,8 @@ Android 侧核心控制类位于 `app/src/main/java/io/nekohasekai/sfa/bg/`：
   - **配置文件名**：传给核心的运行时配置叫 `runtime-root.json`，核心不直接读取用户原始订阅配置，而是读取经覆写与 TUN 注入后的最终产物。
 - `VPNService.kt`：普通 Android VpnService 模式，继续使用 `libbox.aar`。本 fork 有一条重要原则：**保证上游 VPN 和 NORMAL 模式的行为不被 Root TUN 改动污染**（2026-12-23 已加固并落实到代码）：
   - `BoxService` 的 `overrideOptions()` 恢复上游原生实现，`Settings.autoRedirect` 和按应用包列表统一交给 libbox Go 侧 `daemon/instance.go` 应用（`AutoRedirect && AutoRoute`、包列表 append 语义完全一致）。若列表中残留 Root 多用户 `pkg#userId` 格式，会先去掉 `#` 后缀防止 VpnService API 抛异常。
-  - **默认零改动直通**：当没有启用的自定义覆写、也没有显式修改网络调参项（或开启了 `disableAllOverrides`）时，`compileForVpnOrNormal` 直接返回原始配置字节给 libbox，不做 JSON 往返、不剥离用户 TUN 字段、不强插 TUN inbound。
+  - **默认零改动直通**：当配置本身已含 `tun` 入站，且没有启用的自定义覆写、也没有显式修改网络调参项（或开启了 `disableAllOverrides`）时，`compileForVpnOrNormal` 直接返回原始配置字节给 libbox，不做 JSON 往返、不剥离用户 TUN 字段。
+  - **显式“VPN Service”模式保证生效**：`detectServiceMode()` 按 `Settings.runMode` 显式选择（VPN / NORMAL / ROOT_TUN）返回服务类型，绝不把用户选的 VPN 静默降级成 NORMAL `ProxyService`。若用户选 VPN Service 而配置缺少 `tun` 入站，会自动在编译阶段注入标准默认 TUN（`auto_route: true`、双栈地址）再交给 libbox，确保 VpnService 真正建立系统隧道；`auto_redirect` 与按应用代理仍由原生 `overrideOptions()` 处理。
   - 即使用户启用了自定义覆写或调参，VPN 模式下 `RuntimeTunInjector` 也只处理覆写与显式调参，绝不删 `include_uid`/`exclude_interface` 等字段、绝不给非 TUN 配置造 TUN，且 `auto_redirect` 与包列表不重复注入。
   - 订阅更新默认（`useProxy=false`）走上游 libbox 原生 HTTP 客户端（modernTLS、HTTP/2、Go 重定向）；只有用户显式打开“通过代理更新”开关时才使用本地 HTTP 代理连接（并读取 `subscription-userinfo`）。
 
