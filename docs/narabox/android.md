@@ -8,7 +8,7 @@
 
 - 应用名称：`NaraBox`（`settings.gradle.kts` 中 `rootProject.name = "NaraBox"`）。
 - Application ID：`io.narabox.android`（注意与 Kotlin 包名 `io.nekohasekai.sfa` 不同）。
-- 当前版本：见 `clients/android/version.properties`（`VERSION_NAME` 与上游核心版本对齐，例如 `1.15.0-beta.5`）。
+- 当前版本：见 `clients/android/version.properties`（`VERSION_NAME` 与上游核心版本对齐，例如 `1.15.0-beta.6`）。
 - ABI 限制：**仅支持 `arm64-v8a`**（`abiFilters` 和 `splits.abi` 均已写死，与 `scripts/build_core.sh` 只产出 arm64 二进制/AAR 对应）。
 - minSdk：默认 `24`；`otherLegacy` flavor 为 `23`（受 `quickjs-kt-android` 最低要求限制）。
 - 构建工具链：JDK 21、NDK `28.0.13004108`、Gradle Wrapper `9.7.0`、AGP/Kotlin Compose/KSP，已启用 detekt 与 Spotless（ktlint）。

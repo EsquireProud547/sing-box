@@ -1,6 +1,6 @@
 # NaraBox Fork 说明
 
-本仓库是基于上游 `SagerNet/sing-box`（当前基线 `v1.15.0-beta.5`）的个人 fork，为 **NaraBox** Android 客户端提供 Root TUN 独立守护进程（`sing-box narabox-root`）与配套移动端支持。
+本仓库是基于上游 `SagerNet/sing-box`（当前基线 `v1.15.0-beta.6`）的个人 fork，为 **NaraBox** Android 客户端提供 Root TUN 独立守护进程（`sing-box narabox-root`）与配套移动端支持。
 
 - [Fork 总览与快速构建](docs/narabox/README.md)
 - [narabox-root Root TUN 说明](docs/narabox/root-tun.md)

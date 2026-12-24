@@ -12,7 +12,7 @@
 
 **【当前阶段明确标注：本 Fork 暂不做 CI 更改】**
 
-上游继承来的 `.github/workflows/`（如 `lint.yml`、`test.yml`、`build.yml`）只在 `oldstable / stable / testing / unstable` 等分支 push 时触发，本 fork 的日常开发分支（`feat/android-1.15.0-beta.5` 等）不会自动触发 CI。**这是当前已知的、被人为接受的现状，不是让你去修的 Bug。**
+上游继承来的 `.github/workflows/`（如 `lint.yml`、`test.yml`、`build.yml`）只在 `oldstable / stable / testing / unstable` 等分支 push 时触发，本 fork 的日常开发分支（`feat/android-1.15.0-beta.6` 等）不会自动触发 CI。**这是当前已知的、被人为接受的现状，不是让你去修的 Bug。**
 
 未经用户在当前任务中**明确、单独地口头/文字授权**，你**绝对禁止**：
 
@@ -28,7 +28,7 @@
 
 ## 1. 先认清边界：哪些是上游代码，哪些是 Fork 定制
 
-动手前必须先确认改动落在哪一层。本 fork 的核心定制清单（`git diff v1.15.0-beta.5..HEAD`）目前仅包含：
+动手前必须先确认改动落在哪一层。本 fork 的核心定制清单（`git diff v1.15.0-beta.6..HEAD`）目前仅包含：
 
 | 文件/目录 | 性质 | 修改约束 |
 | --- | --- | --- |
@@ -43,7 +43,7 @@
 | `.gitmodules` | 指向 Android fork | 不要改动其他三个子模块 URL |
 | `clients/android` | Git 子模块（独立仓库） | 遵循第 5 节 Android 专项规则与两层提交规则 |
 
-> **已完成的上游零触碰还原（2026-12-23）**：`option/` 和 `route/` 目录与上游 `v1.15.0-beta.5` 已做到**逐字节一致**（曾有的 `FindProcess *bool` 魔改已彻底回滚，`route/router_find_process_test.go` 已删除）。原因：上游在 `C.IsAndroid && platformInterface != nil` 时强制开启 `FindLevelOwner` 是 Android VPN 按应用代理所依赖的原版行为；而 `narabox-root` 不注册 `adapter.PlatformInterface`（为 nil），上游原生 `bool` 逻辑在 Root TUN 下天然满足需求，无需改上游结构体。
+> **已完成的上游零触碰还原（2026-12-23）**：`option/` 和 `route/` 目录与上游 `v1.15.0-beta.6` 已做到**逐字节一致**（曾有的 `FindProcess *bool` 魔改已彻底回滚，`route/router_find_process_test.go` 已删除）。原因：上游在 `C.IsAndroid && platformInterface != nil` 时强制开启 `FindLevelOwner` 是 Android VPN 按应用代理所依赖的原版行为；而 `narabox-root` 不注册 `adapter.PlatformInterface`（为 nil），上游原生 `bool` 逻辑在 Root TUN 下天然满足需求，无需改上游结构体。
 
 **隔离原则（防止污染上游行为）**：
 
@@ -271,7 +271,7 @@ golangci-lint run ./cmd/sing-box/... ./route/...
 
 ## 8. 跟随上游升级的特别规矩
 
-如果用户要求“把上游新版本合进来”（例如从 `v1.15.0-beta.5` 升到下一个 beta）：
+如果用户要求“把上游新版本合进来”（例如从 `v1.15.0-beta.6` 升到下一个 beta）：
 
 1. **先建备份分支或 tag**，命名沿用仓库已有习惯 `backup/pre-<版本标识>-<短hash>`（仓库里已有 `backup/pre-beta5-7430b988` 先例）。
 2. 合并前检查子模块：Android 上游分支与 fork 分支也要先在 `clients/android` 内处理，不要在父仓用 `git submodule update --remote` 盲目把 Android 子模块指回上游官方仓库。

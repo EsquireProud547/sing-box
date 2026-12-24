@@ -1,6 +1,21 @@
 # NaraBox Fork 修复与验证记录
 
-本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.5`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
+本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
+
+## 2026-12-25 — 合并上游 v1.15.0-beta.6 并统一分支名
+
+- **备份**：主仓 `backup/pre-beta6-5b30931b2`、Android 子模块 `backup/pre-beta6-d0d3c56`（沿用 `backup/pre-beta5-*` 标签习惯）。
+- **分支**：主仓 `feat/android-1.15.0-beta.5` → `feat/android-1.15.0-beta.6`；Android 子模块 `feat/1.15.0-beta.5` → `feat/1.15.0-beta.6`。
+- **上游合并**：主仓合入 `v1.15.0-beta.6`（`ad93cbc1c`，21 文件）；Android 子模块合入上游 `dev` 的 `72d9c4f`（仅 `version.properties`）。CI 文件按上游原样同步（含移除 iOS Go patch 机制），未做 fork 侧 CI 定制。
+- **冲突解决**：保留 fork 在 `experimental/libbox/ffi.json` 的 `NDK_VERSION`、`with_gvisor`、`${NDK_VERSION}` 定制，同时合入上游 iOS ARM64 `overlay`；`command_socket_unix.go` 保留 `commandSocketPath()` 覆盖；`go.mod`/`go.sum`/`test/go.mod`/`test/go.sum` 与 `protocol/tailscale/endpoint.go` 采用上游（含 `sing-ffi v0.1.0-beta.6`、`sing-tailscale` 更新与 `TLSConfig.Clone()`）；`clients/android` gitlink 指向子模块新提交 `f980a15`。
+- **版本与文档**：`version.properties` 更新为 `VERSION_CODE=765` / `VERSION_NAME=1.15.0-beta.6` / `GO_VERSION=go1.27.5`；`scripts/build_core.sh` 默认版本与 `README.md`、`docs/narabox/{README,android,CHANGELOG,AI_AGENT_GUIDE}.md` 中基线/分支/示例引用统一为 beta.6（历史发布记录保留原样）。
+- **本地验证结果**：
+  - `gofmt -l cmd/sing-box route option experimental/libbox/command_socket_*.go` 输出为空，通过。
+  - `go build -o /dev/null ./cmd/sing-box`（无 tag）通过；全 tag + `release/LDFLAGS` 通过；`CGO_ENABLED=0 GOOS=android GOARCH=arm64` 交叉编译通过。
+  - `go test -race -count=1 ./cmd/sing-box/ ./route/...` 通过；`go test -ldflags "-checklinkname=0" ./experimental/libbox/` 通过。
+  - `./clients/android/scripts/build_core.sh` 重编 `libbox.aar`、`libbox-legacy.aar`、`jniLibs/arm64-v8a/libboxcore.so` 成功（NDK 30.0.16248370，`sing-ffi v0.1.0-beta.6`）。
+  - `./gradlew :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:spotlessCheck :app:assembleOtherDebug` BUILD SUCCESSFUL（3m10s）。
+- **远端状态**：主仓与 Android 子模块的新分支、合并提交及备份标签均未 push。
 
 ## 2026-12-24 — 同类启动/停止问题排查与清理
 
