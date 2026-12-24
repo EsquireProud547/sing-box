@@ -15,6 +15,7 @@
   - `go test -race -count=1 ./cmd/sing-box/ ./route/...` 通过；`go test -ldflags "-checklinkname=0" ./experimental/libbox/` 通过。
   - `./clients/android/scripts/build_core.sh` 重编 `libbox.aar`、`libbox-legacy.aar`、`jniLibs/arm64-v8a/libboxcore.so` 成功（NDK 30.0.16248370，`sing-ffi v0.1.0-beta.6`）。
   - `./gradlew :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:spotlessCheck :app:assembleOtherDebug` BUILD SUCCESSFUL（3m10s）。
+  - 复查：`go vet ./cmd/sing-box/` 通过；带 version ldflags 编译的 `sing-box version` 报 `1.15.0-beta.6` 且 `narabox-root` 子命令参数齐全；升级前后 fork 增量逐文件比对一致（`option/`、`route/` 与上游零 diff，narabox-root 5 文件与 libbox 补丁逐字节一致）；三份原生库内置版本字符串均为 `1.15.0-beta.6`。
 - **远端状态**：主仓与 Android 子模块的新分支、合并提交及备份标签均未 push。
 
 ## 2026-12-24 — 同类启动/停止问题排查与清理
@@ -92,6 +93,16 @@
 - 未向远端 push 任何分支/子模块。
 
 ## Release 构建记录
+
+### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765）
+
+- 命令：`cd clients/android && ./gradlew :app:assembleOtherRelease -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m" --max-workers=2`（BUILD SUCCESSFUL，7m58s；含 R8 `minifyOtherReleaseWithR8`、`lintVitalOtherRelease`、`packageOtherRelease`）。
+- 产物目录：`clients/android/app/build/outputs/apk/other/release/`
+  - `NaraBox-1.15.0-beta.6-arm64-v8a.apk` — 59,980,830 bytes，SHA-256 `a73108ba016a262566c72db050f4d77d343eed3a968503debc766479397c8ca2`
+  - `NaraBox-1.15.0-beta.6-universal.apk` — 同内容（仅 arm64 ABI），SHA-256 同上
+- 内容校验：`lib/arm64-v8a/libbox.so`（68,379,856 bytes）与 `lib/arm64-v8a/libboxcore.so`（62,718,210 bytes）均打入 APK，内置版本字符串均为 `1.15.0-beta.6`；manifest 为 `io.narabox.android`，`versionCode=765` / `versionName=1.15.0-beta.6`。
+- 签名校验（`apksigner verify`，build-tools 37.0.0）：V2 通过；证书 `CN=NaraBox Temp, OU=Dev, O=NaraBox, L=Dev, ST=Dev, C=CN`，证书 SHA-256 `4d121241282308442175a2cad3157e13305e57183d9095c66e64e33b79399779`（与上一版相同的测试用临时证书，非发布正式证书）。
+- 构建环境：JDK 21、Android SDK compileSdk 37、NDK 30.0.16248370（本机未装 28，脚本回退）、`sing-ffi v0.1.0-beta.6`、Gradle Wrapper 9.7.0。
 
 ### 2026-12-24 — `assembleOtherRelease`（1.15.0-beta.5 / versionCode 764）
 
