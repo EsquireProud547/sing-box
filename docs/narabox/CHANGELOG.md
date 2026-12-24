@@ -16,7 +16,7 @@
   - `./clients/android/scripts/build_core.sh` 重编 `libbox.aar`、`libbox-legacy.aar`、`jniLibs/arm64-v8a/libboxcore.so` 成功（NDK 30.0.16248370，`sing-ffi v0.1.0-beta.6`）。
   - `./gradlew :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:spotlessCheck :app:assembleOtherDebug` BUILD SUCCESSFUL（3m10s）。
   - 复查：`go vet ./cmd/sing-box/` 通过；带 version ldflags 编译的 `sing-box version` 报 `1.15.0-beta.6` 且 `narabox-root` 子命令参数齐全；升级前后 fork 增量逐文件比对一致（`option/`、`route/` 与上游零 diff，narabox-root 5 文件与 libbox 补丁逐字节一致）；三份原生库内置版本字符串均为 `1.15.0-beta.6`。
-- **远端状态**：主仓与 Android 子模块的新分支、合并提交及备份标签均未 push。
+- **远端状态**：已按「子模块 → 主仓」顺序推送至各自 `origin`（新分支与备份标签），未向 `upstream` 推送。
 
 ## 2026-12-24 — 同类启动/停止问题排查与清理
 
