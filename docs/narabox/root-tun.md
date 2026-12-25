@@ -50,10 +50,10 @@ libboxcore.so narabox-root \
 
 | 方式 | 行为 |
 | --- | --- |
-| 信号 `SIGHUP` | 信号在 `runNaraboxRoot` 入口即注册（早于任何副作用）；就绪后由信号 goroutine 投递到 `hupChan`，主循环启动独立 goroutine 调 `ServiceReload(ctx)`（不阻塞 SIGTERM/ServiceStop；多次 SIGHUP 由 `reloadMu` 串行化；启动阶段收到 SIGHUP 仅告警忽略），从 `--config-file` 重新读取配置 |
+| 信号 `SIGHUP` | 信号在 `runNaraboxRoot` 入口即注册（早于任何副作用）；就绪后由单重载 worker 通过容量 1 队列合并执行 `ServiceReload(ctx)`（不阻塞 SIGTERM/ServiceStop，突增 SIGHUP 最多合并为 1 在途 + 1 待执行；启动阶段收到 SIGHUP 仅告警忽略），从 `--config-file` 重新读取配置 |
 | gRPC `ManagedService.ReloadService` | 重新读取 `configPath` 并应用；请求 `ctx` 贯穿启动与 DNS 劫持安装，取消/超时会在提交 `lastGoodConfig` 前触发回滚 |
 | 信号 `SIGINT` / `SIGTERM` | 信号 goroutine 立即 cancel 上下文并置 `stopping`；若在启动期到达，执行完整 `failCleanup` 后优雅返回 `nil`（退出码 0）；运行期触发 `cleanup()` 先取消再等 `reloadMu` → 停 TUN/核心 → 清理 iptables（≤5s 预算）→ 优雅停 gRPC（超时 1 秒强停）→ 刷 DNS 缓存（≤2s）→ 删 socket/PID → `chown` 工作目录 |
-| 信号 `SIGUSR1` / `SIGUSR2` | Android Doze 休眠/唤醒联动（原子状态合并，不丢弃最新信号；启动期信号在就绪后补执行，且重载新实例自动延续 Doze 暂停态）：`SIGUSR1` 调用 `CloseIdleConnections()` + `PauseManager().DevicePause()` + `debug.FreeOSMemory()`，`SIGUSR2` 调用 `PauseManager().DeviceWake()`，降低熄屏待机功耗与常驻 RSS |
+| 信号 `SIGUSR1` / `SIGUSR2` | Android Doze 休眠/唤醒联动（原子状态合并并去重冗余信号，不丢弃最新信号也不因重复 `SIGUSR1` 触发多余 STW GC；启动期信号在就绪后补执行，且重载/回滚新实例自动延续 Doze 暂停态）：`SIGUSR1` 调用 `CloseIdleConnections()` + `PauseManager().DevicePause()` + `debug.FreeOSMemory()` 并使 UID 看门狗退避至 60s，`SIGUSR2` 调用 `PauseManager().DeviceWake()` 并立即唤醒看门狗恢复 10s 巡检 |
 | gRPC `ServiceStop` / App 触发停止 | 置 `stopping`、cancel 上下文并关闭 `stopChan`（`sync.Once` 保护），触发与 SIGTERM 相同的 `cleanup()` 流程 |
 
 **配置回滚机制（`applyConfigLocked`）**：
@@ -90,7 +90,7 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
 
 仅在 **`runtime.GOOS == "android"` 且 `--uid >= 0`** 时启用：
 
-- 每 10 秒巡检一次 App 存活状态：优先缓存上次命中的 PID 做单次 `syscall.Stat("/proc/<pid>")`（0 堆分配），仅在首次或缓存 PID 退出时用无排序 `Readdirnames(-1)` 回退扫描 `/proc`。
+- 活跃期每 10 秒巡检一次 App 存活状态，进入 Android Doze 休眠期自动退避至每 60 秒一次（减少 83% 待机唤醒，唤醒信号到达时立即恢复 10 秒间隔）：优先缓存上次命中的 PID 做单次 `syscall.Stat("/proc/<pid>")`（0 堆分配），仅在首次或缓存 PID 退出时用无排序 `Readdirnames(-1)` 回退扫描 `/proc`。
 - 连续 **3 次**（约 30 秒）都查不到该 UID 的任何进程时，认为 App 已被强制停止或卸载，主动触发 `ServiceStop()` 清理退出，避免 root TUN 在后台变成“孤儿进程”永久接管网络。
 - 如果 `/proc` 目录读取失败，视为“进程仍存在”，不会误杀守护进程。
 

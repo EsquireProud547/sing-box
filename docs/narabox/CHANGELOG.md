@@ -2,6 +2,31 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — TUN 资源/功耗深度优化与同类问题专项修复（第二轮）
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **Doze 自适应看门狗退避（省电 6 倍）**（`sys.go`、`run.go`）：`runAppUIDWatchdogWithPause()` 在 Android Doze 休眠期将 UID 探活间隔由 `10s` 自动退避至 `60s`（减少 83% 待机定时器唤醒），收到 `SIGUSR2` 唤醒信号时立即重置回 `10s`。
+- **Doze 重复信号去重防多余 STW GC & `SIGHUP` 单 worker 合并**（`service.go`、`run.go`）：`DevicePause()`/`DeviceWake()` 用 `desiredPaused.Swap(...)` 去重重复信号，避免重复触发 `runtimeDebug.FreeOSMemory()` 引起的全停 GC 与内核页回收；`SIGHUP` 改为单后台 worker + 容量 1 队列合并（1 在途 + 最多 1 待执行），消除突增信号派生无界协程的问题。
+- **跳过未激活 iptables 链的冗余拆链 fork**（`dns_hijack.go`）：`rootDnsHijack` 记录 `initialCleanDone`，首次全量清链（或超时恢复）之后，后续重载/退服仅对实际激活的链（`v4Active`/`v6NatActive`/`v6BlockActive`）调用 `iptables`/`ip6tables`，默认双栈 `auto_redirect` 模式下重载与退服拆链 fork 从 9+ 次降至 0 次。
+- **单测扩展至 44 例**（`hardening_test.go`）：新增 `TestCleanupSkipsInactiveChainsAfterInitialClean`、`TestWatchdogBacksOffDuringDozeAndResumesOnWake`。
+
+**Android 客户端（`clients/android`）**
+- **单次 `su` 脚本完成停止等待与 PID 核验，削减启停期 Shell 往返**（`RootDaemonController.kt`）：
+  - 新增 `buildStopAndWaitScript()` 将 `SIGTERM` → 9 秒内轮询 → `SIGKILL` → 3 秒内轮询收敛为单次 root shell 执行，并在发 `SIGTERM` 与 `SIGKILL` 前均核验 `/proc/<pid>/stat` 非僵尸且 `starttime` 一致（防 PID 复用误杀），将停服期最高 ~120 次 Java↔libsu 往返压至 1 次；
+  - `start()` 轮询改为每 100ms 零 `su` 探测 `LocalSocket`，每 400ms 才执行一次 `su` 核验进程存活，大幅减少启动期 root shell 抖动；`setDeviceIdle()` 在停服态直接早退；`syncBootScript()` 正确重抛 `CancellationException`。
+- **通知栏状态零冗余 JNI/字符串分配**（`ServiceNotification.kt`）：在 `notificationBuilderLock` 内缓存 `lastUplink`/`lastDownlink`，网速未变时跳过 `formatBytes()` JNI 调用、字符串拼接与通知构建；`close()` 在锁内同步重置缓存。
+- **同类生命周期、Doze 与取消吞没修复**（`BoxService.kt`、`ServiceTransitions.kt`、`RootPackageResolver.kt`、`UpdateProfileWork.kt`、`ServiceSettingsScreen.kt`、`ScriptOptionsSheet.kt`、`ProfilesCard.kt`、`EditProfileContentViewModel.kt`）：
+  - **修复 `ServiceTransitions.awaitLibboxStoppedInternal()` 误吞探测超时**：`withTimeoutOrNull(1_000L)` 内的 `runCatching` 改为显式重抛 `CancellationException`，修复 gRPC 探活超时被误判为“已停止”的反逻辑 bug；
+  - `BoxService` 的 `idleModeUpdates` 改为 `Channel.CONFLATED` 并在启动完成时同步初始 Doze 态、`startService()` 未转换成功时同步关闭 `fileDescriptor` 与 `DefaultNetworkMonitor`、`serviceReload0()` 成功后更新前台通知标题、`unregisterReceiver` 加 `runCatching` 保护、重抛 `CancellationException`；
+  - `RootPackageResolver.listAllUserPackagesResult()` 与 `UpdateProfileWork.doWork()` 正确重抛 `CancellationException`；
+  - `ServiceSettingsScreen` 开机脚本开关、`ScriptOptionsSheet` 选项保存、`ProfilesCard` 配置合并均迁移至 `ServiceTransitions.scope`，防止退出页面/关闭弹窗中途取消持久化；`EditProfileContentViewModel` 改为 `writeTextAtomically()`。
+- **单测扩展至 77 例**（`RootDaemonControllerScriptTest.kt`）：新增 `buildStopAndWaitScript` 单测。
+
+**本地验证结果**
+- Go：`gofmt` 为空、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 44 例全通过）、`go test -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译全通过。
+- 原生库：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 25 MB、`libbox-legacy.aar` 21 MB、`libboxcore.so` 5.8 KB，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 通过（77 项单测 0 失败）；`./gradlew :app:assembleOtherRelease` 成功（输出 `NaraBox-1.15.0-beta.6-arm64-v8a.apk`、`NaraBox-1.15.0-beta.6-universal.apk`，均 34M，含 R8 混淆与签名）。
+
 ## 2026-12-25 — 五次深度审计实证 bug 全量修复、原生库与 Release 重编
 
 **Go 核心（`experimental/naraboxroot/`）**
