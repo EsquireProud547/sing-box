@@ -260,3 +260,55 @@ func TestServiceReloadEnforcesServerTimeout(t *testing.T) {
 	h.stopping.Store(true)
 	require.ErrorIs(t, h.reportReloadFailure(context.Canceled, "stop", "start"), os.ErrClosed)
 }
+
+func TestApplyChainStepsUsesIptablesRestoreAtomicallyAndFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	iptPath := filepath.Join(dir, "iptables")
+	restorePath := filepath.Join(dir, "iptables-restore")
+	restoreLog := filepath.Join(dir, "restore.stdin")
+	iptLog := filepath.Join(dir, "ipt.log")
+
+	require.NoError(t, os.WriteFile(iptPath, []byte("#!/bin/sh\necho \"$*\" >> "+iptLog+"\nexit 0\n"), 0o755))
+	require.NoError(t, os.WriteFile(restorePath, []byte("#!/bin/sh\ncat > "+restoreLog+"\nexit 0\n"), 0o755))
+
+	steps := [][]string{
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"},
+		{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-j", naraboxDnsOutChain},
+	}
+	require.NoError(t, applyChainSteps(context.Background(), iptPath, "nat", "OUTPUT", naraboxDnsOutChain, steps))
+
+	payload, err := os.ReadFile(restoreLog)
+	require.NoError(t, err)
+	require.Contains(t, string(payload), "*nat\n:narabox-dns-out - [0:0]\n-F narabox-dns-out\n")
+	require.Contains(t, string(payload), "-A narabox-dns-out -m owner --uid-owner 0 -j RETURN\n")
+	require.Contains(t, string(payload), "-I OUTPUT 1 -j narabox-dns-out\nCOMMIT\n")
+	_, statErr := os.Stat(iptLog)
+	require.True(t, os.IsNotExist(statErr), "iptables-restore fast path must avoid per-rule iptables forks")
+
+	// When iptables-restore fails, applyChainSteps must fall back cleanly to sequential iptables.
+	require.NoError(t, os.WriteFile(restorePath, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	require.NoError(t, applyChainSteps(context.Background(), iptPath, "nat", "OUTPUT", naraboxDnsOutChain, steps))
+	seqLog, err := os.ReadFile(iptLog)
+	require.NoError(t, err)
+	require.Contains(t, string(seqLog), "-t nat -A narabox-dns-out -m owner --uid-owner 0 -j RETURN")
+}
+
+func TestHasProcessWithUIDProcCachesCurrentProcessPID(t *testing.T) {
+	uid := os.Getuid()
+	require.True(t, hasProcessWithUIDProc(uid))
+	watchdogPIDMu.Lock()
+	cachedUID := cachedWatchdogUID
+	cachedPID := cachedWatchdogPID
+	watchdogPIDMu.Unlock()
+	require.Equal(t, uid, cachedUID)
+	require.NotEmpty(t, cachedPID)
+	// Fast path check on cached PID must continue returning true.
+	require.True(t, hasProcessWithUIDProc(uid))
+}
+
+func TestDevicePauseAndWakeSafeWithNilService(t *testing.T) {
+	t.Parallel()
+	h := &naraboxRootHandler{}
+	h.DevicePause()
+	h.DeviceWake()
+}

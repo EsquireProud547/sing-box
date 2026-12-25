@@ -10,14 +10,17 @@ import (
 )
 
 var (
-	naraboxConfigFile  string
-	naraboxBaseDir     string
-	naraboxWorkingDir  string
-	naraboxTempDir     string
-	naraboxUID         int
-	naraboxGID         int
-	naraboxLogMaxLines int
-	naraboxPIDFile     string
+	naraboxConfigFile        string
+	naraboxBaseDir           string
+	naraboxWorkingDir        string
+	naraboxTempDir           string
+	naraboxUID               int
+	naraboxGID               int
+	naraboxLogMaxLines       int
+	naraboxPIDFile           string
+	naraboxOOMKillerEnabled  bool
+	naraboxOOMKillerDisabled bool
+	naraboxOOMMemoryLimit    uint64
 )
 
 var commandNaraboxRoot = &cobra.Command{
@@ -31,14 +34,17 @@ var commandNaraboxRoot = &cobra.Command{
 			configPath = configPaths[0]
 		}
 		err := naraboxroot.Run(naraboxroot.Options{
-			ConfigFile:  configPath,
-			BaseDir:     naraboxBaseDir,
-			WorkingDir:  naraboxWorkingDir,
-			TempDir:     naraboxTempDir,
-			UID:         naraboxUID,
-			GID:         naraboxGID,
-			LogMaxLines: naraboxLogMaxLines,
-			PIDFile:     naraboxPIDFile,
+			ConfigFile:        configPath,
+			BaseDir:           naraboxBaseDir,
+			WorkingDir:        naraboxWorkingDir,
+			TempDir:           naraboxTempDir,
+			UID:               naraboxUID,
+			GID:               naraboxGID,
+			LogMaxLines:       naraboxLogMaxLines,
+			PIDFile:           naraboxPIDFile,
+			OOMKillerEnabled:  naraboxOOMKillerEnabled,
+			OOMKillerDisabled: naraboxOOMKillerDisabled,
+			OOMMemoryLimit:    naraboxOOMMemoryLimit,
 		})
 		if err != nil {
 			log.Fatal(err)
@@ -55,5 +61,8 @@ func init() {
 	commandNaraboxRoot.Flags().IntVar(&naraboxGID, "gid", -1, "target Android app GID for socket and cache ownership")
 	commandNaraboxRoot.Flags().IntVar(&naraboxLogMaxLines, "log-max-lines", 3000, "maximum retained log lines")
 	commandNaraboxRoot.Flags().StringVar(&naraboxPIDFile, "pid-file", "", "optional PID file path")
+	commandNaraboxRoot.Flags().BoolVar(&naraboxOOMKillerEnabled, "oom-killer-enabled", false, "enable sing-box OOM killer and memory pressure hooks")
+	commandNaraboxRoot.Flags().BoolVar(&naraboxOOMKillerDisabled, "oom-killer-disabled", false, "keep OOM monitor/pressure active without killing")
+	commandNaraboxRoot.Flags().Uint64Var(&naraboxOOMMemoryLimit, "oom-memory-limit", 0, "optional OOM memory limit in bytes")
 	mainCommand.AddCommand(commandNaraboxRoot)
 }

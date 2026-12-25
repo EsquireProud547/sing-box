@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -188,10 +189,6 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 		return E.Cause(err, "add ipv4 dns route/rule")
 	}
 
-	_ = runIptablesContext(ctx, iptablesCommandTimeout, r.iptablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain)
-	if err := runIptablesContext(ctx, iptablesCommandTimeout, r.iptablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain); err != nil {
-		return err
-	}
 	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 	steps := [][]string{
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
@@ -207,13 +204,7 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
 		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-j", naraboxDnsOutChain},
 	)
-	for _, args := range steps {
-		if err := runIptablesContext(ctx, iptablesCommandTimeout, r.iptablesPath, args...); err != nil {
-			deleteChainFully(r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
-			return err
-		}
-	}
-	return nil
+	return applyChainSteps(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
 func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
@@ -231,10 +222,6 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 		return E.Cause(err, "add ipv6 dns route/rule")
 	}
 
-	_ = runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, "-w", "2", "-t", "nat", "-N", naraboxDnsOutChain)
-	if err := runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, "-w", "2", "-t", "nat", "-F", naraboxDnsOutChain); err != nil {
-		return err
-	}
 	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 	steps := [][]string{
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
@@ -249,20 +236,10 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
 		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-j", naraboxDnsOutChain},
 	)
-	for _, args := range steps {
-		if err := runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, args...); err != nil {
-			deleteChainFully(r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
-			return err
-		}
-	}
-	return nil
+	return applyChainSteps(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
 func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, excludedRanges []ranges.Range[uint32]) error {
-	_ = runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, "-w", "2", "-t", "filter", "-N", naraboxDnsV6BlockChain)
-	if err := runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, "-w", "2", "-t", "filter", "-F", naraboxDnsV6BlockChain); err != nil {
-		return err
-	}
 	steps := [][]string{}
 	for _, exemption := range exemptions {
 		markExpr := fmt.Sprintf("0x%x/0x%x", exemption.value, exemption.mask)
@@ -279,11 +256,88 @@ func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExe
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
 		[]string{"-w", "2", "-t", "filter", "-I", "OUTPUT", "1", "-j", naraboxDnsV6BlockChain},
 	)
+	return applyChainSteps(ctx, r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain, steps)
+}
+
+// resolveRestoreBinary finds the sibling iptables-restore / ip6tables-restore binary
+// next to bin so tests with fake iptables binaries do not accidentally invoke host restore tools.
+func resolveRestoreBinary(bin string) string {
+	if bin == "" {
+		return ""
+	}
+	candidate := filepath.Join(filepath.Dir(bin), filepath.Base(bin)+"-restore")
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		return candidate
+	}
+	return ""
+}
+
+// buildIptablesRestoreScript converts per-rule iptables CLI args into a single atomic
+// iptables-restore --noflush payload.
+func buildIptablesRestoreScript(table, chain string, steps [][]string) string {
+	var sb strings.Builder
+	sb.WriteByte('*')
+	sb.WriteString(table)
+	sb.WriteByte('\n')
+	sb.WriteByte(':')
+	sb.WriteString(chain)
+	sb.WriteString(" - [0:0]\n-F ")
+	sb.WriteString(chain)
+	sb.WriteByte('\n')
 	for _, args := range steps {
-		if err := runIptablesContext(ctx, iptablesCommandTimeout, r.ip6tablesPath, args...); err != nil {
-			deleteChainFully(r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain)
+		// Strip leading "-w 2 -t <table>" prefix already provided by iptables-restore header.
+		ruleArgs := args
+		for len(ruleArgs) >= 2 && (ruleArgs[0] == "-w" || ruleArgs[0] == "-t") {
+			ruleArgs = ruleArgs[2:]
+		}
+		sb.WriteString(strings.Join(ruleArgs, " "))
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("COMMIT\n")
+	return sb.String()
+}
+
+// applyChainSteps atomically installs a chain via iptables-restore --noflush when available
+// (avoiding O(N) subprocess forks for large per-app UID exclude lists), and falls back to
+// sequential iptables invocations if restore is absent or rejected by the ROM.
+func applyChainSteps(ctx context.Context, bin, table, hook, chain string, steps [][]string) error {
+	if restoreBin := resolveRestoreBinary(bin); restoreBin != "" {
+		payload := buildIptablesRestoreScript(table, chain, steps)
+		if err := runIptablesRestoreContext(ctx, iptablesCommandTimeout, restoreBin, payload); err == nil {
+			return nil
+		} else if ctx.Err() != nil {
+			deleteChainFully(bin, table, hook, chain)
 			return err
 		}
+		// Restore unavailable or incompatible flags (e.g. legacy wrapper without -w): fall back cleanly.
+		deleteChainFully(bin, table, hook, chain)
+	}
+
+	_ = runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-N", chain)
+	if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-F", chain); err != nil {
+		return err
+	}
+	for _, args := range steps {
+		if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, args...); err != nil {
+			deleteChainFully(bin, table, hook, chain)
+			return err
+		}
+	}
+	return nil
+}
+
+func runIptablesRestoreContext(parent context.Context, timeout time.Duration, restoreBin, payload string) error {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, restoreBin, "--noflush", "-w", "2")
+	cmd.Stdin = strings.NewReader(payload)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return E.Cause(ctxErr, restoreBin, " command timed out or canceled: ", strings.TrimSpace(string(out)))
+		}
+		return E.Cause(err, restoreBin, " --noflush: ", strings.TrimSpace(string(out)))
 	}
 	return nil
 }

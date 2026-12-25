@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -14,8 +16,14 @@ import (
 )
 
 var (
-	watchdogInterval  = 5 * time.Second
+	watchdogInterval  = 10 * time.Second
 	hasProcessWithUID = hasProcessWithUIDProc
+)
+
+var (
+	watchdogPIDMu     sync.Mutex
+	cachedWatchdogUID = -1
+	cachedWatchdogPID string
 )
 
 func runAppUIDWatchdog(ctx context.Context, uid int, stop func()) {
@@ -42,21 +50,54 @@ func runAppUIDWatchdog(ctx context.Context, uid int, stop func()) {
 }
 
 func hasProcessWithUIDProc(uid int) bool {
-	entries, err := os.ReadDir("/proc")
+	watchdogPIDMu.Lock()
+	cachedPID := ""
+	if cachedWatchdogUID == uid {
+		cachedPID = cachedWatchdogPID
+	}
+	watchdogPIDMu.Unlock()
+
+	// Fast path: 1 syscall check on the last known PID for this UID instead of scanning all of /proc.
+	if cachedPID != "" {
+		var st syscall.Stat_t
+		if err := syscall.Stat("/proc/"+cachedPID, &st); err == nil && int(st.Uid) == uid {
+			return true
+		}
+	}
+
+	// Slow path (only on first run or after cached PID exited): unsorted Readdirnames avoids
+	// os.ReadDir's full directory sort and DirEntry allocations.
+	procDir, err := os.Open("/proc")
 	if err != nil {
 		// If /proc cannot be read, do not kill the daemon spuriously.
 		return true
 	}
-	for _, entry := range entries {
-		name := entry.Name()
+	names, err := procDir.Readdirnames(-1)
+	_ = procDir.Close()
+	if err != nil {
+		return true
+	}
+	for _, name := range names {
 		if name == "" || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		if _, parseErr := strconv.Atoi(name); parseErr != nil {
 			continue
 		}
 		var st syscall.Stat_t
 		if err := syscall.Stat("/proc/"+name, &st); err == nil && int(st.Uid) == uid {
+			watchdogPIDMu.Lock()
+			cachedWatchdogUID = uid
+			cachedWatchdogPID = name
+			watchdogPIDMu.Unlock()
 			return true
 		}
 	}
+	watchdogPIDMu.Lock()
+	if cachedWatchdogUID == uid {
+		cachedWatchdogPID = ""
+	}
+	watchdogPIDMu.Unlock()
 	return false
 }
 

@@ -187,3 +187,35 @@ func (h *naraboxRootHandler) SetSystemProxyEnabled(enabled bool) error {
 func (h *naraboxRootHandler) TriggerNativeCrash() error {
 	return E.New("native crash trigger unavailable")
 }
+
+// DevicePause mirrors libbox CommandServer.Pause() when Android enters Doze idle mode:
+// closes idle connections and pauses background timers to cut standby battery drain.
+func (h *naraboxRootHandler) DevicePause() {
+	if h.startedService == nil || h.stopping.Load() {
+		return
+	}
+	instance := h.startedService.Instance()
+	if instance == nil {
+		return
+	}
+	if b := instance.Box(); b != nil {
+		b.CloseIdleConnections()
+	}
+	if pm := instance.PauseManager(); pm != nil {
+		pm.DevicePause()
+	}
+}
+
+// DeviceWake mirrors libbox CommandServer.Wake() when Android exits Doze idle mode.
+func (h *naraboxRootHandler) DeviceWake() {
+	if h.startedService == nil || h.stopping.Load() {
+		return
+	}
+	instance := h.startedService.Instance()
+	if instance == nil {
+		return
+	}
+	if pm := instance.PauseManager(); pm != nil {
+		pm.DeviceWake()
+	}
+}

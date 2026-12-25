@@ -7,11 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	runtimeDebug "runtime/debug"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/daemon"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service/filemanager"
@@ -42,14 +45,17 @@ const (
 
 // Options configures a narabox-root daemon instance.
 type Options struct {
-	ConfigFile  string
-	BaseDir     string
-	WorkingDir  string
-	TempDir     string
-	UID         int
-	GID         int
-	LogMaxLines int
-	PIDFile     string
+	ConfigFile        string
+	BaseDir           string
+	WorkingDir        string
+	TempDir           string
+	UID               int
+	GID               int
+	LogMaxLines       int
+	PIDFile           string
+	OOMKillerEnabled  bool
+	OOMKillerDisabled bool
+	OOMMemoryLimit    uint64
 }
 
 // RunArgs parses CLI-style arguments (as invoked by the Android launcher or CLI) and runs the daemon.
@@ -78,6 +84,9 @@ func RunArgs(args []string) error {
 	fs.IntVar(&opts.GID, "gid", -1, "target Android app GID for socket and cache ownership")
 	fs.IntVar(&opts.LogMaxLines, "log-max-lines", 3000, "maximum retained log lines")
 	fs.StringVar(&opts.PIDFile, "pid-file", "", "optional PID file path")
+	fs.BoolVar(&opts.OOMKillerEnabled, "oom-killer-enabled", false, "enable sing-box OOM killer and memory pressure hooks")
+	fs.BoolVar(&opts.OOMKillerDisabled, "oom-killer-disabled", false, "keep OOM monitor/pressure active without killing")
+	fs.Uint64Var(&opts.OOMMemoryLimit, "oom-memory-limit", 0, "optional OOM memory limit in bytes")
 	if err := fs.Parse(args); err != nil {
 		return E.Cause(err, "parse narabox-root flags")
 	}
@@ -205,8 +214,8 @@ func Run(opts Options) error {
 	// startup context and still runs failCleanup instead of the default immediate exit.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sigChan := make(chan os.Signal, 4)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	sigChan := make(chan os.Signal, 8)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2)
 	sigDone := make(chan struct{})
 	defer func() {
 		close(sigDone)
@@ -214,6 +223,7 @@ func Run(opts Options) error {
 	}()
 	termChan := make(chan struct{}, 1)
 	hupChan := make(chan struct{}, 1)
+	pauseChan := make(chan bool, 4)
 	var handlerPtr atomic.Pointer[naraboxRootHandler]
 	var startupDone atomic.Bool
 	go func() {
@@ -239,6 +249,20 @@ func Run(opts Options) error {
 					select {
 					case hupChan <- struct{}{}:
 					default:
+					}
+				case syscall.SIGUSR1:
+					if startupDone.Load() {
+						select {
+						case pauseChan <- true:
+						default:
+						}
+					}
+				case syscall.SIGUSR2:
+					if startupDone.Load() {
+						select {
+						case pauseChan <- false:
+						default:
+						}
 					}
 				}
 			case <-sigDone:
@@ -281,11 +305,19 @@ func Run(opts Options) error {
 			rulesFile: filepath.Join(absBaseDir, "root-tun-dns.rules"),
 		},
 	}
+	if opts.OOMKillerEnabled && opts.OOMMemoryLimit > 0 {
+		runtimeDebug.SetMemoryLimit(int64(oomkiller.RuntimeMemoryLimit(opts.OOMMemoryLimit)))
+		defer runtimeDebug.SetMemoryLimit(math.MaxInt64)
+	}
+
 	handlerPtr.Store(handler)
 	startedService := daemon.NewStartedService(daemon.ServiceOptions{
-		Context:     ctx,
-		Handler:     handler,
-		LogMaxLines: logMaxLines,
+		Context:           ctx,
+		Handler:           handler,
+		LogMaxLines:       logMaxLines,
+		OOMKillerEnabled:  opts.OOMKillerEnabled,
+		OOMKillerDisabled: opts.OOMKillerDisabled,
+		OOMMemoryLimit:    opts.OOMMemoryLimit,
 	})
 	handler.startedService = startedService
 	managedService := daemon.NewManagedService(daemon.ManagedServiceOptions{
@@ -435,6 +467,12 @@ func Run(opts Options) error {
 					log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
 				}
 			}()
+		case paused := <-pauseChan:
+			if paused {
+				handler.DevicePause()
+			} else {
+				handler.DeviceWake()
+			}
 		}
 	}
 }
