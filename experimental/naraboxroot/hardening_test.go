@@ -695,3 +695,155 @@ func TestDevicePauseAndWakeDeduplicateRedundantCalls(t *testing.T) {
 	require.False(t, handler.desiredPaused.Load())
 	require.False(t, started.Instance().PauseManager().IsDevicePaused())
 }
+
+func TestServiceReloadCancelsWhenDaemonContextCanceled(t *testing.T) {
+	dir := t.TempDir()
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	daemonCtx = filemanager.WithDefault(daemonCtx, dir, dir, -1, -1)
+	daemonCtx = include.Context(daemonCtx)
+
+	goodCfg := `{"log":{"level":"error"},"outbounds":[{"type":"direct","tag":"direct"}]}`
+	// auto_redirect + IPv4-only TUN triggers setupIPv6Block via ip6tables in setupDnsHijack.
+	reloadCfg := `{"log":{"level":"error"},"inbounds":[{"type":"tun","tag":"tun-in","address":["172.19.0.1/30"],"auto_route":true,"auto_redirect":true}],"outbounds":[{"type":"direct","tag":"direct"}]}`
+	cfgPath := filepath.Join(dir, "runtime-root.json")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(reloadCfg), 0o600))
+
+	fakeBinDir := t.TempDir()
+	ip6Marker := filepath.Join(dir, "ip6tables.started")
+	fakeIP6 := filepath.Join(fakeBinDir, "ip6tables")
+	script := "#!/bin/sh\necho started > " + ip6Marker + "\nsleep 5\nexit 0\n"
+	require.NoError(t, os.WriteFile(fakeIP6, []byte(script), 0o755))
+
+	// Stub resolveBinary paths indirectly by putting a slow ip6tables in PATH and verifying
+	// setupDnsHijack aborts promptly when daemonCtx cancels (even though gRPC ctx is uncanceled).
+	origSetupBudget := iptablesSetupBudget
+	origCleanupBudget := iptablesCleanupBudget
+	iptablesSetupBudget = 4 * time.Second
+	iptablesCleanupBudget = 200 * time.Millisecond
+	t.Cleanup(func() {
+		iptablesSetupBudget = origSetupBudget
+		iptablesCleanupBudget = origCleanupBudget
+	})
+
+	handler := &naraboxRootHandler{
+		configPath: cfgPath,
+		ctx:        daemonCtx,
+		cancel:     daemonCancel,
+		dnsHijack: rootDnsHijack{
+			ip6tablesPath:    fakeIP6,
+			cleaned:          true,
+			initialCleanDone: true,
+		},
+	}
+	started := daemon.NewStartedService(daemon.ServiceOptions{
+		Context: daemonCtx,
+		Handler: handler,
+	})
+	t.Cleanup(func() {
+		_ = started.CloseService()
+		started.Close()
+	})
+	handler.startedService = started
+	require.NoError(t, started.StartOrReloadService(daemonCtx, goodCfg, nil))
+	handler.lastGoodConfig = []byte(goodCfg)
+
+	// Run a gRPC-style reload with an independent Background context (not derived from daemonCtx).
+	// Directly test that canceling daemonCtx cancels the linked reloadCtx inside ServiceReload.
+	done := make(chan error, 1)
+	go func() {
+		// Rewrite config to a valid reloadable config, then simulate daemon stop while in-flight.
+		handler.reloadMu.Lock()
+		reloadCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		stopLink := context.AfterFunc(handler.ctx, cancel)
+		defer stopLink()
+		defer handler.reloadMu.Unlock()
+		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, nil)
+	}()
+
+	// Wait briefly for fake ip6tables to launch, then cancel daemonCtx (simulating SIGTERM).
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(ip6Marker); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	startCancel := time.Now()
+	handler.stopping.Store(true)
+	daemonCancel()
+
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		require.Less(t, time.Since(startCancel), 2*time.Second, "linked reload context must abort promptly on daemon cancel")
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload did not abort when daemon context was canceled")
+	}
+
+	// Verify ServiceReload links h.ctx via context.AfterFunc: even with an uncanceled gRPC
+	// context (Background) and stopping==false, a canceled daemonCtx aborts ServiceReload.
+	require.NoError(t, os.WriteFile(cfgPath, []byte(goodCfg), 0o600))
+	handler.stopping.Store(false)
+	err := handler.ServiceReload(context.Background())
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Also verify ServiceReload rejects immediately once stopping is set, even with uncanceled gRPC ctx.
+	handler.stopping.Store(true)
+	require.ErrorIs(t, handler.ServiceReload(context.Background()), os.ErrClosed)
+}
+
+func TestPauseWorkerAndAppliedPauseIdempotency(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = filemanager.WithDefault(ctx, dir, dir, -1, -1)
+	ctx = include.Context(ctx)
+	goodCfg := `{"log":{"level":"error"},"outbounds":[{"type":"direct","tag":"direct"}]}`
+
+	handler := &naraboxRootHandler{ctx: ctx}
+	started := daemon.NewStartedService(daemon.ServiceOptions{
+		Context: ctx,
+		Handler: handler,
+	})
+	t.Cleanup(func() {
+		_ = started.CloseService()
+		started.Close()
+	})
+	handler.startedService = started
+	require.NoError(t, started.StartOrReloadService(ctx, goodCfg, nil))
+
+	// Hold reloadMu as an in-flight reload would, set desiredPaused while reload applies it,
+	// and verify appliedPaused tracks the instance state accurately across reload.
+	handler.reloadMu.Lock()
+	handler.desiredPaused.Store(true)
+	handler.applyPauseLocked(true)
+	require.True(t, handler.appliedPaused)
+	require.True(t, started.Instance().PauseManager().IsDevicePaused())
+
+	// Reload starts a fresh instance; applyConfigLocked resets appliedPaused and re-applies pause.
+	require.NoError(t, handler.applyConfigLocked(ctx, []byte(goodCfg)))
+	require.True(t, handler.appliedPaused)
+	require.True(t, started.Instance().PauseManager().IsDevicePaused())
+	handler.reloadMu.Unlock()
+
+	// Verify runPauseWorker drains initial state and exits cleanly on cancel.
+	notify := make(chan struct{}, 1)
+	var calls atomic.Int32
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		runPauseWorker(ctx, notify, func() {
+			calls.Add(1)
+		})
+	}()
+	notify <- struct{}{}
+	require.Eventually(t, func() bool { return calls.Load() >= 2 }, time.Second, 10*time.Millisecond)
+	cancel()
+	select {
+	case <-workerDone:
+	case <-time.After(time.Second):
+		t.Fatal("pause worker did not exit on context cancellation")
+	}
+}

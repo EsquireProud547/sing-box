@@ -514,7 +514,9 @@ func Run(opts Options) error {
 	}
 
 	startupDone.Store(true)
-	applyPendingPause()
+	// Handle Doze pause/wake transitions on a dedicated worker so waiting on reloadMu
+	// during an in-flight reload never blocks the main event loop from handling stop signals.
+	go runPauseWorker(ctx, pauseNotify, applyPendingPause)
 	for {
 		select {
 		case <-handler.stopChan:
@@ -531,8 +533,25 @@ func Run(opts Options) error {
 			case reloadWorkChan <- struct{}{}:
 			default:
 			}
-		case <-pauseNotify:
-			applyPendingPause()
+		}
+	}
+}
+
+func runPauseWorker(ctx context.Context, notify <-chan struct{}, applyFn func()) {
+	// Drain any Doze signal that arrived before startup finished.
+	if ctx.Err() != nil {
+		return
+	}
+	applyFn()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-notify:
+			if ctx.Err() != nil {
+				return
+			}
+			applyFn()
 		}
 	}
 }

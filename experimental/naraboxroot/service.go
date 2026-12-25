@@ -30,6 +30,7 @@ type naraboxRootHandler struct {
 	reloadMu       sync.Mutex
 	stopping       atomic.Bool
 	desiredPaused  atomic.Bool
+	appliedPaused  bool
 	lastGoodConfig []byte
 	dnsMu          sync.Mutex
 	dnsHijack      rootDnsHijack
@@ -86,11 +87,17 @@ func (h *naraboxRootHandler) closeServices() {
 // applyConfigLocked applies newContent and rolls back to lastGoodConfig on failure or
 // cancellation (e.g. gRPC timeout). Caller must hold reloadMu.
 func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent []byte) error {
+	if h.stopping.Load() {
+		return os.ErrClosed
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return E.Cause(ctxErr, "reload canceled before apply")
 	}
 	hadHijack := h.hasActiveDnsHijack()
 	h.cleanupDnsHijack()
+	if h.stopping.Load() {
+		return os.ErrClosed
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// The old service is still running; restore its DNS hijack if the daemon is not stopping.
 		if !h.stopping.Load() && len(h.lastGoodConfig) > 0 {
@@ -105,9 +112,18 @@ func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent [
 	if err != nil {
 		return h.reportReloadFailure(err, "reload failed", "start new configuration")
 	}
+	// New instance starts unpaused; reset appliedPaused so Doze state is re-applied accurately.
+	h.appliedPaused = false
+	if h.stopping.Load() {
+		return os.ErrClosed
+	}
 	if hijackErr := h.setupDnsHijack(ctx, newContent); hijackErr != nil {
 		log.StdLogger().Error(E.Cause(hijackErr, "setup dns hijack after reload"))
 		return h.reportReloadFailure(hijackErr, "dns hijack failed", "setup dns hijack")
+	}
+	if h.stopping.Load() {
+		h.cleanupDnsHijack()
+		return os.ErrClosed
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// The caller gave up (e.g. client timeout): restore the previous working configuration
@@ -164,6 +180,7 @@ func (h *naraboxRootHandler) rollbackConfigLocked(reason string) (serviceErr err
 		h.closeServices()
 		return rbErr, nil
 	}
+	h.appliedPaused = false
 	if h.desiredPaused.Load() {
 		h.applyPauseLocked(true)
 	}
@@ -184,11 +201,21 @@ func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
 	if err != nil {
 		return E.Cause(err, "read config for reload")
 	}
-	reloadCtx := ctx
-	var cancel context.CancelFunc
+	var (
+		reloadCtx context.Context
+		cancel    context.CancelFunc
+	)
 	if reloadTimeout > 0 {
 		reloadCtx, cancel = context.WithTimeout(ctx, reloadTimeout)
-		defer cancel()
+	} else {
+		reloadCtx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+	// Link daemon lifetime cancellation (SIGTERM / ServiceStop) into reloadCtx so gRPC
+	// reloads whose request ctx is independent of h.ctx abort promptly and release reloadMu.
+	if h.ctx != nil {
+		stopLink := context.AfterFunc(h.ctx, cancel)
+		defer stopLink()
 	}
 	return h.applyConfigLocked(reloadCtx, content)
 }
@@ -238,6 +265,9 @@ func (h *naraboxRootHandler) applyPauseLocked(paused bool) {
 	if h.startedService == nil || h.stopping.Load() {
 		return
 	}
+	if h.appliedPaused == paused {
+		return
+	}
 	instance := h.startedService.Instance()
 	if instance == nil {
 		return
@@ -257,4 +287,5 @@ func (h *naraboxRootHandler) applyPauseLocked(paused bool) {
 			pm.DeviceWake()
 		}
 	}
+	h.appliedPaused = paused
 }
