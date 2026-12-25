@@ -2,6 +2,36 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 五次深度审计实证 bug 全量修复、原生库与 Release 重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **回滚保留 Doze 暂停态 & 关闭 DNS 劫持补刷缓存**（`service.go`）：`rollbackConfigLocked()` 在 `StartOrReloadService` 恢复 `lastGoodConfig` 后，若 `desiredPaused` 为真则补调 `applyPauseLocked(true)`，避免 Doze 期间失败重载唤醒回滚实例；`applyConfigLocked()` 新增 `hasActiveDnsHijack()`，从启用 DNS 劫持切换为关闭劫持时同样调用 `flushAndroidDnsCache()` 清空旧解析缓存。
+- **修复 `cleanup()` 超时误标 `cleaned = true` 与保留位 `default_mark` 告警**（`dns_hijack.go`、`dns_config.go`）：`cleanup()` 仅在 `ctx.Err() == nil`（预算内完整拆除链）时才置 `r.cleaned = true`，防止清理超时后下一次 `setup()` 跳过清理并用 `iptables-restore --noflush` 叠加重复 `OUTPUT` 跳转；Android 非 `auto_redirect` 模式下若自定义 `route.default_mark` 与 `netd` 保留掩码 `0xE31FFFFF` 重叠，记录明确的 Warn 告警。
+- **单测扩展至 42 例**（`hardening_test.go`）：新增 `TestCleanupTimeoutLeavesCleanedFalse`、`TestParseRootDnsConfigFlagsAndroidReservedDefaultMark`、`TestRollbackPreservesDesiredPausedAndFlushOnDisableHijack`。
+
+**Android 客户端（`clients/android`）**
+- **Root 守护进程并发串行化、代际保护与状态文件防损坏**（`RootDaemonController.kt`、`RootTunService.kt`、`ServiceTransitions.kt`、`Application.kt`）：
+  - `RootDaemonController` 引入 `operationMutex` 与 `launchGeneration` 代际号，串行化 `start`/`stop`/`probeRunning` 与 `reload` 前后状态读写（释放阻塞 45s gRPC RPC 期间的锁，通过新增无破坏性的 `signalTerminateIfRunning()` 快速中断在途重载），避免 `ServiceTransitions.stopEverythingLocked()`、`RootTunService.stopService()` 与 `onDestroy()` 后台线程并发执行 `stopInternal()` 误删新启动服务的路由、iptables 链或状态文件；
+  - `RootTunService` 暴露 `awaitStopped()` 供 `ServiceTransitions.stopEverythingLocked()` 等待完整退服，`onDestroy()` 传入 `expectedGeneration` 防止滞后线程误杀新实例；`onBind()` 探活恢复纳入 `lifecycleMutex` 并在主线程原子切换状态、尽力恢复前台通知；`ensureIdleModeConsumer()` 加 `idleModeLock` 同步保护；
+  - `RootDaemonController.start()` 不再写入无效 `"pid:0"` 状态文件，并在 socket 就绪时重试读取有效 `startTimeTicks`（兼容从 `pidFile` 补读），杜绝成功返回后 `readState()` 判空；
+  - `Application.setupLibbox()` 将 `syncCommandSocketPathFromState()` 移出 `setupAccess` 锁外，且改为纯 `LocalSocket` 连通性探测（零 `su` 调用、冷启动不弹窗不阻塞）。
+- **修复 `clean_singtun_iptables` 吞掉 `iptables-restore` 失败**（`RootDaemonController.kt`）：当 `${bin}-restore --noflush -w 2` 返回非 0 时自动回退至逐条 `iptables -D` 清理，不再以 `|| true` 静默跳过导致 `sing-box*` 链因 `Too many links` 残留。
+- **修复协程取消吞没、VPN/NORMAL 编译与覆写合并边界**（`JsOverrideEngine.kt`、`BoxService.kt`、`RuntimeTunInjector.kt`、`DeclarativePatcher.kt`、`ProfileMerger.kt`）：
+  - `QuickJsRuntime.eval()` 将 `TimeoutCancellationException` 转为普通超时异常，`JsOverrideEngine.executeScript()` / `extractScriptOptions()` 正确重抛 `CancellationException`；
+  - `RuntimeTunInjector.inject()` 在 `ServiceMode.NORMAL` 下跳过 TUN 段落但保留 DNS/Route/Dialer 显式调参，并给 `injectVpnHttpProxy()` 生成的 `narabox-mixed-in` 增加 tag 去重；`BoxService` 新增 `hasLegacyGvisorStack()`，VPN 快路径仅在配置含旧版 `stack: "gvisor"`/`"mixed"` 时触发自动迁移（其余配置继续原样零改动透传）；
+  - `DeclarativePatcher` 修复 `{"tag": null}` 误触发按 tag 合并及目标段缺失时 `_delete`/`_replace` 控制字段泄漏；`ProfileMerger` 修复无分组时默认 `"proxy"` selector 撞名冲突，并补齐 `ntp.detour` 重映射。
+- **修复多用户列表误清空、切模式中途取消、非原子写入与到期时间展示**（`PerAppProxyScreen.kt`、`RootPackageResolver.kt`、`ServiceSettingsScreen.kt`、`OverrideListScreen.kt`、`ProfilesCard.kt`、`DashboardViewModel.kt`、`EditProfileViewModel.kt`、`OverrideManager.kt`、`UpdateProfileWork.kt`、`ktx/Files.kt`）：
+  - 新增 `RootPackageResolver.listAllUserPackagesResult()`，`PerAppProxyScreen` 在 Root 多用户查询失败时保留原有 `pkg#userId` 条目；
+  - `ServiceSettingsScreen.switchRunMode()` 改用 `ServiceTransitions.scope`（Application 生命周期），避免切模式途中返回页面取消协程；
+  - 抽出公共 `File.writeTextAtomically()` 扩展统一覆盖 `DashboardViewModel`、`EditProfileViewModel`、`ProfilesCard`、`OverrideManager`、`UpdateProfileWork`、`RootDaemonController`；
+  - `ProfilesCard` 补齐 `subscriptionExpire` 到期日期渲染；`OverrideListScreen` 切换 `disableAllOverrides` 改为触发 `Reload` 而非整服 `Restart`。
+- **单测扩展至 76 例**（`BoxServiceTest.kt`、`RootDaemonControllerScriptTest.kt`、`JsOverrideEngineTest.kt`、`DeclarativePatcherTest.kt`、`ProfileMergerTest.kt`、`RuntimeTunInjectorTest.kt`）。
+
+**本地验证结果**
+- Go：`gofmt` 输出为空、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 42 例全通过）、`go test -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译全通过。
+- 原生库：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 25 MB、`libbox-legacy.aar` 21 MB、`libboxcore.so` 5.8 KB，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 通过（76 项单测 0 失败）；`./gradlew :app:assembleOtherRelease` 成功（输出 `NaraBox-1.15.0-beta.6-arm64-v8a.apk`、`NaraBox-1.15.0-beta.6-universal.apk`，均 34M，含 R8 混淆与签名）。
+
 ## 2026-12-25 — 通知 IPC/并发安全、有界日志尾部与同类问题修复
 
 **Android 客户端（`clients/android`）**

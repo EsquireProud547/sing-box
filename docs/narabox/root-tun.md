@@ -59,8 +59,8 @@ libboxcore.so narabox-root \
 **配置回滚机制（`applyConfigLocked`）**：
 
 1. 每次 reload 由 `reloadMu` 串行化，停止中（`stopping.Load()`）直接拒绝，且 `ServiceReload` 服务端默认附加 `40s` 超时预算（防止无 deadline 的阻塞客户端无限挂起）；入口先检查 `ctx.Err()` 再拆除当前 DNS 劫持（若拆完规则后发现请求已取消且非停止态，则恢复 `lastGoodConfig` 的 DNS 劫持）；核心启动后、DNS 劫持后也会检查请求 `ctx`，取消/超时会先清理新规则再回滚（若此时守护进程已在停止态，则跳过重启旧配置直接清理返回 `os.ErrClosed`），避免“内存已生效、磁盘被调用方恢复”的分叉。
-2. 应用新配置前先清理当前 DNS 劫持规则，调用 `StartOrReloadService` 启动/重载核心，再按新配置重建 DNS 劫持（`rootDnsHijack` 记录 `cleaned` 状态，避免 `setup()` 入口在刚清理后重复空跑第二轮 `iptables`/`ip6tables` 清理 fork）；初始安装/重载安装分别受 `iptablesSetupBudget = 8s` 总预算约束，IPv6 阶段超时/取消时会调用 `cleanup()` 一并撤销已安装的 IPv4 规则/路由。
-3. 如果核心启动失败、DNS 劫持建立失败或被取消，`rollbackConfigLocked` 会先清理失败/取消配置可能留下的 DNS 劫持规则，再回滚到内存中的 `lastGoodConfig`（上一次确认可用的配置，初次启动成功后写入）；没有 `lastGoodConfig` 可用或服务回滚失败时会先清理规则、再关闭服务并返回明确错误，不会谎报“已回滚”。
+2. 应用新配置前先清理当前 DNS 劫持规则，调用 `StartOrReloadService` 启动/重载核心，再按新配置重建 DNS 劫持（`rootDnsHijack` 仅在清理未超时完成时置 `cleaned = true`，避免 `setup()` 入口在刚清理后重复空跑第二轮 `iptables`/`ip6tables` 清理 fork，同时保证清理超时后下次安装仍会重试清理）；若从启用劫持切换为关闭劫持，重载成功后同样刷新 Android DNS 缓存；初始安装/重载安装分别受 `iptablesSetupBudget = 8s` 总预算约束，IPv6 阶段超时/取消时会调用 `cleanup()` 一并撤销已安装的 IPv4 规则/路由。
+3. 如果核心启动失败、DNS 劫持建立失败或被取消，`rollbackConfigLocked` 会先清理失败/取消配置可能留下的 DNS 劫持规则，再回滚到内存中的 `lastGoodConfig`（上一次确认可用的配置，初次启动成功后写入），并在处于 Doze 暂停态时为回滚实例重新应用暂停；没有 `lastGoodConfig` 可用或服务回滚失败时会先清理规则、再关闭服务并返回明确错误，不会谎报“已回滚”。
 4. `reportReloadFailure` 区分两种回滚结果：**服务回滚失败**（`CloseService` 关停并报 `rollback failed`）与**服务已回滚但 DNS 劫持恢复失败**（服务保留运行、无劫持，返回 `service rolled back but dns hijack restore failed`，由日志/调用方告警）。**因此 `CloseService()` 不能用 `sync.Once` 包住**（它自身幂等，但一次失败的 rollback 关闭后 daemon 可能还要继续跑）。
 5. 仅关闭核心服务发生在服务回滚失败/无 `lastGoodConfig` 时；DNS 劫持恢复失败不会擅自停掉网络，但会显式上报。
 6. 启动失败路径（`failCleanup`）与正常退出一样会在 `--uid`/`--gid` 任一传入时对 `working-dir` 递归 `chown`（跳过符号链接），避免 root 新建的缓存文件留给非 root 的 VPN/NORMAL 模式；未尝试过 DNS 劫持时不会额外拉起 iptables。
