@@ -44,6 +44,7 @@ type rootDnsConfig struct {
 	excludedUIDRanges      []ranges.Range[uint32]
 	hijackTunCount         int
 	unsupportedFilters     bool
+	reservedDefaultMark    bool
 }
 
 func parseRootDnsConfig(configBytes []byte) (*rootDnsConfig, error) {
@@ -175,6 +176,7 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 		}
 		excludedRanges := uidTunOpts.ExcludedRanges()
 
+		defaultMark := parseOptionalMark(raw.Route.DefaultMark, defaultRootTunMark)
 		result = &rootDnsConfig{
 			ifaceName:              inb.InterfaceName,
 			autoRedirect:           inb.AutoRedirect,
@@ -183,7 +185,7 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 			autoRedirectResetMark:  parseAutoRedirectMarkForOS(inb.AutoRedirectResetMark, defaultResetMark, isAndroid),
 			tableIndex:             tableIndex,
 			ruleIndex:              ruleIndex,
-			mark:                   parseOptionalMark(raw.Route.DefaultMark, defaultRootTunMark),
+			mark:                   defaultMark,
 			tunAddr4:               firstPrefixAddr(inet4Prefixes),
 			tunAddr6:               firstPrefixAddr(inet6Prefixes),
 			dns4:                   dns4,
@@ -193,6 +195,7 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 				len(inb.IncludePackage) > 0 || len(inb.ExcludePackage) > 0 ||
 				len(inb.IncludeMACAddress) > 0 || len(inb.ExcludeMACAddress) > 0 ||
 				len(inb.IncludeInterface) > 0 || len(inb.ExcludeInterface) > 0,
+			reservedDefaultMark: isAndroid && !inb.AutoRedirect && defaultMark&androidReservedMarkMask != 0,
 		}
 	}
 	if result != nil {

@@ -58,6 +58,9 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 	if cfg.unsupportedFilters {
 		log.StdLogger().Warn("root dns hijack: include/exclude package, android user, mac or interface filters are not applied to dns hijack owner rules; only uid rules are exempted")
 	}
+	if cfg.reservedDefaultMark {
+		log.StdLogger().Warn("root dns hijack: route.default_mark (", fmt.Sprintf("0x%x", cfg.mark), ") overlaps Android netd reserved bits (0xE31FFFFF) and may bypass DNS hijack")
+	}
 	ctx, cancel := context.WithTimeout(parent, iptablesSetupBudget)
 	defer cancel()
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -432,7 +435,9 @@ func (r *rootDnsHijack) cleanup() {
 	r.v4Active = false
 	r.v6NatActive = false
 	r.v6BlockActive = false
-	r.cleaned = true
+	// Only mark state clean when teardown completed within the cleanup budget; if iptables
+	// timed out, keep cleaned=false so the next setup() retries teardown before inserting jumps.
+	r.cleaned = ctx.Err() == nil
 }
 
 func (r *rootDnsHijack) saveRulesFile() {

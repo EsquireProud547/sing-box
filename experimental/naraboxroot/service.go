@@ -51,6 +51,12 @@ func (h *naraboxRootHandler) cleanupDnsHijack() {
 	h.dnsHijack.cleanup()
 }
 
+func (h *naraboxRootHandler) hasActiveDnsHijack() bool {
+	h.dnsMu.Lock()
+	defer h.dnsMu.Unlock()
+	return h.dnsHijack.v4Active || h.dnsHijack.v6NatActive || h.dnsHijack.v6BlockActive
+}
+
 func (h *naraboxRootHandler) WriteDebugMessage(message string) {
 	log.StdLogger().Debug(message)
 }
@@ -83,6 +89,7 @@ func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent [
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return E.Cause(ctxErr, "reload canceled before apply")
 	}
+	hadHijack := h.hasActiveDnsHijack()
 	h.cleanupDnsHijack()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// The old service is still running; restore its DNS hijack if the daemon is not stopping.
@@ -106,6 +113,11 @@ func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent [
 		// The caller gave up (e.g. client timeout): restore the previous working configuration
 		// so the running config does not diverge from what the caller believes is active.
 		return h.reportReloadFailure(ctxErr, "reload canceled", "reload canceled")
+	}
+	if hadHijack && !h.hasActiveDnsHijack() {
+		// setup() returns early without flushing when the new config disables DNS hijack;
+		// flush Android's resolver cache so stale hijacked entries are cleared.
+		flushAndroidDnsCache()
 	}
 	h.lastGoodConfig = append(h.lastGoodConfig[:0], newContent...)
 	if h.desiredPaused.Load() {
@@ -151,6 +163,9 @@ func (h *naraboxRootHandler) rollbackConfigLocked(reason string) (serviceErr err
 		log.StdLogger().Error(E.Cause(rbErr, "rollback root tun service failed"))
 		h.closeServices()
 		return rbErr, nil
+	}
+	if h.desiredPaused.Load() {
+		h.applyPauseLocked(true)
 	}
 	if hijackErr := h.setupDnsHijack(h.ctx, h.lastGoodConfig); hijackErr != nil {
 		log.StdLogger().Error(E.Cause(hijackErr, "restore dns hijack on rollback failed"))

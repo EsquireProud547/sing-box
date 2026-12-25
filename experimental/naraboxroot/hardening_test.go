@@ -13,8 +13,11 @@ import (
 	"time"
 
 	"github.com/sagernet/netlink"
+	"github.com/sagernet/sing-box/daemon"
+	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service/filemanager"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -412,4 +415,110 @@ func TestRootDnsHijackSkipsRedundantCleanupAfterClean(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(restoreCalls), "v4")
 	require.Contains(t, string(restoreCalls), "v6")
+}
+
+func TestCleanupTimeoutLeavesCleanedFalse(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	hangScript := filepath.Join(dir, "iptables")
+	require.NoError(t, os.WriteFile(hangScript, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755))
+
+	oldBudget := iptablesCleanupBudget
+	iptablesCleanupBudget = 150 * time.Millisecond
+	t.Cleanup(func() { iptablesCleanupBudget = oldBudget })
+
+	h := rootDnsHijack{
+		rulesFile:     filepath.Join(dir, "root-tun-dns.rules"),
+		iptablesPath:  hangScript,
+		ip6tablesPath: hangScript,
+		v4Active:      true,
+		cleaned:       true,
+	}
+	h.cleanup()
+	require.False(t, h.cleaned, "cleanup() must not mark state clean when teardown timed out")
+}
+
+func TestParseRootDnsConfigFlagsAndroidReservedDefaultMark(t *testing.T) {
+	t.Parallel()
+	reservedCfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"address": ["172.19.0.1/30"]
+		}],
+		"route": { "default_mark": 255 }
+	}`)
+	cfgAndroid, err := parseRootDnsConfigForOS(reservedCfg, true)
+	require.NoError(t, err)
+	require.NotNil(t, cfgAndroid)
+	require.True(t, cfgAndroid.reservedDefaultMark)
+
+	cfgLinux, err := parseRootDnsConfigForOS(reservedCfg, false)
+	require.NoError(t, err)
+	require.NotNil(t, cfgLinux)
+	require.False(t, cfgLinux.reservedDefaultMark)
+
+	safeCfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"address": ["172.19.0.1/30"]
+		}]
+	}`)
+	cfgSafe, err := parseRootDnsConfigForOS(safeCfg, true)
+	require.NoError(t, err)
+	require.NotNil(t, cfgSafe)
+	require.False(t, cfgSafe.reservedDefaultMark)
+}
+
+func TestRollbackPreservesDesiredPausedAndFlushOnDisableHijack(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	ndcLog := filepath.Join(dir, "ndc.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ndc"), []byte("#!/bin/sh\necho \"$*\" >> "+ndcLog+"\nexit 0\n"), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx := filemanager.WithDefault(context.Background(), dir, dir, -1, -1)
+	ctx = include.Context(ctx)
+	goodCfg := []byte(`{"log":{"level":"error"},"outbounds":[{"type":"direct","tag":"direct"}]}`)
+	handler := &naraboxRootHandler{
+		appUID:         10000,
+		ctx:            ctx,
+		lastGoodConfig: append([]byte(nil), goodCfg...),
+		dnsHijack: rootDnsHijack{
+			rulesFile: filepath.Join(dir, "root-tun-dns.rules"),
+			attempted: true,
+			v4Active:  true,
+		},
+	}
+	started := daemon.NewStartedService(daemon.ServiceOptions{
+		Context: ctx,
+		Handler: handler,
+	})
+	t.Cleanup(func() {
+		_ = started.CloseService()
+		started.Close()
+	})
+	handler.startedService = started
+	require.NoError(t, started.StartOrReloadService(ctx, string(goodCfg), nil))
+
+	// 1) Reloading from active DNS hijack to a config without hijack must flush Android DNS cache.
+	require.NoError(t, handler.applyConfigLocked(ctx, goodCfg))
+	ndcData, err := os.ReadFile(ndcLog)
+	require.NoError(t, err)
+	require.Contains(t, string(ndcData), "resolver flushdefaultif")
+
+	// 2) Rolling back while in Doze pause must keep the restored instance paused.
+	handler.DevicePause()
+	require.True(t, started.Instance().PauseManager().IsDevicePaused())
+	serviceErr, hijackErr := handler.rollbackConfigLocked("test rollback")
+	require.NoError(t, serviceErr)
+	require.NoError(t, hijackErr)
+	require.True(t, started.Instance().PauseManager().IsDevicePaused())
 }
