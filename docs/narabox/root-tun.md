@@ -28,7 +28,7 @@ libboxcore.so narabox-root \
 | `--uid` / `--gid` | 建议传 | App 的 UID/GID，用于 `chown command.sock`、文件归属，以及 **Android UID 看门狗**；只传其中一个也会用 `-1` 语义保留另一属主 |
 | `--pid-file` | 否 | PID 文件路径（Android 传 `files/root-tun.pid`），启动前转绝对路径，正常退出时删除 |
 | `--log-max-lines` | 否 | `StartedService` 环形日志缓冲行数，默认 `3000`（Android 未显式传） |
-| `--oom-killer-enabled` / `--oom-killer-disabled` / `--oom-memory-limit` | 否 | 透传用户 OOM 控压设置（字节上限），设置 `debug.SetMemoryLimit` 并向 `sing-tun` 原生 Go 栈提供 `MemoryPressure` 动态缓冲缩容 |
+| `--oom-killer-enabled` / `--oom-killer-disabled` / `--oom-memory-limit` | 否 | 显式开启时透传用户 OOM 控压上限与策略（并设置 `debug.SetMemoryLimit`）；未传 `--oom-killer-enabled` 时默认以仅监控模式（`killerDisabled=true`、`limit=0`）启用上游可用内存压力感知，使 `sing-tun` 原生 Go 栈默认支持 `MemoryPressure` 动态缩容与负载回落后自动 `FreeOSMemory()`（绝不杀连接） |
 
 ## 2. 控制通道（command.sock）
 
@@ -53,13 +53,13 @@ libboxcore.so narabox-root \
 | 信号 `SIGHUP` | 信号在 `runNaraboxRoot` 入口即注册（早于任何副作用）；就绪后由信号 goroutine 投递到 `hupChan`，主循环启动独立 goroutine 调 `ServiceReload(ctx)`（不阻塞 SIGTERM/ServiceStop；多次 SIGHUP 由 `reloadMu` 串行化；启动阶段收到 SIGHUP 仅告警忽略），从 `--config-file` 重新读取配置 |
 | gRPC `ManagedService.ReloadService` | 重新读取 `configPath` 并应用；请求 `ctx` 贯穿启动与 DNS 劫持安装，取消/超时会在提交 `lastGoodConfig` 前触发回滚 |
 | 信号 `SIGINT` / `SIGTERM` | 信号 goroutine 立即 cancel 上下文并置 `stopping`；若在启动期到达，执行完整 `failCleanup` 后优雅返回 `nil`（退出码 0）；运行期触发 `cleanup()` 先取消再等 `reloadMu` → 停 TUN/核心 → 清理 iptables（≤5s 预算）→ 优雅停 gRPC（超时 1 秒强停）→ 刷 DNS 缓存（≤2s）→ 删 socket/PID → `chown` 工作目录 |
-| 信号 `SIGUSR1` / `SIGUSR2` | Android Doze 休眠/唤醒联动（原子状态合并，不丢弃最新信号；启动期信号在就绪后补执行，且重载新实例自动延续 Doze 暂停态）：`SIGUSR1` 调用 `CloseIdleConnections()` + `PauseManager().DevicePause()`，`SIGUSR2` 调用 `PauseManager().DeviceWake()`，降低熄屏待机功耗 |
+| 信号 `SIGUSR1` / `SIGUSR2` | Android Doze 休眠/唤醒联动（原子状态合并，不丢弃最新信号；启动期信号在就绪后补执行，且重载新实例自动延续 Doze 暂停态）：`SIGUSR1` 调用 `CloseIdleConnections()` + `PauseManager().DevicePause()` + `debug.FreeOSMemory()`，`SIGUSR2` 调用 `PauseManager().DeviceWake()`，降低熄屏待机功耗与常驻 RSS |
 | gRPC `ServiceStop` / App 触发停止 | 置 `stopping`、cancel 上下文并关闭 `stopChan`（`sync.Once` 保护），触发与 SIGTERM 相同的 `cleanup()` 流程 |
 
 **配置回滚机制（`applyConfigLocked`）**：
 
 1. 每次 reload 由 `reloadMu` 串行化，停止中（`stopping.Load()`）直接拒绝，且 `ServiceReload` 服务端默认附加 `40s` 超时预算（防止无 deadline 的阻塞客户端无限挂起）；入口先检查 `ctx.Err()` 再拆除当前 DNS 劫持（若拆完规则后发现请求已取消且非停止态，则恢复 `lastGoodConfig` 的 DNS 劫持）；核心启动后、DNS 劫持后也会检查请求 `ctx`，取消/超时会先清理新规则再回滚（若此时守护进程已在停止态，则跳过重启旧配置直接清理返回 `os.ErrClosed`），避免“内存已生效、磁盘被调用方恢复”的分叉。
-2. 应用新配置前先清理当前 DNS 劫持规则，调用 `StartOrReloadService` 启动/重载核心，再按新配置重建 DNS 劫持；初始安装/重载安装分别受 `iptablesSetupBudget = 8s` 总预算约束，IPv6 阶段超时/取消时会调用 `cleanup()` 一并撤销已安装的 IPv4 规则/路由。
+2. 应用新配置前先清理当前 DNS 劫持规则，调用 `StartOrReloadService` 启动/重载核心，再按新配置重建 DNS 劫持（`rootDnsHijack` 记录 `cleaned` 状态，避免 `setup()` 入口在刚清理后重复空跑第二轮 `iptables`/`ip6tables` 清理 fork）；初始安装/重载安装分别受 `iptablesSetupBudget = 8s` 总预算约束，IPv6 阶段超时/取消时会调用 `cleanup()` 一并撤销已安装的 IPv4 规则/路由。
 3. 如果核心启动失败、DNS 劫持建立失败或被取消，`rollbackConfigLocked` 会先清理失败/取消配置可能留下的 DNS 劫持规则，再回滚到内存中的 `lastGoodConfig`（上一次确认可用的配置，初次启动成功后写入）；没有 `lastGoodConfig` 可用或服务回滚失败时会先清理规则、再关闭服务并返回明确错误，不会谎报“已回滚”。
 4. `reportReloadFailure` 区分两种回滚结果：**服务回滚失败**（`CloseService` 关停并报 `rollback failed`）与**服务已回滚但 DNS 劫持恢复失败**（服务保留运行、无劫持，返回 `service rolled back but dns hijack restore failed`，由日志/调用方告警）。**因此 `CloseService()` 不能用 `sync.Once` 包住**（它自身幂等，但一次失败的 rollback 关闭后 daemon 可能还要继续跑）。
 5. 仅关闭核心服务发生在服务回滚失败/无 `lastGoodConfig` 时；DNS 劫持恢复失败不会擅自停掉网络，但会显式上报。

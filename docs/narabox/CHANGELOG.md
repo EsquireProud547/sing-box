@@ -2,6 +2,31 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — TUN 资源/功耗深度优化与同类问题专项修复
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **默认低开销内存压力感知与 Doze 堆归还**（`run.go`、`service.go`）：当用户未显式开启 `--oom-killer-enabled` 时，自动以仅监控模式（`OOMKillerEnabled=true`、`OOMKillerDisabled=true`、`OOMMemoryLimit=0`，走上游 `policyModeAvailable`）运行，使 `sing-tun` 原生 Go 栈默认即具备 `MemoryPressure` 动态 slab 缩容与负载回落后自动 `FreeOSMemory()`（不设硬限、不杀连接）；用户显式开启 `--oom-killer-enabled` 时完全按用户上限与策略执行；Doze 暂停（`applyPauseLocked(true)`）关停空闲连接后立即调用 `runtimeDebug.FreeOSMemory()` 归还闲置堆页，降低熄屏 RSS 与 `lmkd` 查杀风险。
+- **消除重载/回滚阶段双倍 DNS iptables 清理 fork**（`dns_hijack.go`）：`rootDnsHijack` 增加 `cleaned` 标记，在 `applyConfigLocked` 先 `cleanupDnsHijack()` 后再 `setupDnsHijack()` 时跳过 `setup()` 入口的重复全链清理，每次重载/回滚省去 9+ 次多余 `iptables`/`ip6tables` 进程 fork 与断流耗时（首次启动仍执行完整残留清理）。
+- **单测扩展至 39 例**（`hardening_test.go`）：新增 `TestRootDnsHijackSkipsRedundantCleanupAfterClean`。
+
+**Android 客户端（`clients/android`）**
+- **通知栏省电/零冗余 IPC 与生命周期修复**（`ServiceNotification.kt`）：`updateStatus()` 缓存 `lastStatusText`，网速未变化时跳过 `NotificationManager.notify()` 跨进程 Binder IPC；`start()` 校验 `status.value == Status.Started` 且仅在屏幕点亮（`powerManager.isInteractive`）时立即建立每秒状态流（修复黑屏/开机自启持续后台轮询）；`registerReceiver()` 防重入并使用 `ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED)`；修正空配置名标题兜底由 `"sing-box"` 为 `"NaraBox"`。
+- **Root TUN 启动参数、Doze 单次校验与连点重载合并**（`RootDaemonController.kt`、`RootTunService.kt`）：
+  - `buildStartCommand()` 仅在 `Settings.oomKillerEnabled == true` 时透传 `--oom-killer-disabled` 与 `--oom-memory-limit`（修复默认关闭时仍误传 50 MB 上限的缺陷）；
+  - `setDeviceIdle()` 合并 `/proc/<pid>/stat` 启动时间戳核验与 `kill -USR1/-USR2` 为单次 shell 调用（`buildVerifiedSignalScript`），减少一半 root shell 往返并防 PID 复用误发信号；
+  - `RootTunService` 改用 `Channel<Boolean>(Channel.CONFLATED)` 串行发送 Doze 信号并同步启动时初始 Doze 态，合并连点触发的并发重载请求（最多 1 个在途 + 1 个待执行），并在探活恢复的 `Started` 状态再次启动时补调 `notification.start()`；
+  - 统一 `writeFileAtomically` 清理失败 `.tmp`。
+- **同类状态倒灌、原子写与悬空引用闭环**（`RootTunService.kt`、`BoxService.kt`、`OverrideManager.kt`、`UpdateProfileWork.kt`、`ProfileMerger.kt`）：
+  - `RootTunService.startInternal()` 与 `BoxService.startService()` 将“检查 `Status.Starting` + 切 `Status.Started` + 刷新通知”合并至同一 `Dispatchers.Main` 块原子执行，根治异步 `postValue(Status.Started)` 倒灌覆盖 `Status.Stopping` 的竞态；
+  - `OverrideManager` 与 `UpdateProfileWork` 改用同目录 `.tmp` + `renameTo` 原子写入（并修复 `UpdateProfileWork` 目标文件缺失时 `readText()` 抛异常的问题）；
+  - `ProfileMerger` 丢弃空分组时同步修复或清理指向该分组的 `route.final`。
+- **单测扩展至 67 例**（`RootDaemonControllerScriptTest.kt`、`ProfileMergerTest.kt`）：新增 `buildStartCommand`、`buildVerifiedSignalScript` 与 `route.final` 悬空清理 3 项单测。
+
+**本地验证结果**
+- Go：`gofmt` 为空、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 39 例全通过）、`go test -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译全通过。
+- 原生库：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 25 MB、`libbox-legacy.aar` 21 MB、`libboxcore.so` 5.8 KB，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 通过（67 项单测 0 失败）；`:app:assembleOtherRelease` 成功（见下方构建记录）。
+
 ## 2026-12-25 — 三次深度审计与实证缺陷全量修复
 
 **Go 核心（`experimental/naraboxroot/`）**
@@ -200,6 +225,14 @@
 - 未向远端 push 任何分支/子模块。
 
 ## Release 构建记录
+
+### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765，TUN 资源功耗优化与同类缺陷修复版）
+
+- 命令：`cd clients/android && ./gradlew :app:assembleOtherRelease -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m" --max-workers=2`（BUILD SUCCESSFUL，4m28s；含 R8 `minifyOtherReleaseWithR8`、`lintVitalOtherRelease`、`packageOtherRelease`）。
+- 产物目录：`clients/android/app/build/outputs/apk/other/release/`
+  - `NaraBox-1.15.0-beta.6-arm64-v8a.apk` — **35,461,227 bytes**（33.82 MiB），SHA-256 `970b96ec550f5f28902b8d80429676d85a99ec8dc6f1a70722c032ef3806d4bb`
+  - `NaraBox-1.15.0-beta.6-universal.apk` — 同内容（仅 arm64 ABI），SHA-256 同上
+- 原生库：已随本次 Go 核心优化通过 `./clients/android/scripts/build_core.sh` 重新编译并校验 `narabox_run_root` 导出（NDK 30.0.16248370）。
 
 ### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765，三次深度审计全量修复版）
 
