@@ -128,7 +128,7 @@ import (
 - `dnsMu`：保护 `dnsHijack` 的 setup/cleanup，只通过 `setupDnsHijack()` / `cleanupDnsHijack()` 方法加锁，禁止在外部直接碰 `h.dnsHijack`。
 - **锁嵌套顺序固定为 `reloadMu` → `dnsMu`**，严禁反序获取，防止死锁。
 - `stopOnce`：只用来关闭一次 `stopChan`；停止状态标志用 `stopping atomic.Bool`。
-- **信号合并与去重**：`SIGHUP` 重载必须走单 worker + 容量 1 的缓冲通道合并（最多 1 在途 + 1 待执行），禁止每次信号直接新起 goroutine 堆积；`SIGUSR1`/`SIGUSR2`（Doze 休眠/唤醒）必须通过 `desiredPaused.Swap(...)` 去重，避免重复 `SIGUSR1` 触发多余 STW GC 与 `FreeOSMemory()`。
+- **信号合并与去重**：`SIGHUP` 重载必须走单 worker + 容量 1 的缓冲通道合并（最多 1 在途 + 1 待执行），禁止每次信号直接新起 goroutine 堆积；`SIGUSR1`/`SIGUSR2`（Doze 休眠/唤醒）必须走独立单 worker（`runPauseWorker`）避免持锁阻塞主事件循环，并结合 `desiredPaused.Swap(...)` 与 `appliedPaused` 去重，避免重复触发 STW GC 与 `FreeOSMemory()`；gRPC `ServiceReload(ctx)` 必须通过 `context.AfterFunc(h.ctx, cancel)` 关联守护进程退出取消并在 `applyConfigLocked` 检查 `stopping`。
 - **后台协程退避与退出**：后台 goroutine 必须监听 `ctx.Done()` 或 `stopChan` 退出（参考 `runAppUIDWatchdogWithPause`），不允许无退出的 `for { time.Sleep(...) }` 泄漏协程；Android Doze 期间看门狗须退避到长间隔（`watchdogDozeInterval = 60s`）并在唤醒信号到达时立即恢复活跃间隔。
 
 ### 3.4 系统命令、netlink 与路径安全
@@ -215,7 +215,7 @@ import (
      - **探活 socket 不得串线**：`ServiceTransitions.awaitLibboxStopped` 在探测 libbox 控制面之前必须先调用 `RootDaemonController.clearCommandSocketPathOverride()`，确保探测的是 `<filesDir>/command.sock` 而非残留的 `root-tun/command.sock`。
      - **绑定 Service 复用复位与冷启动初始化**：`RootTunService` 在 `onStartCommand()` 必须立即复位 `stoppedIntentionally = false`、标记 `startedBySelf` 并始终履行前台通知契约（含 `Stopping` 窗口期），同时在启动协程最前面显式执行 `Settings.dataStore.initialize()` 与 `Application.application.setupLibbox()`（覆盖开机脚本冷启动）；仅绑定未启动的实例在 `onDestroy()` 时不得误触停服清理。
      - **清理边界**：状态探测（`probeRunning()`）只允许清理 `narabox-*` 自有链和自有规则文件（`includeSharedSingTun = false`），严禁在探针里删除全局 `sing-box`/`sing-box-*` 链或 `table 2022` 的 `ip rule`。
-     - **模式切换必须串行且等待完成**：切换 VPN/Normal/Root TUN 或重启服务时，统一走 `bg/ServiceTransitions.kt`（`prepareForSwitch` / `prepareNonRootStart`，内部先 `RootTunService.awaitStopped()` 再兜底停 daemon）。非 Root 启动路径先做纯文件检查 `hasLeftoverState()`，避免给无 Root 用户弹 `su` 授权框。
+     - **模式切换必须串行且等待完成**：切换 VPN/Normal/Root TUN 或重启服务时，统一走 `bg/ServiceTransitions.kt`（`prepareForSwitch` / `prepareNonRootStart`，内部同时等待 `RootTunService.awaitStopped()` 与 `BoxService.awaitStopped()` 再兜底停 daemon 与探测 socket）。非 Root 启动路径先做纯文件检查 `hasLeftoverState()`，避免给无 Root 用户弹 `su` 授权框。
      - **参数隔离与快速直通一致性**：Root 专属参数（`tunAutoRedirect`、`tunRootBypassDirect`、`tunOverrideAndroidVpn`、`tunSharedInterfaces`、`tunBypassRuleSetTags`）只允许在 `RootTunService` 和 `RuntimeTunInjector` 的 `ROOT_TUN` 分支生效；`NORMAL` 模式下若用户显式调整了 DNS/Route/Dialer 参数须正常应用而不注入 TUN；`BoxService` 直通快路径必须检测并迁移旧版 `stack: "gvisor"`/`"mixed"`；`PerAppProxyScreen` 在 root 包列表查询失败时仍须保留已选的 `#userId` 多用户条目。
      - **通知与后台低开销**：`ServiceNotification` 仅在亮屏启动时开启状态流并缓存格式化网速文本，禁止在无变化时重复执行 Binder `notify()`。
    - **Compose 并发状态铁律**：Compose `SnapshotStateMap` / 列表状态项不得直接传入 `Dispatchers.IO` 协程遍历或原地修改；必须在主线程做不可变快照（如 `optionValues.toMap()` 或构造新 `OverrideItem` 副本）后再切后台线程持久化。

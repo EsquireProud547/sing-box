@@ -2,6 +2,32 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 第六轮深度审计实证 bug 全量修复、单测扩充与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **gRPC 重载取消联动守护进程生命周期 & `stopping` 守卫**（`service.go`）：`ServiceReload(ctx)` 通过 `context.AfterFunc(h.ctx, cancel)` 将守护进程退出取消信号联动至 `reloadCtx`，并在 `applyConfigLocked()` 关键阶段补充 `h.stopping.Load()` 检查，避免停服（`SIGTERM`/`ServiceStop`）到来时 gRPC 在途重载继续执行 `setupDnsHijack()` 阻塞 `reloadMu`。
+- **Doze 暂停/唤醒移出主事件循环并实现实例级幂等**（`run.go`、`service.go`）：新增独立单 worker `runPauseWorker()` 处理 `pauseNotify`，避免重载持锁期 `DevicePause()` 阻塞主 `select` 响应停服信号；引入 `appliedPaused` 跟踪当前实例暂停状态（每次新实例启动/回滚后重置），消除重载结束补暂停与等待中的 `DevicePause()` 重复触发 `FreeOSMemory()` STW GC。
+- **单测扩展至 48 例**（`hardening_test.go`）：新增 `TestServiceReloadCancelsWhenDaemonContextCanceled` 与 `TestPauseWorkerAndAppliedPauseIdempotency`。
+
+**Android 客户端（`clients/android`）**
+- **补齐 `BoxService.awaitStopped()` 停服屏障消除模式切换竞态**（`BoxService.kt`、`ServiceTransitions.kt`）：`BoxService` 新增静态 `activeServiceStatus` StateFlow 与 `awaitStopped()`，`ServiceTransitions.stopEverythingLocked()` 与 `awaitLibboxStopped()` 等待 `BoxService.stopService()` 完成 `Settings.startedByUser = false` 落盘、`stopSelf()` 与 `Status.Stopped` 转换后再放行，修复从 VPN/NORMAL 切换到 `ROOT_TUN` 或快速重启时 `startedByUser` 被旧停服尾段覆写回 `false` 或启动请求被 `Stopping` 吞掉的竞态。
+- **修复多用户 `#userId` 剪贴板导入/导出**（`PerAppProxyScreen.kt`）：抽出纯函数 `parseClipboardPackageSpecs()`、`matchImportedPackageSpec()`、`buildExportPackageSpecs()`；导出保留 `packageCache.spec`（含 `#userId`）并合并 `preservedSecondarySpecs`，导入按与加载一致的 `spec` / `userId == 0 && packageName` 语义匹配。
+- **修复覆写补丁、配置合并、JSONC 识别与 TUN 冲突清理边界**（`DeclarativePatcher.kt`、`RuntimeTunInjector.kt`、`ProfileMerger.kt`、`OverrideImportHelper.kt`）：
+  - `DeclarativePatcher` 在新建嵌套对象、新增或 `_replace` 带 `tag` 数组项及 `+key`/`key+` 项时同样执行 `applyPatch`，使键修饰符（`+`、`-`、`!` 等）不再原样泄漏进输出 JSON；
+  - `RuntimeTunInjector.stripRoutingMarks()` 补齐 `inbounds[].tls.reality.handshake` 与 ShadowTLS `handshake`/`handshake_for_server_name` 的 `routing_mark` 剥离；VPN 模式仅在 `tunIndex >= 0 || ensureTunInbound` 时注入 `narabox-mixed-in`；
+  - `ProfileMerger` 为主配置内置出站重映射 `detour`，并保留副配置节点 `detour` 引用的自定义内置出站（防悬空），同时剔除指向未合并副配置分组的悬空 `detour`；
+  - `OverrideImportHelper.detectOverrideType()` 支持先剥离 JSONC 前导/尾随注释再识别 `{...}`，避免无扩展名注释 JSONC 被误判为 JS。
+- **修复覆写编辑加载竞态、合并配置未重载与页面协程取消**（`EditOverrideScreen.kt`、`ProfilesCard.kt`、`NetworkTuningScreen.kt`、`ServiceSettingsScreen.kt`、`OverrideListScreen.kt`、`PerAppProxyScreen.kt`）：
+  - `EditOverrideScreen` 在异步加载完成（`initialized`）前禁用保存/测试按钮并在 `saveOverride()` 入口拦截，避免加载瞬间点击保存新建空白覆写；
+  - `ProfilesCard` 合并配置选中后通过 `onProfileSelected(created.id)` 触发运行中服务重载，并显式重抛 `CancellationException`；
+  - `NetworkTuningScreen`、`ServiceSettingsScreen`（含 `vpnPermissionLauncher` 与全部开关/弹窗）、`OverrideListScreen`（总开关）与 `PerAppProxyScreen`（模式/应用保存）统一迁至 Application 级 `ServiceTransitions.scope`，避免立即返回取消持久化或重载提示，并清理未用 `rememberCoroutineScope()`。
+- **单测扩展至 15 类 91 例**：新增 `PerAppProxyClipboardTest.kt`，扩充 `DeclarativePatcherTest.kt`、`RuntimeTunInjectorTest.kt`、`ProfileMergerTest.kt`、`OverrideImportHelperTest.kt`。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 48 例全通过）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（NDK `30.0.16248370`，`libbox.aar` 25M、`libbox-legacy.aar` 21M、`libboxcore.so` 5.8K，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest` 通过（15 类 91 例 0 失败）；`./gradlew :app:assembleOtherDebug`（144,492,518 bytes）与 `./gradlew :app:assembleOtherRelease`（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` 35,436,432 bytes，34M，R8 混淆与签名）全部成功。
+
 ## 2026-12-25 — 规范对齐、卫生清理、单测补齐与零风险包体积优化
 
 **项目规范（`docs/narabox/AI_AGENT_GUIDE.md`）**
