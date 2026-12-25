@@ -847,3 +847,46 @@ func TestPauseWorkerAndAppliedPauseIdempotency(t *testing.T) {
 		t.Fatal("pause worker did not exit on context cancellation")
 	}
 }
+
+func TestCleanupSweepsTouchedChainAfterPartialSetupFailureAndLockError(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	iptPath := filepath.Join(dir, "iptables")
+	ip6Path := filepath.Join(dir, "ip6tables")
+	// Fake iptables: fail -A (partial setup failure), fail -D with exit 1 ("not found").
+	script := "#!/bin/sh\necho \"$*\" >> " + iptLog + "\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-A\" ]; then echo \"simulated add error\" >&2; exit 1; fi\n  if [ \"$a\" = \"-D\" ]; then exit 1; fi\ndone\nexit 0\n"
+	require.NoError(t, os.WriteFile(iptPath, []byte(script), 0o755))
+	require.NoError(t, os.WriteFile(ip6Path, []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		iptablesPath:     iptPath,
+		ip6tablesPath:    ip6Path,
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+
+	// Simulate partial IPv4 setup failure after initialCleanDone=true: v4Active stays false,
+	// but v4Touched must force cleanup() to sweep nat/OUTPUT narabox-dns-out.
+	cfg := []byte(`{"inbounds":[{"type":"tun","interface_name":"tun0","auto_route":true,"address":["172.19.0.1/30"]}]}`)
+	err := h.setup(context.Background(), cfg, 10000)
+	require.Error(t, err)
+	require.False(t, h.v4Active)
+	data, readErr := os.ReadFile(iptLog)
+	require.NoError(t, readErr)
+	// Expect at least two -X narabox-dns-out calls: once inside applyChainSteps failure rollback,
+	// and once inside setup()'s r.cleanup() because v4Touched was recorded before setupIPv4.
+	require.GreaterOrEqual(t, strings.Count(string(data), "-X "+naraboxDnsOutChain), 2)
+
+	// Simulate xtables lock contention (exit 4) during cleanup: must NOT mark cleaned/initialCleanDone true.
+	lockScript := "#!/bin/sh\necho \"Another app is currently holding the xtables lock.\" >&2\nexit 4\n"
+	require.NoError(t, os.WriteFile(iptPath, []byte(lockScript), 0o755))
+	h.v4Touched = true
+	h.cleanup()
+	require.False(t, h.cleaned, "xtables lock failure must keep cleaned=false")
+	require.False(t, h.initialCleanDone, "xtables lock failure must keep initialCleanDone=false")
+}
