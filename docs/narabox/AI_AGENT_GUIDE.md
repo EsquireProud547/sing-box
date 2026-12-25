@@ -32,22 +32,19 @@
 
 | 文件/目录 | 性质 | 修改约束 |
 | --- | --- | --- |
-| `cmd/sing-box/cmd_narabox_root.go` | Fork 自有（命令入口、`runNaraboxRoot` 与信号循环） | 主要战场，可改，但必须遵守第 3、4 节约束 |
-| `cmd/sing-box/narabox_root_service.go` | Fork 自有（`naraboxRootHandler` gRPC 方法与回滚逻辑） | 改重载/回滚必须同步补单测 |
-| `cmd/sing-box/narabox_root_dns_config.go` | Fork 自有（DNS 配置解析、mark/UID 纯函数、netlink mock 变量） | 解析逻辑优先写成 `...ForOS(..., isAndroid bool)` 纯函数 |
-| `cmd/sing-box/narabox_root_dns_hijack.go` | Fork 自有（iptables/netlink 安装与清理、`runIptablesContext`） | 必须遵守超时、幂等与链清理上限规则 |
-| `cmd/sing-box/narabox_root_sys.go` | Fork 自有（UID 看门狗、`chownRecursive`、`lchown` 测试注入） | 看门狗容错与符号链接保护不得削弱 |
-| `cmd/sing-box/cmd_narabox_root_test.go`、`narabox_root_hardening_test.go` | Fork 自有测试 | 改功能必须同步补/改这里的测试 |
-| `experimental/libbox/ffi.json` | 构建配置微调（保留 `with_gvisor` tag 与 `${NDK_VERSION}` 变量，仅随上游合理同步其余字段） | 仅构建配置 |
+| `cmd/sing-box/cmd_narabox_root.go` | Fork 自有（薄 cobra 入口，委托 `experimental/naraboxroot.Run`） | 仅负责 CLI flag 解析与转发 |
+| `experimental/naraboxroot/` | Fork 自有共享包（`run.go`、`service.go`、`dns_config.go`、`dns_hijack.go`、`sys.go`、`cgo_export_android.go`、`*_test.go`） | 主要战场，须严格遵守第 3、4 节约束；C 导出 `narabox_run_root` 供 `libbox.so` 复用 |
+| `experimental/libbox/ffi.json` | 构建配置微调（`build.tags` 与上游完全一致，仅将 NDK 版本提取为 `${NDK_VERSION}` 变量） | 仅构建配置 |
+| `experimental/libbox/narabox_root_android.go` | Fork 自有（`//go:build android` 空白导入 `experimental/naraboxroot`，使 `libbox.so` 导出 `narabox_run_root` 且不增加任何 FFI 绑定） | 零 FFI 表面变更 |
 | `experimental/libbox/command_socket_override.go` + `command_socket_unix.go` + `command_socket_override_test.go` | Fork 自有最小补丁：`SetCommandSocketPath` 让 Android Root TUN 的 standalone 命令客户端能拨到 `<filesDir>/root-tun/command.sock`（默认空值完全走原 `<basePath>/command.sock`，对 VPN/NORMAL 零影响） | 注意 `command_socket_unix.go` 是**被修改的上游文件**（未来合并上游需处理冲突）；仅此一处允许修改 libbox 拨号路径。所有 Root TUN 入口/退出路径必须成对调用/恢复 override（Kotlin 侧 `RootDaemonController.applyCommandSocketPath` 已封装，勿绕过） |
 | `.gitmodules` | 指向 Android fork | 不要改动其他三个子模块 URL |
-| `clients/android` | Git 子模块（独立仓库） | 遵循第 5 节 Android 专项规则与两层提交规则 |
+| `clients/android` | Git 子模块（独立仓库，含 `scripts/narabox_launcher.c` 轻量启动器） | 遵循第 5 节 Android 专项规则与两层提交规则 |
 
 > **已完成的上游零触碰还原（2026-12-23）**：`option/` 和 `route/` 目录与上游 `v1.15.0-beta.6` 已做到**逐字节一致**（曾有的 `FindProcess *bool` 魔改已彻底回滚，`route/router_find_process_test.go` 已删除）。原因：上游在 `C.IsAndroid && platformInterface != nil` 时强制开启 `FindLevelOwner` 是 Android VPN 按应用代理所依赖的原版行为；而 `narabox-root` 不注册 `adapter.PlatformInterface`（为 nil），上游原生 `bool` 逻辑在 Root TUN 下天然满足需求，无需改上游结构体。
 
 **隔离原则（防止污染上游行为）**：
 
-- NaraBox 专属逻辑必须收敛在 `cmd/sing-box/cmd_narabox_root.go`（或新增的 `cmd/sing-box/*narabox*` 文件，带 `//go:build linux`）或 Android 的 `override/`、`RootDaemonController` 等定制模块中。
+- NaraBox 专属逻辑必须收敛在 `experimental/naraboxroot/`、`cmd/sing-box/cmd_narabox_root.go`（带 `//go:build linux`）或 Android 的 `override/`、`RootDaemonController` 等定制模块中。
 - **普通 libbox（VpnService 非 Root 模式）与上游 NORMAL/VPN 模式的行为不得改变**。任何影响 `experimental/libbox/`、`daemon/` 默认行为的改动，必须证明对非 Root 路径零副作用。
 - **禁止**在 `narabox-root` 的 context 中注册 `adapter.PlatformInterface`。这是刻意设计的：不注册才能走上游原生 Linux/Android TUN `auto_route`/`auto_redirect`，并让废弃配置项走 `deprecated collector` 上报给 UI 而不是 fatal 退出。
 - **禁止**把废弃配置项改回 `log.Fatal` 直接崩溃退出（fork commit `74b2839e7` 专门修过这个问题）。
@@ -78,9 +75,9 @@
 
 ## 3. Go 编码规范（严格对齐上游风格）
 
-### 3.1 格式化与 Import 分组
+### 3.1 格式化、Import 分组与 `modernize` 风格
 
-必须完全符合 `.golangci.yml` 中的 `gofumpt` 与 `gci` 规则。Import 必须严格按以下**三组顺序**排列，组间空一行（`custom-order: true`）：
+必须完全符合上游 `.golangci.yml` 中的 `gofumpt`、`gci` 与 `modernize` 规则。Import 必须严格按以下**三组顺序**排列，**组间必须空一行**（`custom-order: true`；注意 `gofmt` 不会校验 `gci` 组间空行，本机未安装 `golangci-lint` 时提交前必须人工核对）：
 
 ```go
 import (
@@ -100,18 +97,25 @@ import (
 )
 ```
 
+- **上游 Go 1.26+ / `modernize` 风格**：计数循环优先写 `for range N`（而非 `for i := 0; i < N; i++`）；使用 `any` 而非 `interface{}`；优先使用标准库 `slices`/`maps` 与内建 `min`/`max`；**禁止**把 `omitempty` 顺手改成 `omitzero`（`.golangci.yml` 明确禁用，两者 JSON 语义不同）。
+
 常用缩写别名保持上游习惯（可以模仿现有文件）：
 - 异常：`E "github.com/sagernet/sing/common/exceptions"`
 - 常量：`C "github.com/sagernet/sing-box/constant"`
 - JSON：`"github.com/sagernet/sing/common/json"`（注意上游大量使用 `sing/common/json` 而非标准库 `encoding/json` 做配置解析；`json.RawMessage` 在 `cmd_narabox_root.go` 中沿用现有 import 即可，不要半文件混用两套 JSON 类型）。
 
-### 3.2 错误处理与日志
+### 3.2 错误处理、取消与回滚对称性
 
 - 错误构造/包装统一使用 `E.New(...)`、`E.Cause(err, ...)`，不要使用 `fmt.Errorf("...: %w")` 混入上游代码。
 - 错误文案小写开头、不带句号，例如 `"read config for reload"`。
 - 清理动作（`cleanup()`、`closeServices()`、`removeRulesFile()`）尽量设计为**幂等**：重复调用不报错、不产生副作用。
 - 清理路径上可以忽略非关键错误（`_ = os.Remove(...)`），但核心步骤失败必须记录日志或向上传递，不允许静默吞掉导致 iptables 残留。
 - **`CloseService()` 不得用 `sync.Once` 保护**：它内部已经幂等；如果用 `sync.Once` 包死，reload 失败回滚后再次关闭会失效（这是代码里已有注释强调的坑）。
+- **取消与部分失败对称铁律（源于重载丢 DNS 劫持与 IPv6 超时残留审查）**：
+  - 带 `ctx` 的多阶段安装/重载函数（如 `applyConfigLocked`、`rootDnsHijack.setup`），**拆除旧状态前必须先检查 `ctx.Err()`**；若在拆完旧规则后发现 `ctx` 已被取消且非停止态，必须恢复旧配置（`lastGoodConfig`）的 DNS 劫持，禁止把仍在运行的服务置于无 DNS 劫持状态。
+  - 多阶段安装中途（例如 IPv4 已生效、IPv6 超时/取消）返回错误前，**必须调用 `r.cleanup()`** 撤销已安装的规则/路由。
+  - `rollbackConfigLocked` 在进入回滚或因无 `lastGoodConfig`/回滚失败而关闭服务时，**必须先清理失败尝试留下的 DNS 劫持规则**。
+- **对齐上游 `sing-tun` 禁止臆测**：凡镜像上游 `sing-tun` 状态机（如 `enableIPv6`、`tproxyEnabled()`、`configureMarks()`、`packetMarkMask()`）的逻辑，必须直接对照 `go list -m -f '{{.Dir}}' github.com/sagernet/sing-tun` 源码核实真实判定条件，严禁用间接字段推断（例如用 `!dns6.IsValid()` 臆测 `enableIPv6 == false`，而忽略了“双栈 TUN + 仅 IPv4 `dns_address`”场景）。
 
 ### 3.3 并发与锁顺序
 
@@ -125,10 +129,12 @@ import (
 
 ### 3.4 系统命令、netlink 与路径安全
 
-- 所有外部 `iptables` / `ip6tables` 调用统一走 `resolveBinary` + `runIptables`（保留 stderr 文本包装进 error，方便 Android 端排障），不要自己另写一套 `exec.Command` 拼装。
+- 所有外部 `iptables` / `ip6tables` 调用统一走 `resolveBinary` + `runIptablesContext`（保留 stderr 文本包装进 error，带命令超时与 `WaitDelay`），不要自己另写一套 `exec.Command` 拼装。
 - 清理循环必须**有上限**（参考 `maxChainDeletePasses = 32`），严禁 `for { 删链; 如果报错 continue }` 这种可能死循环的逻辑。
-- 路径处理规则：如果后续会 `os.Chdir`（启动时确实会 `chdir` 到 `working-dir`），所有用户传入的路径**必须先 `filepath.Abs` 转为绝对路径**再使用。
-- `chownRecursive` 必须继续使用 `os.Lchown` 并跳过 `ModeSymlink`，严禁跟随符号链接去 `chown`（root 权限下跟随软链接会把系统文件所有者送给 App UID，属于提权漏洞）。
+- **路径绝对化全覆盖**：只要启动流程会执行 `os.Chdir(absWorkingDir)`，**所有** CLI 传入的路径参数（`--config-file`、`--base-dir`、`--working-dir`、`--temp-dir`、`--pid-file` 等）必须在 `Chdir` 之前全部通过 `filepath.Abs` 规范化。
+- **App 可控目录防符号链接提权**：`narabox-root` 以 root 运行，而 `baseDir`/`workingDir` 属于 App UID 可写目录：
+  - `chownRecursive` 必须继续使用 `os.Lchown` 并跳过 `ModeSymlink`；
+  - 写入 `baseDir` 下的任何文件（锁文件、PID 文件、`root-tun-dns.rules.tmp` 等）必须使用 `os.OpenFile(..., unix.O_NOFOLLOW, ...)` 并校验 `info.Mode().IsRegular()`（参考 `acquireInstanceLock`、`writePIDFile`、`writeRegularFileNoFollow`），**严禁使用会跟随软链接的 `os.WriteFile`**。
 - Unix socket 安全基线不得退化：创建时 `umask(0o077)`，随后 `chown uid:gid` + `chmod 0o660`；启动前清理陈旧 socket 用 `_ = os.Remove(sockPath)`。
 
 ### 3.5 Lint 纪律
@@ -149,42 +155,59 @@ import (
    现有代码用包级函数变量（`netlinkRouteReplace` 等）做替换点。测试替换它们时：
    - 必须用 `t.Cleanup(func() { ... })` 恢复原函数值，防止测试间污染；
    - **严禁调用 `t.Parallel()`**（包级变量不是并发安全的）；
-   - 新增类似 mock 变量只允许在 `cmd_narabox_root.go` 内最小范围使用，不得在其他包效仿（其他包优先接口注入）。
-3. **不得触碰真实外部命令**：
-   单测中不得真的执行 `iptables` 或 `ndc`。涉及 `exec.Command` 的逻辑应抽成可替换函数变量或先单测纯参数拼装（返回 `[][]string` 参数列表再执行），测试参数切片内容而非执行结果。
-4. **覆盖场景**：
-   改 `applyConfigLocked` / 回滚 / DNS 解析时，单测至少覆盖：正常路径、首次失败回滚、回滚后状态一致性、Android 保留 fwmark（`0xE31FFFFF`）处理、nil/空配置容错。
+   - 新增类似 mock 变量只允许在 `cmd_narabox_root.go` / `narabox_root_dns_config.go` 内最小范围使用，不得在其他包效仿（其他包优先接口注入）。
+3. **不得触碰真实外部命令，但命令/脚本拼装必须可测**：
+   单测中不得真的执行 `iptables`、`ip6tables` 或 `ndc`。Go 侧用临时目录假脚本 + `t.Setenv("PATH", ...)` 验证参数；Kotlin 侧拼装 root shell 脚本（如残留清理、启动命令）应优先抽成纯函数（返回脚本文本）并在 JVM 单测中直接断言转义后的路径、变量展开与正则，避免 shell 语法/转义缺陷漏测。
+4. **高风险边界必测清单**：
+   - **Go 核心**：正常路径、pre-cancel 保留旧状态、中途取消/超时回滚、IPv6 失败回滚 IPv4、无 `lastGoodConfig` 回滚清理、双栈 TUN + 单栈 DNS 的 mark 掩码、Android 保留 fwmark（`0xE31FFFFF`）、非法 UID range（`start > end`）、符号链接拒绝（lock/PID/rules.tmp/chown）。
+   - **Android 路由与 CIDR 清洗**：必须同时断言合法默认/半段/保留网段（`0.0.0.0/0`、`0.0.0.0/1`、`::/0`、`::/1`、`0.0.0.0/8`）不被误删，以及非法 loopback/主机未指定地址（`127.0.0.0/8`、`::1`、`0.0.0.0/32`、`::/128`）被过滤。
+   - **Android 系统命令解析**：测试样例必须覆盖真实 AOSP 输出格式（如 `cmd package list packages --user all -U` 的单行逗号多 UID `uid:10123,1010123`），而不仅是理想化的单行单 UID。
+   - **Android 覆写与合并**：覆盖覆写删除 TUN 后的 VPN 兜底、空节点合并避免非法空 `selector`、嵌套 JSON 键序去重、sing-box 1.15 对象形式参数化 `OutboundReference`、JS 脚本引擎与订阅头解析。
+5. **测试命名风格统一**：
+   Kotlin 单测统一采用反引号描述性命名（``fun `behavior under condition`()``），与 `RuntimeTunInjectorTest`、`ProfileMergerTest`、`RootPackageResolverTest` 保持一致，避免混用 `method_underscore` 风格。
 
 ---
 
 ## 5. Android（`clients/android` 子模块）专项规范
 
-1. **Kotlin 格式与静态检查**：
-   - 遵守根目录 `.editorconfig`：4 空格缩进、最大行宽 140、UTF-8、LF 换行。
-   - 提交前跑 `./gradlew spotlessApply` 修格式，再过 `spotlessCheck` 与 `detekt`。
+1. **Kotlin 格式、导入与静态检查**：
+   - 遵守根目录 `.editorconfig`：4 空格缩进、最大行宽 140、UTF-8、LF 换行；业务代码优先使用顶层 `import`，避免在函数体内散落全限定类名（如 `android.content.pm.ApplicationInfo`）。
+   - 提交前跑 `./gradlew :app:spotlessApply :app:spotlessCheck` 修格式并验收。
    - 遵守 Compose 习惯，不要随意关闭 detekt 规则或往 `config/detekt/baseline.xml` 塞自己的新违规项。
 2. **功能隔离原则（重点）**：
-   - Root TUN 相关状态与启停逻辑收敛在 `bg/RootDaemonController.kt`；覆写逻辑收敛在 `override/` 包内。
+   - Root TUN 相关状态与启停逻辑收敛在 `bg/RootDaemonController.kt`、`bg/RootTunService.kt`；覆写逻辑收敛在 `override/` 包内。
    - **不得改变上游 VPN（`VPNService`）与普通 NORMAL 模式的既有行为**（除非任务明确要求修这两者的 bug）。修改公共设置项或 Service 入口时，必须检查非 Root 路径的分支是否原样保留。
    - **VPN / NORMAL 默认直通规则（硬性）**：`BoxService` 中 `overrideOptions()` 必须保留上游原生实现（把 `Settings.autoRedirect` 与按应用包列表交给 libbox Go 侧 `daemon/instance.go` 处理），不得再返回 `OverrideOptions(false, emptyList(), emptyList())` 清空上游配置。默认无自定义覆写、无显式调参（或开启 `disableAllOverrides`）且 **配置已含 `tun` 入站**时，`compileForVpnOrNormal` 必须原样返回 `rawContent` 字节，不做 JSON 往返。
-   - **显式运行模式契约（源于“选了 VPN 实际跑 NORMAL、入站为 0”的线上问题）**：`Settings.detectServiceMode()` 必须尊重显式 `runMode`（`ROOT_TUN`→Root、`NORMAL`→Normal、`VPN`→VPN），**禁止**再退回上游“按 `hasTunInbound(原文件)` 自动降级为 NORMAL ProxyService”的旧逻辑——否则非 TUN 订阅配置在用户选 VPN Service 时会静默变成只监听 7890/7891 的本地代理。同时当 `runMode == VPN` 且配置不含 `tun` 入站时，`compileForVpnOrNormal` 必须禁用直通并通过 `ensureTunInbound` 注入默认 VPN TUN 入站（保证 VpnService 有隧道 fd）。
-   - `RuntimeTunInjector` 在 `runMode == ServiceMode.VPN` 下禁止删除用户配置里的 `include_uid`/`exclude_interface` 等 TUN 字段，禁止给没有 TUN inbound 的配置强插默认 TUN。VPN 下使用 `Settings.perAppProxyList` 时必须先 `substringBefore('#')` 去掉 ROOT_TUN 多用户后缀，防止污染 VpnService 包名 API。
-   - **订阅更新网络栈规则**：`HTTPClient.getWithHeaders` 在 `useProxy == false`（默认）时必须使用 libbox 原生 HTTP 客户端（与上游 `getString` 同栈），禁止退回 Java `HttpURLConnection` 破坏上游 modernTLS/Go 拨号行为；`HttpURLConnection` 仅允许用于用户显式开启的 `useProxy == true` 本地代理路径。
+   - **显式运行模式与覆写后 TUN 兜底契约**：`Settings.detectServiceMode()` 必须尊重显式 `runMode`（`ROOT_TUN`→Root、`NORMAL`→Normal、`VPN`→VPN），**禁止**再退回上游“按 `hasTunInbound(原文件)` 自动降级为 NORMAL ProxyService”的旧逻辑。只要 `runMode == VPN` 且进入了 `ConfigCompiler.compile()`（无论是原始配置缺 TUN，还是启用了自定义覆写/调参），一律传 `ensureTunInbound = true`，确保覆写删除 `tun` 后仍能在编译尾段补回默认 TUN 入站。
+   - **CIDR 清洗按字段区分（源于 `0.0.0.0/0` 与 `0.0.0.0/1` 被误删审查）**：`RuntimeTunInjector` 过滤非法前缀时必须区分接口/DNS 地址（`address`/`dns_address` 禁止任意前缀的 `0.0.0.0`/`::` 与 loopback）与路由前缀（`route_address` 保留 `0.0.0.0/0..31` 与 `::/0..127`；`route_exclude_address` 保留 `0.0.0.0/8` 等合法网段，仅剔除 loopback、`0.0.0.0/0`、`::/0`、`/32`、`/128`）。
+   - **ROOT_TUN 字段清理完整与上游 1.15 对齐**：
+     - `RuntimeTunInjector` 在 `runMode == ServiceMode.VPN` 下禁止删除用户配置里的 `include_uid`/`exclude_interface` 等 TUN 字段；在 `ROOT_TUN` 下启用 `perAppEnabled` 时必须同时清除 profile 残留的 `include_uid_range`/`exclude_uid_range`/`include_android_user`。
+     - `ROOT_TUN` 启用 `auto_redirect` 时，除删除 `route.default_mark` 外，必须清理**全部包含 `DialerOptions` 的配置段**（`outbounds`、`endpoints`、`dns.servers`、`http_clients`）中的 `routing_mark`，对齐上游 `common/dialer/default.go` 的冲突校验。
+     - `ProfileMerger` 等处理出站引用的逻辑须同时兼容 sing-box `v1.15.0-beta.6+` 的字符串与对象形式参数化 `OutboundReference`（`{"tag": "..."}`）。
+     - VPN 下使用 `Settings.perAppProxyList` 时必须先 `substringBefore('#')` 去掉 ROOT_TUN 多用户后缀；`RootPackageResolver` 解析 `cmd package list packages --user all -U` 时必须按逗号拆分多 UID（`uid:10123,1010123`），且 UI 需兼容仅存在于工作空间/副用户的包。
+   - **订阅更新与远程下载规则**：`HTTPClient.getWithHeaders` 在 `useProxy == false`（默认）时必须使用 libbox 原生 HTTP 客户端（与上游 `getString` 同栈）；`HttpURLConnection` 仅允许用于用户显式开启的 `useProxy == true` 本地代理路径（VPN 模式下优先读取 `VPNService.activeHttpProxy`）。注意 `useProxy == false` 路径不会强制截断 `maxBytes`，所有远程覆写导入/刷新入口必须自行校验非空与字节上限。
    - **libsu `Shell` 调用铁律（源于线上崩溃教训）**：libsu 一旦创建过主 Shell，再调用 `Shell.setDefaultBuilder` 会抛 `IllegalStateException("The main shell was already created")`，若发生在 Kotlin `object` 的 `init`（`<clinit>`）中会导致整个 App 以 `ExceptionInInitializerError` 闪退且该类永久不可用。
      - **禁止**在 `bg/` 任何文件里直接写 `Shell.cmd(...)` 或调用 `Shell.setDefaultBuilder(...)`；统一走 `bg/LibsuConfig.kt`（`LibsuConfig.job(...).exec()` 或先 `LibsuConfig.ensure()`）。
      - 只有 `LibsuConfig.kt` 和上游 `RootClient.kt`（`init` 委托 `LibsuConfig.ensure()`）允许触碰 `Shell.setDefaultBuilder` 相关配置。
-     - 在主线程 `Handler`/Compose `scope.launch` 中执行 Root 权限检查或切换模式时，必须包 `try/catch` 和超时兜底（参考 `ServiceSettingsScreen` 的 `switchRunMode`），禁止让未捕获异常冒泡到主线程。
-   - **Root TUN 与 VPN Service 隔离铁律（源于 socket 撞车与清理越界审查）**：
+     - 在主线程 `Handler`/Compose `scope.launch` 中执行 Root 权限检查或切换模式时，必须包 `try/catch`、防重入状态锁（`isSwitchingMode`）和超时兜底，禁止并发切换或未捕获异常冒泡到主线程。
+   - **Kotlin 拼装 Root Shell 脚本铁律（源于 `.tmp` 错展开与 `sing-box-*` 链漏删审查）**：
+     - Kotlin 变量一律在 Kotlin 侧拼完路径与后缀后再 `shellQuote(...)` 嵌入脚本，**严禁**写 `${'$'}{kotlinVar}.tmp` 这类把 Kotlin 变量误当 shell 变量的模板。
+     - 清理上游 `sing-tun` iptables 链时，跳转匹配正则必须覆盖 `sing-box` 与 `sing-box-*`（如 `/-j sing-box(-[A-Za-z0-9_.-]+)?( |$)/`），且必须两阶段执行（先全部 `-F` 清空跨链引用，再全部 `-X` 删除）。
+   - **Root TUN 与 VPN Service 隔离与生命周期铁律**：
      - **控制 socket 绝不共用**：libbox `CommandServer`（`commandServerListenPort=0`）监听在 `<filesDir>/command.sock`；`narabox-root` 的 `--base-dir` 必须固定为独立子目录 `<filesDir>/root-tun`（通过 `RootDaemonController.rootBaseDir()`），**严禁**改回 `filesDir` 或在清理脚本中删除 `<filesDir>/command.sock`。
-     - **清理边界**：状态探测（`probeRunning()`）只允许清理 `narabox-*` 自有链和自有规则文件（`includeSharedSingTun = false`），严禁在探针里删除全局 `sing-box`/`sing-box-*` 链（上游 `auto_redirect` 链名就叫 `sing-box-*`）或 `table 2022` 的 `ip rule`。
-     - **模式切换必须串行且等待完成**：切换 VPN/Normal/Root TUN 或重启服务时，禁止“发广播 stop 后 sleep 固定 1.5 秒就 start”；统一走 `bg/ServiceTransitions.kt`（`prepareForSwitch` / `prepareNonRootStart`），确保 Root 守护进程退出、清理脚本跑完、libbox 控制面关闭后再启动新服务。非 Root 启动路径先做纯文件检查 `hasLeftoverState()`，避免给无 Root 用户弹 `su` 授权框。
+     - **探活 socket 不得串线**：`ServiceTransitions.awaitLibboxStopped` 在探测 libbox 控制面之前必须先调用 `RootDaemonController.clearCommandSocketPathOverride()`，确保探测的是 `<filesDir>/command.sock` 而非残留的 `root-tun/command.sock`。
+     - **绑定 Service 复用复位与冷启动初始化**：`RootTunService` 在 `onStartCommand()` 必须立即复位 `stoppedIntentionally = false`（防止绑定复用后 `onDestroy()` 漏停守护进程），并在启动协程最前面显式执行 `Settings.dataStore.initialize()` 与 `Application.application.setupLibbox()`（覆盖开机脚本冷启动）。
+     - **清理边界**：状态探测（`probeRunning()`）只允许清理 `narabox-*` 自有链和自有规则文件（`includeSharedSingTun = false`），严禁在探针里删除全局 `sing-box`/`sing-box-*` 链或 `table 2022` 的 `ip rule`。
+     - **模式切换必须串行且等待完成**：切换 VPN/Normal/Root TUN 或重启服务时，统一走 `bg/ServiceTransitions.kt`（`prepareForSwitch` / `prepareNonRootStart`）。非 Root 启动路径先做纯文件检查 `hasLeftoverState()`，避免给无 Root 用户弹 `su` 授权框。
      - **参数隔离**：Root 专属参数（`tunAutoRedirect`、`tunRootBypassDirect`、`tunOverrideAndroidVpn`、`tunSharedInterfaces`、`tunBypassRuleSetTags`）只允许在 `RootTunService` 和 `RuntimeTunInjector` 的 `ROOT_TUN` 分支生效，禁止传入 `BoxService` 的 VPN 编译参数或在 `VPN` 分支里写入 `default_mark`/`override_android_vpn`/`include_uid` 等 Root 路由项。
+   - **Compose 并发状态铁律**：Compose `SnapshotStateMap` / 列表状态项不得直接传入 `Dispatchers.IO` 协程遍历或原地修改；必须在主线程做不可变快照（如 `optionValues.toMap()` 或构造新 `OverrideItem` 副本）后再切后台线程持久化。
 3. **配置覆写安全**：
    - 跑 QuickJS 脚本必须保留超时限制（QuickJS native evaluation timeout），防止用户脚本死循环把主进程卡死。
    - `RuntimeTunInjector` 的保底注入逻辑不能被“关闭覆写开关”跳过（见 commit `7d3b2e0`）：Root TUN 要正常工作，TUN inbound 和 DNS 路由注入必须始终生效。
    - 任何覆写/合并操作不得直接 mutate 传入的原始 profile 对象（先拷贝再改），写入失败要回滚数据库/文件状态。
-4. **原生二进制与 ABI 一致性**：
-   - 不要打开 `abiFilters` 加 `armeabi-v7a` / `x86_64` / `arm64-v8a` 以外的 ABI，因为 `libboxcore.so` 与 AAR 目前只构建 `arm64-v8a`。真有多 ABI 需求，必须同步改 `scripts/build_core.sh` 并先向用户确认包体积代价。
+4. **原生二进制、构建标签与包体积纪律**：
+   - 不要打开 `abiFilters` 加 `arm64-v8a` 以外的 ABI，因为 `libboxcore.so` 与 AAR 目前只构建 `arm64-v8a`。真有多 ABI 需求，必须同步改 `scripts/build_core.sh` 并先向用户确认包体积代价。
+   - `scripts/build_core.sh` 通过 `sing-ffi` 构建共享核心 `libbox.aar`/`libbox-legacy.aar`（`ffi.json` 保持与上游相同的 `build.tags`，不再额外加 `with_gvisor`），并用 NDK 将 `scripts/narabox_launcher.c` 编译为 ~5.8 KB 的 `libboxcore.so`；`app/build.gradle.kts` 的 `release` 构建启用 `isShrinkResources = true` 与重复 `META-INF` 排除。改动 `useLegacyPackaging` 前必须确认 `nativeLibraryDir` 提取契约仍被满足。
 5. **子模块两层提交（顺序严格）**：
    - 第一步：进入 `clients/android`，`git add` + `git commit`（message 规范见第 7 节），如任务要求推送则先推送子模块。
    - 第二步：回到主仓库根目录，确认 `git status` 中 `clients/android` 显示为新 commit 指针，执行 `git add clients/android` 并在父仓单独提交一次（`chore(android): update clients/android submodule ...` 或对应的 `fix(...)`/`feat(...)`）。
@@ -200,7 +223,7 @@ import (
 
 ```bash
 # 1. 格式检查（输出必须为空；非空则执行 gofumpt -w 或 golangci-lint fmt 修正）
-gofmt -l cmd/sing-box route option
+gofmt -l cmd/sing-box experimental/naraboxroot experimental/libbox/command_socket_*.go experimental/libbox/narabox_root_android.go route option
 
 # 2. 无 tag 编译（上游 CI 必测项，漏 import/build tag 在这里暴露；输出到 /dev/null 避免在工作区残留二进制）
 go build -o /dev/null ./cmd/sing-box
@@ -211,17 +234,17 @@ go build -tags "$(cat release/DEFAULT_BUILD_TAGS_OTHERS)" \
   -o /dev/null ./cmd/sing-box
 
 # 4. 相关包单元测试（若涉及 linkname 未定义符号报错，在 go test 上加 -ldflags "-checklinkname=0"）
-go test -race ./cmd/sing-box/ ./route/...
+go test -race ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...
 go test -ldflags "-checklinkname=0" ./experimental/libbox/
 
 # 5. Android 目标交叉编译检查（narabox-root 最终跑在 Android 上，只编 linux 不算数！）
 CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build \
-  -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_ikev2,with_sstp,with_usbip,with_tailscale,badlinkname,tfogo_checklinkname0" \
+  -tags "with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_ikev2,with_sstp,with_usbip,with_tailscale,badlinkname,tfogo_checklinkname0" \
   -ldflags "-X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0" \
   -o /dev/null ./cmd/sing-box
 
 # 6. 可选但强烈推荐：lint（若本机安装了 golangci-lint）
-golangci-lint run ./cmd/sing-box/... ./route/...
+golangci-lint run ./experimental/naraboxroot/... ./cmd/sing-box/... ./route/...
 ```
 
 > 已实测确认：上述第 2~5 条命令在当前开发环境可直接通过。统一用 `-o /dev/null` 是为了避免在工作区留下 `./sing-box` 或 `/tmp` 临时二进制（某些沙箱环境对 `rm` 有额外拦截）。
@@ -276,9 +299,9 @@ golangci-lint run ./cmd/sing-box/... ./route/...
 1. **先建备份分支或 tag**，命名沿用仓库已有习惯 `backup/pre-<版本标识>-<短hash>`（仓库里已有 `backup/pre-beta5-7430b988` 先例）。
 2. 合并前检查子模块：Android 上游分支与 fork 分支也要先在 `clients/android` 内处理，不要在父仓用 `git submodule update --remote` 盲目把 Android 子模块指回上游官方仓库。
 3. 冲突解决时必须保住的核心定制点（对照第 1 节表格）：
-   - `option/` 与 `route/` 一律直接采用上游版本（保持零 diff），`cmd/sing-box/*narabox*` 为 Fork 自有文件独立演进。
-   - `experimental/libbox/ffi.json` 的 `"with_gvisor"` tag 和 `"${NDK_VERSION}"` 变量（上游如果新增了 build tag，合并保留双方新增项）。
-   - `experimental/libbox/command_socket_override.go`（Fork 自有）与 `command_socket_unix.go` 的 `SetCommandSocketPath` 补丁（上游修改点）；合并时保留 override 分支，并确认 Android 侧成对恢复默认路径的调用链完整。
+   - `option/` 与 `route/` 一律直接采用上游版本（保持零 diff），`experimental/naraboxroot/` 与 `cmd/sing-box/cmd_narabox_root.go` 为 Fork 自有文件独立演进。
+   - `experimental/libbox/ffi.json` 仅保留 `"${NDK_VERSION}"` 变量（`build.tags` 与上游完全一致）。
+   - `experimental/libbox/narabox_root_android.go`（Fork 自有，导出 `narabox_run_root`）、`command_socket_override.go`（Fork 自有）与 `command_socket_unix.go` 的 `SetCommandSocketPath` 补丁（上游修改点）；合并时保留 override 分支，并确认 Android 侧成对恢复默认路径的调用链完整。
 4. 合并后同步更新版本号（如有硬编码默认值）：
    - `clients/android/scripts/build_core.sh` 中 `VERSION="${VERSION:-...}"` 的默认版本；
    - `clients/android/version.properties` 中的 `VERSION_NAME`（上游一般自带更新，确认即可）。

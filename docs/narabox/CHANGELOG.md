@@ -2,6 +2,25 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 核心架构合并瘦身（APK 60MB → 33.8MB）、单测补全与规范对齐
+
+**包体积瘦身与架构统一（APK -40.9%、解压占用 -45.4%）**
+- **合并双份 Go 核心**：将 `narabox-root` 实现抽离至共享包 `experimental/naraboxroot/`（`cmd/sing-box/cmd_narabox_root.go` 精简为薄 cobra 入口）；通过 `experimental/libbox/narabox_root_android.go` 与 `cgo_export_android.go` 在 `libbox.so` 中导出 `narabox_run_root` C 符号（零 FFI 绑定改动）；新增 5.8 KB 轻量 C 启动器 `clients/android/scripts/narabox_launcher.c` 替代原 62.7 MB 独立 `libboxcore.so`，并移除 `RootTunService` 中不再需要的 NaiveProxy 硬拦截（`other`/`play` 渠道 Root TUN 现共享 `libbox.so` 原生能力）。
+- **移除 `with_gvisor` 对齐上游 `v1.15.0-beta.6`**：`experimental/libbox/ffi.json` 的 `build.tags` 恢复与上游完全一致（仅保留 `${NDK_VERSION}` 变量），`libbox.so` 原始体积从 68.38 MB 降至 64.55 MB。
+- **Android 打包资源压缩**：`clients/android/app/build.gradle.kts` 的 `release` 启用 `isShrinkResources = true` 并排除重复 `META-INF/**/LICENSE*`、`META-INF/AL2.0`、`META-INF/LGPL2.1`、`DebugProbesKt.bin`（`resources.arsc` 从 3.85 MB 降至 2.90 MB）。
+
+**规范对齐与单元测试补全**
+- **Go 风格对齐 `.golangci.yml`**：补齐 3 组 `gci` import 组间空行、`for range maxChainDeletePasses` 对齐 `modernize`；消除全局 `naraboxUID` 变量改为 `Options`/`handler.appUID` 字段传递。
+- **Go 单测扩展至 27 例**（`experimental/naraboxroot/`）：新增 `parseUIDListAndRanges` 非法/十六进制、`parseOptionalMark`、`findTunLink` IP 回退、`setupIPv6Nat` 失败降级/IPv6-only 跳过、`runAppUIDWatchdog` 连续 3 次与恢复复位、`applyConfigLocked` 清理期取消恢复 `lastGoodConfig`、`RunArgs` 参数/版本校验。
+- **Android 风格清理与单测扩展至 49 例（11 个测试类）**：抽出 `RootDaemonController.buildResidualCleanupScript` 纯函数并新增 `RootDaemonControllerScriptTest`；新增 `JsOverrideEngineTest`、`HTTPClientTest`；补齐 `DeclarativePatcherTest`（`_replace`/`key-force`/`key-end`/`-key: false`）与 `YamlJsonCodecTest`（YAML 往返与非对象根拒绝）；统一 `OverrideImportHelperTest` 反引号命名；清理 `PerAppProxyScreen` 全限定类名与 `ServiceTransitions.prepareNonRootStart` 冗余探针分支。
+- **规范文档同步**：更新 [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)、[README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md) 固化全部防回归铁律与新架构说明。
+
+**本地验证结果**
+- Go：`gofmt` 通过、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（27 例全通过）、`go test -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译全通过。
+- 端到端冒烟：在宿主机 Linux 以 `-buildmode=c-shared` + `narabox_launcher.c` 实测 `version`、缺参退出码 1、启动监听 `command.sock` + `/proc/<pid>/cmdline` 含 `narabox-root` + `SIGTERM` 优雅清理退出（`RC=0`）全部通过。
+- 原生库：`./clients/android/scripts/build_core.sh` 通过（`libbox.aar` 25 MB、`libbox-legacy.aar` 21 MB、`libboxcore.so` 5.8 KB，且 `nm -D` 校验 `narabox_run_root` 符号导出成功）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 通过（49 项单测 0 失败）；`:app:assembleOtherRelease` 成功（见下方构建记录）。
+
 ## 2026-12-25 — `feat/android-1.15.0-beta.6` 定制代码深度审计与全量修复
 
 围绕 Go 核心（`narabox-root`）与 Android 子模块（Root TUN、覆写流水线、VPN 兼容、UI 并发）完成逐文件审查，确认并修复 12 处缺陷：
@@ -116,6 +135,14 @@
 - 未向远端 push 任何分支/子模块。
 
 ## Release 构建记录
+
+### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765，核心合并瘦身版）
+
+- 命令：`cd clients/android && ./gradlew :app:assembleOtherRelease -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m" --max-workers=2`（BUILD SUCCESSFUL，6m16s；含 R8 `minifyOtherReleaseWithR8`、`convertShrunkResourcesToBinaryOtherRelease`、`optimizeOtherReleaseResources`、`lintVitalOtherRelease`）。
+- 产物目录：`clients/android/app/build/outputs/apk/other/release/`
+  - `NaraBox-1.15.0-beta.6-arm64-v8a.apk` — **35,443,903 bytes**（33.80 MiB，较上一版 59.99 MB 减少 **24.54 MB / -40.9%**；解压总大小从 151.07 MB 降至 **82.50 MB / -45.4%**），SHA-256 `e42f72c54c7e745b9e97ad10914b1707da2cb5098df16600a31b418f6aab72cb`
+  - `NaraBox-1.15.0-beta.6-universal.apk` — 同内容（仅 arm64 ABI），SHA-256 同上
+- 原生库校验：`lib/arm64-v8a/libbox.so`（64,554,288 bytes，导出 `narabox_run_root`）与 `lib/arm64-v8a/libboxcore.so`（5,872 bytes，Android 23+ PIE 启动器）均已打入 APK。
 
 ### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765，审计修复重编）
 

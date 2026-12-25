@@ -1,6 +1,6 @@
 # `narabox-root` Root TUN 守护进程说明
 
-`narabox-root` 是本 fork 新增的一个**隐藏** cobra 子命令。代码按职责拆分在同目录的 5 个文件里（全部带 `//go:build linux`，`GOOS=android` 会自动满足该 tag）：`cmd_narabox_root.go`（命令与生命周期入口）、`narabox_root_service.go`（gRPC handler 与回滚）、`narabox_root_dns_config.go`（纯配置解析）、`narabox_root_dns_hijack.go`（iptables/netlink 安装清理）、`narabox_root_sys.go`（看门狗与文件归属）。
+`narabox-root` 是本 fork 新增的一个**隐藏** cobra 子命令。核心实现抽离至共享包 `experimental/naraboxroot/`（全部带 `//go:build linux`，`GOOS=android` 会自动满足该 tag）：`run.go`（生命周期/锁/信号与参数解析）、`service.go`（gRPC handler 与回滚）、`dns_config.go`（纯配置解析）、`dns_hijack.go`（iptables/netlink 安装清理）、`sys.go`（看门狗与文件归属）以及 `cgo_export_android.go`（在 `libbox.so` 中导出 `narabox_run_root` C 入口）；`cmd/sing-box/cmd_narabox_root.go` 为薄 CLI 入口。在 Android 上由 5.8 KB 轻量 C 启动器（`libboxcore.so`）`dlopen` 同目录的 `libbox.so` 并调用 `narabox_run_root`，与 VPN 模式共享同一份 sing-box 核心。
 
 它解决的问题是：在不启动 Android `VpnService` 的情况下，以 **root 权限直接创建 TUN 网卡并接管系统路由与 DNS**，从而让非 VPN 模式（或直接 Root 模式）也能跑完整 sing-box 核心。
 
