@@ -4,6 +4,7 @@ package naraboxroot
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -310,5 +311,56 @@ func TestDevicePauseAndWakeSafeWithNilService(t *testing.T) {
 	t.Parallel()
 	h := &naraboxRootHandler{}
 	h.DevicePause()
+	require.True(t, h.desiredPaused.Load())
 	h.DeviceWake()
+	require.False(t, h.desiredPaused.Load())
+}
+
+func TestStagedUnixSocketRenamePublishesAcceptingListener(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "command.sock")
+	stagingPath := sockPath + ".tmp"
+
+	listener, err := bindCommandSocket(stagingPath, -1, -1)
+	require.NoError(t, err)
+	defer listener.Close()
+
+	// Final path must not exist before publish.
+	_, statErr := os.Lstat(sockPath)
+	require.True(t, os.IsNotExist(statErr))
+
+	accepted := make(chan error, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			_ = conn.Close()
+		}
+		accepted <- acceptErr
+	}()
+
+	require.NoError(t, os.Rename(stagingPath, sockPath))
+
+	conn, dialErr := net.DialTimeout("unix", sockPath, 2*time.Second)
+	require.NoError(t, dialErr)
+	_ = conn.Close()
+	require.NoError(t, <-accepted)
+}
+
+func TestParseRootDnsConfigLegacyInetAddressesAndUnmap(t *testing.T) {
+	t.Parallel()
+	cfg, err := parseRootDnsConfigForOS([]byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"inet4_address": ["172.19.0.1/30"],
+			"inet6_address": ["fdfe:dcba:9876::1/126"],
+			"dns_address": ["::ffff:172.19.0.2", "fdfe:dcba:9876::2"]
+		}]
+	}`), true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Equal(t, "172.19.0.1", cfg.tunAddr4.String())
+	require.Equal(t, "fdfe:dcba:9876::1", cfg.tunAddr6.String())
+	require.Equal(t, "172.19.0.2", cfg.dns4.String())
+	require.Equal(t, "fdfe:dcba:9876::2", cfg.dns6.String())
 }

@@ -62,6 +62,8 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 			AutoRedirectResetMark  json.RawMessage            `json:"auto_redirect_reset_mark"`
 			DNSMode                string                     `json:"dns_mode"`
 			Address                badoption.Listable[string] `json:"address"`
+			Inet4Address           badoption.Listable[string] `json:"inet4_address"`
+			Inet6Address           badoption.Listable[string] `json:"inet6_address"`
 			DNSAddress             badoption.Listable[string] `json:"dns_address"`
 			IncludeUID             badoption.Listable[uint32] `json:"include_uid"`
 			IncludeUIDRange        badoption.Listable[string] `json:"include_uid_range"`
@@ -102,14 +104,23 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 			continue
 		}
 		var inet4Prefixes, inet6Prefixes []netip.Prefix
-		for _, s := range inb.Address {
+		allAddresses := make([]string, 0, len(inb.Address)+len(inb.Inet4Address)+len(inb.Inet6Address))
+		allAddresses = append(allAddresses, inb.Address...)
+		allAddresses = append(allAddresses, inb.Inet4Address...)
+		allAddresses = append(allAddresses, inb.Inet6Address...)
+		for _, s := range allAddresses {
 			prefix, err := netip.ParsePrefix(s)
 			if err != nil {
 				continue
 			}
-			if prefix.Addr().Is4() {
+			addr := prefix.Addr()
+			if addr.Is4In6() {
+				prefix = netip.PrefixFrom(addr.Unmap(), max(prefix.Bits()-96, 0))
+				addr = prefix.Addr()
+			}
+			if addr.Is4() {
 				inet4Prefixes = append(inet4Prefixes, prefix)
-			} else if prefix.Addr().Is6() {
+			} else if addr.Is6() {
 				inet6Prefixes = append(inet6Prefixes, prefix)
 			}
 		}
@@ -121,6 +132,7 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 			if err != nil {
 				continue
 			}
+			addr = addr.Unmap()
 			if addr.Is4() && !dns4.IsValid() {
 				dns4 = addr
 			} else if addr.Is6() && !dns6.IsValid() {

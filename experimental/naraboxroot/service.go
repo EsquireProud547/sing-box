@@ -28,6 +28,7 @@ type naraboxRootHandler struct {
 	stopChan       chan struct{}
 	reloadMu       sync.Mutex
 	stopping       atomic.Bool
+	desiredPaused  atomic.Bool
 	lastGoodConfig []byte
 	dnsMu          sync.Mutex
 	dnsHijack      rootDnsHijack
@@ -106,6 +107,9 @@ func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent [
 		return h.reportReloadFailure(ctxErr, "reload canceled", "reload canceled")
 	}
 	h.lastGoodConfig = append(h.lastGoodConfig[:0], newContent...)
+	if h.desiredPaused.Load() {
+		h.applyPauseLocked(true)
+	}
 	return nil
 }
 
@@ -191,23 +195,21 @@ func (h *naraboxRootHandler) TriggerNativeCrash() error {
 // DevicePause mirrors libbox CommandServer.Pause() when Android enters Doze idle mode:
 // closes idle connections and pauses background timers to cut standby battery drain.
 func (h *naraboxRootHandler) DevicePause() {
-	if h.startedService == nil || h.stopping.Load() {
-		return
-	}
-	instance := h.startedService.Instance()
-	if instance == nil {
-		return
-	}
-	if b := instance.Box(); b != nil {
-		b.CloseIdleConnections()
-	}
-	if pm := instance.PauseManager(); pm != nil {
-		pm.DevicePause()
-	}
+	h.desiredPaused.Store(true)
+	h.reloadMu.Lock()
+	defer h.reloadMu.Unlock()
+	h.applyPauseLocked(true)
 }
 
 // DeviceWake mirrors libbox CommandServer.Wake() when Android exits Doze idle mode.
 func (h *naraboxRootHandler) DeviceWake() {
+	h.desiredPaused.Store(false)
+	h.reloadMu.Lock()
+	defer h.reloadMu.Unlock()
+	h.applyPauseLocked(false)
+}
+
+func (h *naraboxRootHandler) applyPauseLocked(paused bool) {
 	if h.startedService == nil || h.stopping.Load() {
 		return
 	}
@@ -215,7 +217,16 @@ func (h *naraboxRootHandler) DeviceWake() {
 	if instance == nil {
 		return
 	}
-	if pm := instance.PauseManager(); pm != nil {
-		pm.DeviceWake()
+	if paused {
+		if b := instance.Box(); b != nil {
+			b.CloseIdleConnections()
+		}
+		if pm := instance.PauseManager(); pm != nil {
+			pm.DevicePause()
+		}
+	} else {
+		if pm := instance.PauseManager(); pm != nil {
+			pm.DeviceWake()
+		}
 	}
 }

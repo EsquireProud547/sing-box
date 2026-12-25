@@ -223,15 +223,31 @@ func Run(opts Options) error {
 	}()
 	termChan := make(chan struct{}, 1)
 	hupChan := make(chan struct{}, 1)
-	pauseChan := make(chan bool, 4)
-	var handlerPtr atomic.Pointer[naraboxRootHandler]
-	var startupDone atomic.Bool
+	pauseNotify := make(chan struct{}, 1)
+	var (
+		handlerPtr   atomic.Pointer[naraboxRootHandler]
+		startupDone  atomic.Bool
+		termSignaled atomic.Bool
+		pendingPause atomic.Int32 // 0 = unchanged, 1 = paused, 2 = awake
+	)
+	notifyPause := func(paused bool) {
+		if paused {
+			pendingPause.Store(1)
+		} else {
+			pendingPause.Store(2)
+		}
+		select {
+		case pauseNotify <- struct{}{}:
+		default:
+		}
+	}
 	go func() {
 		for {
 			select {
 			case sig := <-sigChan:
 				switch sig {
 				case syscall.SIGINT, syscall.SIGTERM:
+					termSignaled.Store(true)
 					select {
 					case termChan <- struct{}{}:
 					default:
@@ -251,19 +267,9 @@ func Run(opts Options) error {
 					default:
 					}
 				case syscall.SIGUSR1:
-					if startupDone.Load() {
-						select {
-						case pauseChan <- true:
-						default:
-						}
-					}
+					notifyPause(true)
 				case syscall.SIGUSR2:
-					if startupDone.Load() {
-						select {
-						case pauseChan <- false:
-						default:
-						}
-					}
+					notifyPause(false)
 				}
 			case <-sigDone:
 				return
@@ -283,10 +289,34 @@ func Run(opts Options) error {
 	}
 	defer lockFile.Close()
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		if termSignaled.Load() {
+			return nil
+		}
 		return E.Cause(ctxErr, "startup interrupted")
 	}
 	if err := os.Chdir(absWorkingDir); err != nil {
 		return E.Cause(err, "chdir working dir")
+	}
+
+	// Bind command.sock on a staging path before starting sing-box goroutines so
+	// bindCommandSocket's process-wide unix.Umask(0o117) cannot strip execute bits from
+	// concurrently created cache/rule-set dirs. Publish it atomically to command.sock only
+	// after StartOrReloadService, DNS hijack setup, and grpcServer.Serve are ready so
+	// clients probing command.sock never observe an unready daemon.
+	sockPath := filepath.Join(absBaseDir, "command.sock")
+	stagingSockPath := sockPath + ".tmp"
+	_ = os.Remove(sockPath)
+	listener, err := bindCommandSocket(stagingSockPath, opts.UID, opts.GID)
+	if err != nil {
+		return err
+	}
+	var listenerClosed atomic.Bool
+	closeListener := func() {
+		if listenerClosed.CompareAndSwap(false, true) {
+			common.Close(listener)
+			_ = os.Remove(stagingSockPath)
+			_ = os.Remove(sockPath)
+		}
 	}
 
 	ctx = filemanager.WithDefault(ctx, absWorkingDir, tempDir, opts.UID, opts.GID)
@@ -335,6 +365,7 @@ func Run(opts Options) error {
 		handler.cleanupDnsHijack()
 		handler.closeServices()
 		startedService.Close()
+		closeListener()
 		flushAndroidDnsCache()
 		cleanupPIDFile()
 		if opts.UID >= 0 || opts.GID >= 0 {
@@ -348,11 +379,15 @@ func Run(opts Options) error {
 		}
 	}
 
-	startupInterrupted := func() error {
+	startupInterrupted := func() (bool, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+			failCleanup()
+			if termSignaled.Load() {
+				return true, nil
+			}
+			return true, E.Cause(ctxErr, "startup interrupted")
 		}
-		return nil
+		return false, nil
 	}
 
 	configBytes, err := os.ReadFile(configPath)
@@ -360,39 +395,29 @@ func Run(opts Options) error {
 		failCleanup()
 		return E.Cause(err, "read config")
 	}
-	if ctxErr := startupInterrupted(); ctxErr != nil {
-		failCleanup()
-		return E.Cause(ctxErr, "startup interrupted")
+	if stopped, stopErr := startupInterrupted(); stopped {
+		return stopErr
 	}
 	if err := startedService.StartOrReloadService(ctx, string(configBytes), nil); err != nil {
 		failCleanup()
+		if termSignaled.Load() {
+			return nil
+		}
 		return E.Cause(err, "start root tun service")
 	}
 	handler.lastGoodConfig = append([]byte(nil), configBytes...)
-	if ctxErr := startupInterrupted(); ctxErr != nil {
-		failCleanup()
-		return E.Cause(ctxErr, "startup interrupted")
+	if stopped, stopErr := startupInterrupted(); stopped {
+		return stopErr
 	}
 	if err := handler.setupDnsHijack(ctx, configBytes); err != nil {
 		failCleanup()
+		if termSignaled.Load() {
+			return nil
+		}
 		return E.Cause(err, "setup root dns hijack")
 	}
-	if ctxErr := startupInterrupted(); ctxErr != nil {
-		failCleanup()
-		return E.Cause(ctxErr, "startup interrupted")
-	}
-
-	sockPath := filepath.Join(absBaseDir, "command.sock")
-	listener, err := bindCommandSocket(sockPath, opts.UID, opts.GID)
-	if err != nil {
-		failCleanup()
-		return err
-	}
-	if ctxErr := startupInterrupted(); ctxErr != nil {
-		_ = listener.Close()
-		_ = os.Remove(sockPath)
-		failCleanup()
-		return E.Cause(ctxErr, "startup interrupted")
+	if stopped, stopErr := startupInterrupted(); stopped {
+		return stopErr
 	}
 
 	grpcServer := grpc.NewServer(
@@ -409,6 +434,12 @@ func Run(opts Options) error {
 	go func() {
 		_ = grpcServer.Serve(listener)
 	}()
+
+	if err := os.Rename(stagingSockPath, sockPath); err != nil {
+		grpcServer.Stop()
+		failCleanup()
+		return E.Cause(err, "publish command socket")
+	}
 
 	// Watchdog: if the owning Android app has no remaining processes (force-stop, uninstall,
 	// SIGKILL of app process), stop cleanly so TUN/iptables rules do not outlive the app forever.
@@ -438,16 +469,25 @@ func Run(opts Options) error {
 		case <-time.After(time.Second):
 			grpcServer.Stop()
 		}
-		common.Close(listener)
+		closeListener()
 		flushAndroidDnsCache()
-		_ = os.Remove(sockPath)
 		cleanupPIDFile()
 		if opts.UID >= 0 || opts.GID >= 0 {
 			chownRecursive(absWorkingDir, opts.UID, opts.GID)
 		}
 	}
 
+	applyPendingPause := func() {
+		switch pendingPause.Swap(0) {
+		case 1:
+			handler.DevicePause()
+		case 2:
+			handler.DeviceWake()
+		}
+	}
+
 	startupDone.Store(true)
+	applyPendingPause()
 	for {
 		select {
 		case <-handler.stopChan:
@@ -467,12 +507,8 @@ func Run(opts Options) error {
 					log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
 				}
 			}()
-		case paused := <-pauseChan:
-			if paused {
-				handler.DevicePause()
-			} else {
-				handler.DeviceWake()
-			}
+		case <-pauseNotify:
+			applyPendingPause()
 		}
 	}
 }
