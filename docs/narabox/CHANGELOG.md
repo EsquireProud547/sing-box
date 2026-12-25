@@ -2,6 +2,20 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 四次审计实证 bug 全量修复与单测补齐
+
+**Android 客户端（`clients/android`）**
+- **修复 `disableAllOverrides` 误跳过网络调优参数**（`BoxService.kt`）：抽出 `shouldSkipCompilation()` 并修正括号逻辑为 `!needEnsureTun && (disableAllOverrides || overridesEmpty) && !hasNonDefaultTuning`，确保“禁用全部覆写”开启时仍保留 MTU、IPv6 开关、DNS 乐观缓存、TFO/MPTCP 等显式调优参数（仅跳过用户覆写脚本/补丁，与 `ConfigCompiler.compile()` 契约一致）。
+- **修复 `clean_singtun_iptables` 解析带引号 `iptables -S` 规则失败**（`RootDaemonController.kt`）：改为将 `-A ` 重写为 `-D ` 并优先通过 `${bin}-restore --noflush -w 2` 批量原子删规则，避免 `set -- $line` 拆分带引号参数（如 `--comment "..."`）导致删规则/删链静默失败。
+- **补齐 `RootTunService.onBind()` 恢复存活守护进程的状态初始化**（`RootTunService.kt`）：探活命中并置为 `Status.Started` 时同步恢复 `lastProfileName`、注册 Doze `ensureIdleModeConsumer()` 并投递当前空闲态，避免进程重启后 Doze 暂停/唤醒失效或通知栏配置名为空。
+- **修复 `DeclarativePatcher` 空数组清空带 `tag` 段失效**（`DeclarativePatcher.kt`）：`shouldMergeByTag()` 增加 `patchArray.isNotEmpty()` 条件（避免 Kotlin `emptyList.all` 恒为 `true`），使 `outbounds: []` 等补丁真正清空目标段，同时 `+outbounds: []` 仍保持原有列表不变。
+- **补齐 `ProfileMerger` 级联空分组清理与嵌套 dialer `detour` 重映射**（`ProfileMerger.kt`）：`cleanedGroups` 循环至不动点消除链式悬空分组引用；`remapBaseReferences()` 补齐 `endpoints`（`derp_dialer`/`wireguard_dialer`）与 `services`（`control_dialer`/`tunnel_dialer`）的嵌套 `detour` 重映射。
+- **移除非原子文件写入回退**（`OverrideManager.kt`、`UpdateProfileWork.kt`）：`tmp.renameTo(target)` 失败时直接抛错并清理临时文件，不再回退到可能截断目标文件的 `target.writeText()`，与 `RootDaemonController.writeFileAtomically()` 保持一致。
+- **单测扩展至 70 例**（新增 `BoxServiceTest.kt`，扩充 `DeclarativePatcherTest.kt`、`RootDaemonControllerScriptTest.kt`、`ProfileMergerTest.kt`）。
+
+**本地验证结果**
+- Android：`./gradlew :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:spotlessCheck` 通过（70 项单测 0 失败）；`./gradlew :app:assembleOtherRelease` 成功（输出 `NaraBox-1.15.0-beta.6-arm64-v8a.apk`、`NaraBox-1.15.0-beta.6-universal.apk`，均 34M，含 R8 混淆与签名）。Go 核心未改动，原有 `gofmt`/`go vet`/`go test -race ./experimental/naraboxroot/ ./cmd/sing-box/` 与 `go test -ldflags "-checklinkname=0" ./experimental/libbox/` 均保持通过。
+
 ## 2026-12-25 — TUN 资源/功耗深度优化与同类问题专项修复
 
 **Go 核心（`experimental/naraboxroot/`）**
