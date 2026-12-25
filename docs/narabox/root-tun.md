@@ -24,9 +24,9 @@ libboxcore.so narabox-root \
 | `--config-file` | 是 | 编译后的 sing-box JSON 配置路径（也兼容 `-c`/`--config` 作为回退）。启动后会先转成绝对路径再切换工作目录 |
 | `--base-dir` | 是 | 控制面目录。`command.sock`、`root-tun.lock` 与残留清理用的 `root-tun-dns.rules` 放在这里（Android 传入 `files/root-tun`，与 libbox 的 `files/command.sock` 隔离） |
 | `--working-dir` | 是 | 工作目录（进程会 `chdir` 到这里，Android 传 `getExternalFilesDir`）。缓存与 rule-set 文件存放处，正常退出/启动失败时递归 `chown` 回 `--uid`/`--gid`（**跳过符号链接**） |
-| `--temp-dir` | 否 | 临时目录，默认取 `os.TempDir()`（Android 上由 Kotlin 传入 `cacheDir`） |
+| `--temp-dir` | 否 | 临时目录，默认取 `os.TempDir()`（Android 上由 Kotlin 传入 `cacheDir`），启动前转绝对路径 |
 | `--uid` / `--gid` | 建议传 | App 的 UID/GID，用于 `chown command.sock`、文件归属，以及 **Android UID 看门狗**；只传其中一个也会用 `-1` 语义保留另一属主 |
-| `--pid-file` | 否 | PID 文件路径（Android 传 `files/root-tun.pid`），正常退出时删除 |
+| `--pid-file` | 否 | PID 文件路径（Android 传 `files/root-tun.pid`），启动前转绝对路径，正常退出时删除 |
 | `--log-max-lines` | 否 | `StartedService` 环形日志缓冲行数，默认 `3000`（Android 未显式传） |
 
 ## 2. 控制通道（command.sock）
@@ -56,9 +56,9 @@ libboxcore.so narabox-root \
 
 **配置回滚机制（`applyConfigLocked`）**：
 
-1. 每次 reload 由 `reloadMu` 串行化，停止中（`stopping.Load()`）直接拒绝；应用前、核心启动后、DNS 劫持后都会检查请求 `ctx`，取消/超时（如 Android 45 秒超时）会先回滚再返回，避免“内存已生效、磁盘被调用方恢复”的分叉。
-2. 应用新配置前先清理当前 DNS 劫持规则，调用 `StartOrReloadService` 启动/重载核心，再按新配置重建 DNS 劫持；初始安装/重载安装分别受 `iptablesSetupBudget = 8s` 总预算约束。
-3. 如果核心启动失败、DNS 劫持建立失败或被取消，会自动回滚到内存中的 `lastGoodConfig`（上一次确认可用的配置，初次启动成功后写入）；没有 `lastGoodConfig` 可用时关闭服务并返回 `no working configuration recorded for rollback`，不会谎报“已回滚”。
+1. 每次 reload 由 `reloadMu` 串行化，停止中（`stopping.Load()`）直接拒绝；入口先检查 `ctx.Err()` 再拆除当前 DNS 劫持（若拆完规则后发现请求已取消且非停止态，则恢复 `lastGoodConfig` 的 DNS 劫持）；核心启动后、DNS 劫持后也会检查请求 `ctx`，取消/超时（如 Android 45 秒超时）会先清理新规则再回滚，避免“内存已生效、磁盘被调用方恢复”的分叉。
+2. 应用新配置前先清理当前 DNS 劫持规则，调用 `StartOrReloadService` 启动/重载核心，再按新配置重建 DNS 劫持；初始安装/重载安装分别受 `iptablesSetupBudget = 8s` 总预算约束，IPv6 阶段超时/取消时会调用 `cleanup()` 一并撤销已安装的 IPv4 规则/路由。
+3. 如果核心启动失败、DNS 劫持建立失败或被取消，`rollbackConfigLocked` 会先清理失败/取消配置可能留下的 DNS 劫持规则，再回滚到内存中的 `lastGoodConfig`（上一次确认可用的配置，初次启动成功后写入）；没有 `lastGoodConfig` 可用或服务回滚失败时会先清理规则、再关闭服务并返回明确错误，不会谎报“已回滚”。
 4. `reportReloadFailure` 区分两种回滚结果：**服务回滚失败**（`CloseService` 关停并报 `rollback failed`）与**服务已回滚但 DNS 劫持恢复失败**（服务保留运行、无劫持，返回 `service rolled back but dns hijack restore failed`，由日志/调用方告警）。**因此 `CloseService()` 不能用 `sync.Once` 包住**（它自身幂等，但一次失败的 rollback 关闭后 daemon 可能还要继续跑）。
 5. 仅关闭核心服务发生在服务回滚失败/无 `lastGoodConfig` 时；DNS 劫持恢复失败不会擅自停掉网络，但会显式上报。
 6. 启动失败路径（`failCleanup`）与正常退出一样会在 `--uid`/`--gid` 任一传入时对 `working-dir` 递归 `chown`（跳过符号链接），避免 root 新建的缓存文件留给非 root 的 VPN/NORMAL 模式；未尝试过 DNS 劫持时不会额外拉起 iptables。
@@ -76,11 +76,11 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
   - 自动排除 `exclude_uid` / `exclude_uid_range` 与自身 App UID，避免代理循环；UID range 解析支持十进制与 `0x` 前缀，`start > end` 视为非法并拒绝该配置（比上游严格，避免 `ranges.Revert` 异常把全部 UID 纳入排除）。
 - **iptables 链**：
   - `narabox-dns-out`：IPv4/通用 DNS 输出重定向链。除 mark/UID/loopback 外，与上游本地绕过语义对齐：RETURN `127.0.0.0/8`、`169.254.0.0/16`、`224.0.0.0/4`、`255.255.255.255`（IPv6 为 `::1/128`、`fe80::/10`、`ff00::/8`），且 DNAT 规则带 `! -o lo`，不劫持发往本机/局域网服务的 DNS。
-  - `narabox-dns-v6blk`：IPv6 DNS 阻断链（用于未走 NAT 的 IPv6 侧防泄漏/策略阻断），REJECT 同样带 `! -o lo` 只拦非本机目的地。mark 豁免按上游 `configureMarks`/`packetMarkMask` 对齐并显式接收 `enableTProxy`：Android 使用 `input|output|reset`（enableTProxy 时并入 `tproxy`）掩码，非 Android 使用 output 专用掩码与全掩码；auto_redirect 阻断分支进入时 IPv6 地址族缺失（上游 enableIPv6=false、tproxy 关闭），传 `enableTProxy=false`。仅当存在可用 IPv4 DNS（`dns4`）时才在 IPv6 NAT 失败后回退到阻断，避免 IPv6-only TUN 被断 DNS；`ip6tables` 缺失或存在多个 tun hijack inbound、使用包名/MAC/接口过滤时会打 Warn 日志（这些过滤不会体现在 owner 豁免规则中）。
+  - `narabox-dns-v6blk`：IPv6 DNS 阻断链（用于未走 NAT 的 IPv6 侧防泄漏/策略阻断），RETURN 放行 `::1/128`、`fe80::/10`、`ff00::/8`，REJECT 同样带 `! -o lo` 只拦非本机目的地。mark 豁免按上游 `configureMarks`/`packetMarkMask` 对齐并显式接收 `enableTProxy`：Android 使用 `input|output|reset`（enableTProxy 时并入 `tproxy`）掩码，非 Android 使用 output 专用掩码与全掩码；auto_redirect 阻断分支按 `cfg.tunAddr6.IsValid()` 传入 `enableTProxy`（与上游 `enableIPv6 = len(Inet6Address) > 0` 一致，覆盖双栈 TUN + 仅 IPv4 `dns_address` 场景）。仅当存在可用 IPv4 DNS（`dns4`）时才在 IPv6 NAT 失败后回退到阻断，避免 IPv6-only TUN 被断 DNS；`ip6tables` 缺失或存在多个 tun hijack inbound、使用包名/MAC/接口过滤时会打 Warn 日志（这些过滤不会体现在 owner 豁免规则中）。
   - 兼容性说明：`--uid-owner 0 RETURN` 会放行所有 root 进程（含 netd 等系统组件）的 53 端口流量；这是为无 `route.default_mark` 配置时避免 sing-box 自流量回环的兜底，配置了 `default_mark` 时优先依赖 mark 豁免。
   - 程序通过 `runIptablesContext`（基于 `exec.CommandContext`）调用外部 `iptables`/`ip6tables`：单次调用带 **15 秒超时**（`iptablesCommandTimeout`）及 **1 秒 `WaitDelay`**（防止包装脚本留下子进程占用输出管道导致无限挂起）。安装阶段整体受 **`iptablesSetupBudget = 8s`** 约束（随请求 `ctx` 取消），清理阶段受 **`iptablesCleanupBudget = 5s`** 约束（`cleanup()` 内三条链共享同一 deadline）；`ndc` 刷新 DNS 缓存带 2 秒超时；删除链有界重试最多 `32` 轮（`maxChainDeletePasses`）。Android 侧 `stopInternal` 等 `SIGTERM` 9 秒（覆盖 5s iptables + 1s gRPC + 2s ndc 及余量后再 SIGKILL），`onDestroy` 在独立线程中最多等 15 秒（避免主线程 ANR），异常超时仍由残 cleanup/看门狗兜底。
 - **残留记录与清理文件**：
-  - 安装的路由规则会写入 `<base-dir>/root-tun-dns.rules`（每行格式：`inet|inet6 <priority> <table> <dst_prefix>`，先写 `.tmp` 再原子 `rename`；写/重命名失败会打 Warn）。
+  - 安装的路由规则会写入 `<base-dir>/root-tun-dns.rules`（每行格式：`inet|inet6 <priority> <table> <dst_prefix>`，先以 `O_NOFOLLOW` + regular file 校验写 `.tmp` 再原子 `rename`；写/重命名失败会打 Warn）。
   - Android 端启动前如果检测到 `root-tun-dns.rules`、`root-tun-dns.rules.tmp`、`root-tun.state`、`root-tun.pid`、`command.sock`、`root-stderr.log` 或旧状态文件残留，会执行 `runResidualCleanupShell()` 清理上次异常崩溃留下的路由/规则（链内跳转删除上限为 32 轮，与 Go 侧一致）；`root-tun.lock` 有意保留下次复用。
   - 每次核心启动、停止、重载、回滚后都会调用 `ndc resolver flushdefaultif` 刷新 Android DNS 缓存（找不到 `ndc` 时静默跳过）。
 
