@@ -16,8 +16,9 @@ import (
 )
 
 var (
-	watchdogInterval  = 10 * time.Second
-	hasProcessWithUID = hasProcessWithUIDProc
+	watchdogInterval     = 10 * time.Second
+	watchdogDozeInterval = 60 * time.Second
+	hasProcessWithUID    = hasProcessWithUIDProc
 )
 
 var (
@@ -27,24 +28,46 @@ var (
 )
 
 func runAppUIDWatchdog(ctx context.Context, uid int, stop func()) {
-	ticker := time.NewTicker(watchdogInterval)
-	defer ticker.Stop()
+	runAppUIDWatchdogWithPause(ctx, uid, nil, nil, stop)
+}
+
+// runAppUIDWatchdogWithPause polls app UID liveness at watchdogInterval while active and backs off
+// to watchdogDozeInterval while Android is in Doze idle mode (cutting standby CPU wakeups 6x).
+func runAppUIDWatchdogWithPause(ctx context.Context, uid int, isPaused func() bool, wakeNotify <-chan struct{}, stop func()) {
+	nextInterval := func() time.Duration {
+		if isPaused != nil && isPaused() {
+			return watchdogDozeInterval
+		}
+		return watchdogInterval
+	}
+	timer := time.NewTimer(nextInterval())
+	defer timer.Stop()
 	missingChecks := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-wakeNotify:
+			// Device woke from Doze: shorten any long Doze sleep back to active interval.
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(nextInterval())
+		case <-timer.C:
 			if hasProcessWithUID(uid) {
 				missingChecks = 0
-				continue
+			} else {
+				missingChecks++
+				if missingChecks >= 3 {
+					log.StdLogger().Info("no processes remain for app uid ", uid, ", stopping root daemon")
+					stop()
+					return
+				}
 			}
-			missingChecks++
-			if missingChecks >= 3 {
-				log.StdLogger().Info("no processes remain for app uid ", uid, ", stopping root daemon")
-				stop()
-				return
-			}
+			timer.Reset(nextInterval())
 		}
 	}
 }

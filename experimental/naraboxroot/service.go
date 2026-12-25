@@ -210,19 +210,28 @@ func (h *naraboxRootHandler) TriggerNativeCrash() error {
 
 // DevicePause mirrors libbox CommandServer.Pause() when Android enters Doze idle mode:
 // closes idle connections and pauses background timers to cut standby battery drain.
+// Redundant pause signals while already paused are deduplicated to avoid extra STW GC cycles.
 func (h *naraboxRootHandler) DevicePause() {
-	h.desiredPaused.Store(true)
+	if h.desiredPaused.Swap(true) {
+		return
+	}
 	h.reloadMu.Lock()
 	defer h.reloadMu.Unlock()
-	h.applyPauseLocked(true)
+	if h.desiredPaused.Load() {
+		h.applyPauseLocked(true)
+	}
 }
 
 // DeviceWake mirrors libbox CommandServer.Wake() when Android exits Doze idle mode.
 func (h *naraboxRootHandler) DeviceWake() {
-	h.desiredPaused.Store(false)
+	if !h.desiredPaused.Swap(false) {
+		return
+	}
 	h.reloadMu.Lock()
 	defer h.reloadMu.Unlock()
-	h.applyPauseLocked(false)
+	if !h.desiredPaused.Load() {
+		h.applyPauseLocked(false)
+	}
 }
 
 func (h *naraboxRootHandler) applyPauseLocked(paused bool) {

@@ -23,20 +23,21 @@ import (
 )
 
 type rootDnsHijack struct {
-	rulesFile     string
-	tableIndex    int
-	rulePrio      int
-	dns4          netip.Addr
-	dns6          netip.Addr
-	iptablesPath  string
-	ip6tablesPath string
-	v4Active      bool
-	v6NatActive   bool
-	v6BlockActive bool
-	addedRules    []*netlink.Rule
-	addedRoutes   []*netlink.Route
-	attempted     bool
-	cleaned       bool
+	rulesFile        string
+	tableIndex       int
+	rulePrio         int
+	dns4             netip.Addr
+	dns6             netip.Addr
+	iptablesPath     string
+	ip6tablesPath    string
+	v4Active         bool
+	v6NatActive      bool
+	v6BlockActive    bool
+	addedRules       []*netlink.Rule
+	addedRoutes      []*netlink.Route
+	attempted        bool
+	cleaned          bool
+	initialCleanDone bool
 }
 
 func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID int) error {
@@ -413,9 +414,19 @@ func (r *rootDnsHijack) cleanup() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), iptablesCleanupBudget)
 	defer cancel()
-	deleteChainFullyContext(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
-	deleteChainFullyContext(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
-	deleteChainFullyContext(ctx, r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain)
+	// First cleanup (or recovery after a timed-out cleanup) sweeps all 3 chains to clear any
+	// crash leftovers from a prior daemon. Subsequent reloads/exits only tear down chains that
+	// this instance actually activated, saving 6-9 iptables forks in dual-stack auto_redirect mode.
+	fullSweep := !r.initialCleanDone
+	if fullSweep || r.v4Active {
+		deleteChainFullyContext(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
+	}
+	if fullSweep || r.v6NatActive {
+		deleteChainFullyContext(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain)
+	}
+	if fullSweep || r.v6BlockActive {
+		deleteChainFullyContext(ctx, r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain)
+	}
 
 	// Delete only the exact netlink rules/routes added by this instance.
 	for _, rule := range r.addedRules {
@@ -436,8 +447,10 @@ func (r *rootDnsHijack) cleanup() {
 	r.v6NatActive = false
 	r.v6BlockActive = false
 	// Only mark state clean when teardown completed within the cleanup budget; if iptables
-	// timed out, keep cleaned=false so the next setup() retries teardown before inserting jumps.
-	r.cleaned = ctx.Err() == nil
+	// timed out, keep cleaned=false and initialCleanDone=false so the next setup() sweeps all chains.
+	cleanOK := ctx.Err() == nil
+	r.cleaned = cleanOK
+	r.initialCleanDone = cleanOK
 }
 
 func (r *rootDnsHijack) saveRulesFile() {

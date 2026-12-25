@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -521,4 +522,82 @@ func TestRollbackPreservesDesiredPausedAndFlushOnDisableHijack(t *testing.T) {
 	require.NoError(t, serviceErr)
 	require.NoError(t, hijackErr)
 	require.True(t, started.Instance().PauseManager().IsDevicePaused())
+}
+
+func TestCleanupSkipsInactiveChainsAfterInitialClean(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	iptPath := filepath.Join(dir, "iptables")
+	ip6Path := filepath.Join(dir, "ip6tables")
+	script := "#!/bin/sh\necho \"$*\" >> " + iptLog + "\nfor a in \"$@\"; do if [ \"$a\" = \"-D\" ]; then exit 1; fi; done\nexit 0\n"
+	require.NoError(t, os.WriteFile(iptPath, []byte(script), 0o755))
+	require.NoError(t, os.WriteFile(ip6Path, []byte(script), 0o755))
+
+	h := rootDnsHijack{
+		rulesFile:     filepath.Join(dir, "root-tun-dns.rules"),
+		iptablesPath:  iptPath,
+		ip6tablesPath: ip6Path,
+	}
+	// Initial cleanup performs a full 3-chain sweep to clear any crash leftovers.
+	h.cleanup()
+	require.True(t, h.initialCleanDone)
+	_, err := os.Stat(iptLog)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(iptLog))
+
+	// Subsequent cleanup when no chains were activated (e.g. dual-stack auto_redirect)
+	// must skip all iptables/ip6tables subprocess forks.
+	h.cleanup()
+	_, statErr := os.Stat(iptLog)
+	require.True(t, os.IsNotExist(statErr), "cleanup after initial clean with no active chains must fork 0 iptables commands")
+
+	// When only v6BlockActive is set, only filter/OUTPUT narabox-dns-v6blk is torn down.
+	h.v6BlockActive = true
+	h.cleanup()
+	data, err := os.ReadFile(iptLog)
+	require.NoError(t, err)
+	require.Contains(t, string(data), naraboxDnsV6BlockChain)
+	require.NotContains(t, string(data), naraboxDnsOutChain)
+}
+
+func TestWatchdogBacksOffDuringDozeAndResumesOnWake(t *testing.T) {
+	oldActive, oldDoze, oldHasProc := watchdogInterval, watchdogDozeInterval, hasProcessWithUID
+	t.Cleanup(func() {
+		watchdogInterval, watchdogDozeInterval, hasProcessWithUID = oldActive, oldDoze, oldHasProc
+	})
+	watchdogInterval = 15 * time.Millisecond
+	watchdogDozeInterval = 5 * time.Second
+
+	var paused atomic.Bool
+	paused.Store(true)
+	var checks atomic.Int32
+	hasProcessWithUID = func(int) bool {
+		checks.Add(1)
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wakeChan := make(chan struct{}, 1)
+	stopped := make(chan struct{})
+	go runAppUIDWatchdogWithPause(ctx, 10000, paused.Load, wakeChan, func() {
+		close(stopped)
+	})
+
+	// While paused in Doze, the long interval prevents 15ms polling wakeups.
+	time.Sleep(60 * time.Millisecond)
+	require.Equal(t, int32(0), checks.Load(), "watchdog must stay asleep at Doze interval while paused")
+
+	// Waking immediately resets back to the short active interval and triggers stop after 3 checks.
+	paused.Store(false)
+	wakeChan <- struct{}{}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("watchdog did not resume active polling after wake signal")
+	}
+	require.GreaterOrEqual(t, checks.Load(), int32(3))
 }

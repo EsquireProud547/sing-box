@@ -454,11 +454,28 @@ func Run(opts Options) error {
 
 	// Watchdog: if the owning Android app has no remaining processes (force-stop, uninstall,
 	// SIGKILL of app process), stop cleanly so TUN/iptables rules do not outlive the app forever.
+	watchdogWakeChan := make(chan struct{}, 1)
 	if runtime.GOOS == "android" && opts.UID >= 0 {
-		go runAppUIDWatchdog(ctx, opts.UID, func() {
+		go runAppUIDWatchdogWithPause(ctx, opts.UID, handler.desiredPaused.Load, watchdogWakeChan, func() {
 			_ = handler.ServiceStop()
 		})
 	}
+
+	// Single reload worker coalesces burst SIGHUP signals (1 in-flight + at most 1 queued)
+	// without spawning unbounded goroutines or blocking SIGTERM/ServiceStop.
+	reloadWorkChan := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-reloadWorkChan:
+				if reloadErr := handler.ServiceReload(ctx); reloadErr != nil {
+					log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
+				}
+			}
+		}
+	}()
 
 	cleanup := func() {
 		handler.stopping.Store(true)
@@ -494,6 +511,10 @@ func Run(opts Options) error {
 			handler.DevicePause()
 		case 2:
 			handler.DeviceWake()
+			select {
+			case watchdogWakeChan <- struct{}{}:
+			default:
+			}
 		}
 	}
 
@@ -511,13 +532,10 @@ func Run(opts Options) error {
 			cleanup()
 			return nil
 		case <-hupChan:
-			// Run reload off the signal loop so SIGTERM/SIGINT and ServiceStop stay responsive;
-			// ServiceReload serializes concurrent reloads with reloadMu.
-			go func() {
-				if reloadErr := handler.ServiceReload(ctx); reloadErr != nil {
-					log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
-				}
-			}()
+			select {
+			case reloadWorkChan <- struct{}{}:
+			default:
+			}
 		case <-pauseNotify:
 			applyPendingPause()
 		}
