@@ -2,6 +2,37 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 第八轮 TUN 资源与性能优化 + 同类实证 bug 深度修复与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **TUN 内核包路径热点优化：端口 53 作用域 `OUTPUT` 跳转 + loopback 早退 + 合并 owner UID 区间**（`dns_hijack.go`、`dns_config.go`）：
+  - 将 `narabox-dns-out`（IPv4/IPv6 `nat OUTPUT`）与 `narabox-dns-v6blk`（IPv6 `filter OUTPUT`）的钩子跳转由无条件 `-I OUTPUT 1 -j <chain>` 收窄为 `-I OUTPUT 1 -p udp --dport 53 -j <chain>` 与 `-I OUTPUT 1 -p tcp --dport 53 -j <chain>`，使全部非 DNS 连接（及 `filter OUTPUT` 中每一个 IPv6 数据包）彻底绕开子链与逐条 `-m owner` 内核凭证检查；链首追加 `-o lo -j RETURN` 加速本机 DNS 短路返回；
+  - `appendOwnerExcludeSteps()` 使用 `ranges.Merge` 将 `0`、`appUID` 与 `excludedRanges` 合并为最少连续 `--uid-owner start-end` 区间，消除重复与相邻单 UID 规则；
+  - `deleteChainFullyContext()` 同步清理 `udp/53`、`tcp/53` 与历史无条件跳转，兼容升级/崩溃残留。
+- **TUN 突发流量后待机内存自动回收**（`sys.go`、`run.go`）：在现有 App UID 看门狗节拍内（零新增 goroutine/定时器）挂接 `idleHeapTrimmer`，基于无 STW 的 `runtime/metrics`（`/memory/classes/heap/free:bytes`）监测可归还堆页；当活跃连接数（优先读 `adapter.ConnectionManager.Count()`，回退 `TrafficManager.ConnectionsLen()`）归零或较峰值骤降、可归还空闲堆 `>= 16 MiB` 且距上次回收已超过 `60s` 冷却期时调用 `FreeOSMemory()` 及时归还内核页，补足大内存 Android 机型上上游 `oomkiller` 可用内存策略（仅在全机 `MemAvailable <= 128–512 MiB` 时触发）长期不释放峰值 RSS 的短板。
+- **单测扩展至 51 例**（`hardening_test.go`）：更新 `TestDeleteChainFullyStopsAfterJumpRemoval`，新增 `TestDnsHijackScopesOutputJumpsToPort53AndMergesOwnerUIDRanges` 与 `TestIdleHeapTrimmerReclaimsAfterBurstAndHonorsCooldown`。
+
+**Android 客户端（`clients/android`）**
+- **TUN 编译、IPC、快速直通与 Root Shell 资源/性能优化**：
+  - `YamlJsonCodec.kt`、`ConfigCompiler.kt`、`RootTunService.kt`、`BoxService.kt`：新增 `YamlJsonCodec.compactJson()` 与 `ConfigCompiler.compile(..., prettyPrint = ...)`，运行时编译（`RootTunService` / `BoxService`）关闭缩进美化输出紧凑 JSON，显著降低大订阅配置下的 JVM 堆、JNI UTF-8 拷贝、`runtime-root.json` 写盘与 Go 解析开销（`EditOverrideScreen` 调试预览继续保留 `prettyPrint = true`）；
+  - `BoxService.kt`：`hasLegacyGvisorStack()` 预检增加 `!rawContent.contains("stack")` 短路，修复此前仅检查 `"mixed"` 命中绝大多数配置中的 `"type": "mixed"` 入站、导致 VPN 零解析直通快路径仍被迫完整解析整份多 MB JSON DOM 的性能退化；
+  - `RootDaemonController.kt`：`readProcStat()`、`buildVerifiedSignalScript()`、`buildStopAndWaitScript()` 改用 POSIX `sh` 内建 `IFS= read -r stat_line < /proc/$pid/stat` 替代 `cat` 子进程 fork（停服轮询最多省去 ~120 次 `cat` fork）；`resolveTargetDaemon()` 复用单次 `readProcStat()` 结果；`buildResidualCleanupScript()` 的 `clean_chain()` 同步清理 `udp/53`、`tcp/53` 与历史无条件跳转；
+  - `EditOverrideScreen.kt`：改为在 `DisposableEffect.onDispose` 拍取 `editorState.codeText`，消除编辑大脚本时每次击键在主线程拷贝最高 2 MB 正文造成的卡顿，并守卫异步保存后已离开页面时的 `navController.navigateUp()` 误退栈。
+- **同类实证 bug 深度排查与修复**：
+  - `RootDaemonController.kt`：`reload()` 失败/取消回滚磁盘旧配置的 `operationMutex.withLock` 外层补上 `withContext(NonCancellable)`，修复调用方取消协程时跳过锁与旧配置恢复的 bug；`syncBootScript(true)` 改用 `.tmp` + `chmod 755` + `mv -f` 原子写入开机脚本；
+  - `RootTunService.kt`：`startInternal()` 启动成功后立即捕获 `startedGen` 并在两个取消/未切入 `Started` 回滚分支均传入 `expectedGeneration = startedGen`，防止滞后取消误杀新会话守护进程；
+  - `BoxService.kt`：`stopAndAlert()` 为 `unregisterReceiver` 加 `runCatching` 防 `IllegalArgumentException` 跳过 `Status.Stopped` 卡死 `awaitStopped()`，并在已进入 `Status.Stopping` 时不提前抢设 `Status.Stopped`/`stopSelf()`；
+  - `ServiceNotification.kt`：将 `receiverRegistered`、屏幕广播注册与 `commandClient.connect()`/`disconnect()` 与 `closed` 统一纳入 `notificationBuilderLock`，彻底封堵 `start()` 在 `close()` 之后仍连上 1 Hz 后台 `Status` gRPC 流泄漏功耗/IPC 以及跨线程 `unregisterReceiver` 竞态；
+  - `RuntimeTunInjector.kt`：`stripRoutingMarks()` 补全 `cloudflared` 入站 `control_dialer`/`tunnel_dialer`、以及内联对象形式 `http_client`（`route.rule_set[].http_client`、`inbounds[].http_client`/`realm.http_client`/`tls.acme.http_client`、`outbounds[].http_client`、`services[].verify_client_url[]`）中的 `routing_mark` 剥离，彻底对齐 sing-box 1.15 `auto_redirect` 校验；
+  - `ProfileMerger.kt`：兼容 sing-box 1.15 对象形式 `selector.default`（`OutboundReference`）的重映射与空分组清理；`remapBaseReferences()` 补全 `route.geoip`/`geosite.download_detour`、`route.rule_set[].http_client.detour`、`experimental.clash_api.external_ui_download_detour`、`services[].mesh_with[].detour`/`verify_client_url[].detour`、`outbounds[].http_client.detour` 以及 `inbounds[]`（`cloudflared`、`tailcat`、`hysteria2`、`tls.acme`/`reality`、`shadowtls`）的全部出站引用位点（且不误改非 `tailcat` `ListenOptions.detour` 入站引用）；
+  - `DashboardViewModel.kt`、`ServiceSettingsScreen.kt`、`ScriptOptionsSheet.kt`、`OverrideListScreen.kt`：`reloadStartedAt()` 记录并取消旧重试协程且显式重抛 `CancellationException`（防快速启停后旧失败循环覆盖 `serviceStartTime = null`）；`ServiceSettingsScreen.switchRunMode()` 与 `ScriptOptionsSheet` 显式重抛 `CancellationException`；`ScriptOptionsSheet` 与 `OverrideListScreen` 写库前先 `OverrideManager.get(id)` 读取最新记录再更新，杜绝并发开关/刷新覆盖或复活已删除覆写项。
+- **单测扩展至 15 类 101 例**：扩充 `RootDaemonControllerScriptTest.kt`、`BoxServiceTest.kt`、`ConfigCompilerTest.kt`、`RuntimeTunInjectorTest.kt`、`ProfileMergerTest.kt`。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 51 例全通过）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（NDK `30.0.16248370`，`libbox.aar` 25M / `26,105,893` bytes、`libbox-legacy.aar` 21M / `21,418,893` bytes、`libboxcore.so` 5.8K / `5,872` bytes，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest` 通过（15 类 101 例 0 失败）；`./gradlew :app:assembleOtherDebug`（`144,493,904` bytes，138M）与 `./gradlew :app:assembleOtherRelease`（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,444,180` bytes，34M，R8 混淆与签名）全部成功。
+
 ## 2026-12-25 — 第七轮深度审计实证 bug 全量修复、单测扩充与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**
