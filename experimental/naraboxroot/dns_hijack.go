@@ -207,6 +207,7 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 
 	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 	steps := [][]string{
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-o", "lo", "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "127.0.0.0/8", "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "169.254.0.0/16", "-j", "RETURN"},
@@ -218,7 +219,9 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
-		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-j", naraboxDnsOutChain},
+		// Scope OUTPUT jumps to port 53 so non-DNS connections never enter the chain or scan per-app owner rules.
+		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsOutChain},
+		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsOutChain},
 	)
 	return applyChainSteps(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
@@ -240,6 +243,7 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 
 	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 	steps := [][]string{
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-o", "lo", "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "::1/128", "-j", "RETURN"},
 		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "fe80::/10", "-j", "RETURN"},
@@ -250,13 +254,16 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
-		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-j", naraboxDnsOutChain},
+		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsOutChain},
+		[]string{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsOutChain},
 	)
 	return applyChainSteps(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
 func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, excludedRanges []ranges.Range[uint32]) error {
-	steps := [][]string{}
+	steps := [][]string{
+		{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-o", "lo", "-j", "RETURN"},
+	}
 	for _, exemption := range exemptions {
 		markExpr := fmt.Sprintf("0x%x/0x%x", exemption.value, exemption.mask)
 		steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
@@ -270,7 +277,9 @@ func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExe
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "REJECT"},
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
-		[]string{"-w", "2", "-t", "filter", "-I", "OUTPUT", "1", "-j", naraboxDnsV6BlockChain},
+		// Scope filter OUTPUT jumps to port 53 so IPv6 data packets skip per-packet mark/owner checks.
+		[]string{"-w", "2", "-t", "filter", "-I", "OUTPUT", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsV6BlockChain},
+		[]string{"-w", "2", "-t", "filter", "-I", "OUTPUT", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsV6BlockChain},
 	)
 	return applyChainSteps(ctx, r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain, steps)
 }
@@ -384,20 +393,28 @@ func deleteChainFullyContext(ctx context.Context, bin, table, hook, chain string
 		return true
 	}
 	cleanOK := true
-	exhausted := false
-	for range maxChainDeletePasses {
-		err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-D", hook, "-j", chain)
-		if err != nil {
-			if ctx.Err() != nil || isIptablesLockError(err) {
-				cleanOK = false
-			} else {
-				exhausted = true
-			}
-			break
-		}
+	// Delete current port-53 scoped jumps and legacy unscoped jumps (upgrade/crash leftovers).
+	jumpSpecs := [][]string{
+		{"-w", "2", "-t", table, "-D", hook, "-p", "udp", "--dport", "53", "-j", chain},
+		{"-w", "2", "-t", table, "-D", hook, "-p", "tcp", "--dport", "53", "-j", chain},
+		{"-w", "2", "-t", table, "-D", hook, "-j", chain},
 	}
-	if !exhausted {
-		cleanOK = false
+	for _, spec := range jumpSpecs {
+		exhausted := false
+		for range maxChainDeletePasses {
+			err := runIptablesContext(ctx, iptablesCommandTimeout, bin, spec...)
+			if err != nil {
+				if ctx.Err() != nil || isIptablesLockError(err) {
+					cleanOK = false
+				} else {
+					exhausted = true
+				}
+				break
+			}
+		}
+		if !exhausted {
+			cleanOK = false
+		}
 	}
 	if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-F", chain); err != nil {
 		if ctx.Err() != nil || isIptablesLockError(err) {

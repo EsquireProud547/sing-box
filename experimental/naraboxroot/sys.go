@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	runtimeDebug "runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"sync"
 	"syscall"
@@ -16,9 +18,13 @@ import (
 )
 
 var (
-	watchdogInterval     = 10 * time.Second
-	watchdogDozeInterval = 60 * time.Second
-	hasProcessWithUID    = hasProcessWithUIDProc
+	watchdogInterval         = 10 * time.Second
+	watchdogDozeInterval     = 60 * time.Second
+	hasProcessWithUID        = hasProcessWithUIDProc
+	idleHeapTrimMinBytes     = uint64(16 * 1024 * 1024)
+	idleHeapTrimCooldown     = 60 * time.Second
+	readReclaimableHeapBytes = readReclaimableHeapBytesRuntime
+	freeOSMemory             = runtimeDebug.FreeOSMemory
 )
 
 var (
@@ -27,6 +33,48 @@ var (
 	cachedWatchdogPID string
 )
 
+func readReclaimableHeapBytesRuntime() uint64 {
+	samples := []metrics.Sample{{Name: "/memory/classes/heap/free:bytes"}}
+	metrics.Read(samples)
+	if samples[0].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return samples[0].Value.Uint64()
+}
+
+// idleHeapTrimmer returns idle Go heap spans to the kernel after traffic bursts subside,
+// complementing upstream oomkiller (whose available-memory policy only triggers when device-wide
+// MemAvailable falls below 128-512 MB). Uses lock-free runtime/metrics and triggers FreeOSMemory
+// only when active connections are idle or dropped sharply, reclaimable free spans exceed the
+// threshold, and the cooldown has elapsed.
+type idleHeapTrimmer struct {
+	peakConnections int
+	lastTrim        time.Time
+}
+
+func (t *idleHeapTrimmer) maybeTrim(now time.Time, activeConnections int) bool {
+	if activeConnections > t.peakConnections {
+		t.peakConnections = activeConnections
+	}
+	if !t.lastTrim.IsZero() && now.Sub(t.lastTrim) < idleHeapTrimCooldown {
+		return false
+	}
+	shrank := t.peakConnections > 0 && (t.peakConnections-activeConnections) >= max(16, t.peakConnections/4)
+	if activeConnections > 0 && !shrank {
+		return false
+	}
+	if readReclaimableHeapBytes() < idleHeapTrimMinBytes {
+		if activeConnections == 0 {
+			t.peakConnections = 0
+		}
+		return false
+	}
+	freeOSMemory()
+	t.lastTrim = now
+	t.peakConnections = activeConnections
+	return true
+}
+
 func runAppUIDWatchdog(ctx context.Context, uid int, stop func()) {
 	runAppUIDWatchdogWithPause(ctx, uid, nil, nil, stop)
 }
@@ -34,6 +82,17 @@ func runAppUIDWatchdog(ctx context.Context, uid int, stop func()) {
 // runAppUIDWatchdogWithPause polls app UID liveness at watchdogInterval while active and backs off
 // to watchdogDozeInterval while Android is in Doze idle mode (cutting standby CPU wakeups 6x).
 func runAppUIDWatchdogWithPause(ctx context.Context, uid int, isPaused func() bool, wakeNotify <-chan struct{}, stop func()) {
+	runAppUIDWatchdogWithHooks(ctx, uid, isPaused, wakeNotify, nil, stop)
+}
+
+func runAppUIDWatchdogWithHooks(
+	ctx context.Context,
+	uid int,
+	isPaused func() bool,
+	wakeNotify <-chan struct{},
+	onTick func(),
+	stop func(),
+) {
 	nextInterval := func() time.Duration {
 		if isPaused != nil && isPaused() {
 			return watchdogDozeInterval
@@ -59,6 +118,9 @@ func runAppUIDWatchdogWithPause(ctx context.Context, uid int, isPaused func() bo
 		case <-timer.C:
 			if hasProcessWithUID(uid) {
 				missingChecks = 0
+				if onTick != nil {
+					onTick()
+				}
 			} else {
 				missingChecks++
 				if missingChecks >= 3 {

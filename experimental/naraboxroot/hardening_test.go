@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/ranges"
 	"github.com/sagernet/sing/service/filemanager"
 
 	"github.com/stretchr/testify/require"
@@ -147,17 +148,20 @@ fi
 exit 0
 `
 	require.NoError(t, os.WriteFile(script, []byte(strings.ReplaceAll(body, "<DIR>", dir)), 0o755))
-	deleteChainFully(script, "nat", "OUTPUT", "narabox-dns-out")
+	require.True(t, deleteChainFully(script, "nat", "OUTPUT", "narabox-dns-out"))
 	countData, err := os.ReadFile(filepath.Join(dir, "count"))
 	require.NoError(t, err)
-	require.Equal(t, "4", strings.TrimSpace(string(countData)))
+	// 3 successful deletes + 1 miss on udp/53, plus 1 miss on tcp/53 and 1 miss on legacy unscoped jump.
+	require.Equal(t, "6", strings.TrimSpace(string(countData)))
 	logData, err := os.ReadFile(filepath.Join(dir, "log"))
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(string(logData)), "\n")
-	require.Len(t, lines, 6)
-	require.Contains(t, lines[3], "-D OUTPUT -j narabox-dns-out")
-	require.Contains(t, lines[4], "-F narabox-dns-out")
-	require.Contains(t, lines[5], "-X narabox-dns-out")
+	require.Len(t, lines, 8)
+	require.Contains(t, lines[0], "-D OUTPUT -p udp --dport 53 -j narabox-dns-out")
+	require.Contains(t, lines[4], "-D OUTPUT -p tcp --dport 53 -j narabox-dns-out")
+	require.Contains(t, lines[5], "-D OUTPUT -j narabox-dns-out")
+	require.Contains(t, lines[6], "-F narabox-dns-out")
+	require.Contains(t, lines[7], "-X narabox-dns-out")
 }
 
 func TestDeleteChainFullyBoundedByCleanupBudget(t *testing.T) {
@@ -889,4 +893,97 @@ func TestCleanupSweepsTouchedChainAfterPartialSetupFailureAndLockError(t *testin
 	h.cleanup()
 	require.False(t, h.cleaned, "xtables lock failure must keep cleaned=false")
 	require.False(t, h.initialCleanDone, "xtables lock failure must keep initialCleanDone=false")
+}
+
+func TestDnsHijackScopesOutputJumpsToPort53AndMergesOwnerUIDRanges(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	// Adjacent/duplicate UIDs including 0 and appUID must merge into minimal contiguous --uid-owner rules.
+	steps := appendOwnerExcludeSteps(nil, "nat", naraboxDnsOutChain, 10001, []ranges.Range[uint32]{
+		ranges.NewSingle(uint32(0)),
+		ranges.NewSingle(uint32(1)),
+		ranges.NewSingle(uint32(10000)),
+		ranges.NewSingle(uint32(10001)),
+		ranges.NewSingle(uint32(10002)),
+		ranges.New(uint32(10003), uint32(10005)),
+	})
+	require.Len(t, steps, 2)
+	require.Contains(t, strings.Join(steps[0], " "), "--uid-owner 0-1 -j RETURN")
+	require.Contains(t, strings.Join(steps[1], " "), "--uid-owner 10000-10005 -j RETURN")
+
+	dir := t.TempDir()
+	restoreLog := filepath.Join(dir, "restore.log")
+	iptPath := filepath.Join(dir, "iptables")
+	ip6Path := filepath.Join(dir, "ip6tables")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "iptables-restore"), []byte("#!/bin/sh\ncat >> "+restoreLog+"\nexit 0\n"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ip6tables-restore"), []byte("#!/bin/sh\ncat >> "+restoreLog+"\nexit 0\n"), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		iptablesPath:     iptPath,
+		ip6tablesPath:    ip6Path,
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{"inbounds":[{"type":"tun","interface_name":"tun0","auto_route":true,"address":["172.19.0.1/30"]}]}`)
+	require.NoError(t, h.setup(context.Background(), cfg, 10001))
+	payloadBytes, err := os.ReadFile(restoreLog)
+	require.NoError(t, err)
+	payload := string(payloadBytes)
+	require.Contains(t, payload, "-A narabox-dns-out -o lo -j RETURN")
+	require.Contains(t, payload, "-I OUTPUT 1 -p udp --dport 53 -j narabox-dns-out")
+	require.Contains(t, payload, "-I OUTPUT 1 -p tcp --dport 53 -j narabox-dns-out")
+	require.Contains(t, payload, "-I OUTPUT 1 -p udp --dport 53 -j narabox-dns-v6blk")
+	require.Contains(t, payload, "-I OUTPUT 1 -p tcp --dport 53 -j narabox-dns-v6blk")
+	require.NotContains(t, payload, "-I OUTPUT 1 -j narabox-dns-out")
+	require.NotContains(t, payload, "-I OUTPUT 1 -j narabox-dns-v6blk")
+}
+
+func TestIdleHeapTrimmerReclaimsAfterBurstAndHonorsCooldown(t *testing.T) {
+	oldRead, oldFree, oldMin, oldCooldown := readReclaimableHeapBytes, freeOSMemory, idleHeapTrimMinBytes, idleHeapTrimCooldown
+	t.Cleanup(func() {
+		readReclaimableHeapBytes, freeOSMemory, idleHeapTrimMinBytes, idleHeapTrimCooldown = oldRead, oldFree, oldMin, oldCooldown
+	})
+
+	reclaimable := uint64(32 * 1024 * 1024)
+	readReclaimableHeapBytes = func() uint64 { return reclaimable }
+	idleHeapTrimMinBytes = 16 * 1024 * 1024
+	idleHeapTrimCooldown = 60 * time.Second
+
+	trimCalls := 0
+	freeOSMemory = func() { trimCalls++ }
+
+	var trimmer idleHeapTrimmer
+	t0 := time.Unix(1000, 0)
+
+	// Active high traffic (connections growing): must not trim.
+	require.False(t, trimmer.maybeTrim(t0, 40))
+	require.False(t, trimmer.maybeTrim(t0.Add(10*time.Second), 40))
+	require.Equal(t, 0, trimCalls)
+
+	// Small drop below threshold (40 -> 35): must not trim while still active.
+	require.False(t, trimmer.maybeTrim(t0.Add(20*time.Second), 35))
+	require.Equal(t, 0, trimCalls)
+
+	// Sharp drop after burst (40 -> 10) with >= 16 MiB free spans: must trim once.
+	require.True(t, trimmer.maybeTrim(t0.Add(30*time.Second), 10))
+	require.Equal(t, 1, trimCalls)
+
+	// Within cooldown even if idle: must not trim again.
+	require.False(t, trimmer.maybeTrim(t0.Add(60*time.Second), 0))
+	require.Equal(t, 1, trimCalls)
+
+	// After cooldown with small reclaimable heap (< 16 MiB): must not trim.
+	reclaimable = 4 * 1024 * 1024
+	require.False(t, trimmer.maybeTrim(t0.Add(100*time.Second), 0))
+	require.Equal(t, 1, trimCalls)
+
+	// After cooldown with large reclaimable heap and idle connections: must trim again.
+	reclaimable = 24 * 1024 * 1024
+	require.True(t, trimmer.maybeTrim(t0.Add(110*time.Second), 0))
+	require.Equal(t, 2, trimCalls)
 }

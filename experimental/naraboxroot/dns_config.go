@@ -424,21 +424,14 @@ func uidRangeString(r ranges.Range[uint32]) string {
 }
 
 func appendOwnerExcludeSteps(steps [][]string, table string, chain string, appUID int, excludedRanges []ranges.Range[uint32]) [][]string {
-	steps = append(steps, []string{"-w", "2", "-t", table, "-A", chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"})
+	mergedInput := make([]ranges.Range[uint32], 0, len(excludedRanges)+2)
+	mergedInput = append(mergedInput, ranges.NewSingle(uint32(0)))
 	if appUID > 0 {
-		steps = append(steps, []string{"-w", "2", "-t", table, "-A", chain, "-m", "owner", "--uid-owner", strconv.Itoa(appUID), "-j", "RETURN"})
+		mergedInput = append(mergedInput, ranges.NewSingle(uint32(appUID)))
 	}
-	seen := map[string]bool{}
-	for _, r := range excludedRanges {
-		s := uidRangeString(r)
-		if s == "0" || (appUID > 0 && s == strconv.Itoa(appUID)) {
-			continue
-		}
-		if seen[s] {
-			continue
-		}
-		seen[s] = true
-		steps = append(steps, []string{"-w", "2", "-t", table, "-A", chain, "-m", "owner", "--uid-owner", s, "-j", "RETURN"})
+	mergedInput = append(mergedInput, excludedRanges...)
+	for _, r := range ranges.Merge(mergedInput) {
+		steps = append(steps, []string{"-w", "2", "-t", table, "-A", chain, "-m", "owner", "--uid-owner", uidRangeString(r), "-j", "RETURN"})
 	}
 	return steps
 }

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/daemon"
 	"github.com/sagernet/sing-box/include"
@@ -26,6 +27,7 @@ import (
 	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 
 	"golang.org/x/sys/unix"
@@ -454,9 +456,24 @@ func Run(opts Options) error {
 
 	// Watchdog: if the owning Android app has no remaining processes (force-stop, uninstall,
 	// SIGKILL of app process), stop cleanly so TUN/iptables rules do not outlive the app forever.
+	// Piggyback post-burst idle heap trimming onto the same tick (zero extra goroutines/timers).
 	watchdogWakeChan := make(chan struct{}, 1)
 	if runtime.GOOS == "android" && opts.UID >= 0 {
-		go runAppUIDWatchdogWithPause(ctx, opts.UID, handler.desiredPaused.Load, watchdogWakeChan, func() {
+		var heapTrimmer idleHeapTrimmer
+		go runAppUIDWatchdogWithHooks(ctx, opts.UID, handler.desiredPaused.Load, watchdogWakeChan, func() {
+			if handler.stopping.Load() || handler.desiredPaused.Load() {
+				return
+			}
+			activeConns := 0
+			if inst := startedService.Instance(); inst != nil {
+				if cm := service.FromContext[adapter.ConnectionManager](inst.Context()); cm != nil {
+					activeConns = cm.Count()
+				} else if tm := inst.TrafficManager(); tm != nil {
+					activeConns = tm.ConnectionsLen()
+				}
+			}
+			heapTrimmer.maybeTrim(time.Now(), activeConns)
+		}, func() {
 			_ = handler.ServiceStop()
 		})
 	}
