@@ -2,6 +2,17 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 通知 IPC/并发安全、有界日志尾部与同类问题修复
+
+**Android 客户端（`clients/android`）**
+- **通知栏渠道创建 IPC 缓存与 `notificationBuilder` 线程安全**（`ServiceNotification.kt`）：增加 `channelCreated` 标志，避免每次 `show()` 重复发起 `NotificationManagerService.createNotificationChannel()` 跨进程 Binder IPC；用 `notificationBuilderLock` 同步保护 `show()`（主线程）与 `updateStatus()`（`CommandClient` 后台协程）对 `notificationBuilder` 与 `lastStatusText` 的并发读写，并在锁内二次校验 `status.value == Status.Started` 防状态竞争。
+- **`BoxService.serviceReload0()` 与 `startService()` 配置读取异常保护**（`BoxService.kt`）：为 `File(profile.typed.path).readText()` 增加 `try/catch`，当配置文件在重载瞬间被删或不可读时转为 `stopAndAlert(Alert.EmptyConfiguration, e.message)`，避免未捕获 `FileNotFoundException` 经 `runBlocking` 直接打断 gRPC `serviceReload()`。
+- **消除 `RootDaemonController.writeState()` 非原子回退与全量日志读入**（`RootDaemonController.kt`）：`writeState()` 统一复用 `writeFileAtomically()`（移除可能截断文件的 `target.writeText()` 回退）；新增 `readLogTail()` 通过 `RandomAccessFile` 仅读取 `root-stderr.log` 末尾最多 8 KB / 12 行，避免异常退出时将超大日志整体读入内存。
+- **单测扩展至 71 例**（`RootDaemonControllerScriptTest.kt`）：新增 `readLogTail` 有界读取单测。
+
+**本地验证结果**
+- Android：`./gradlew :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:spotlessCheck` 通过（71 项单测 0 失败）；`./gradlew :app:assembleOtherRelease` 成功（输出 `NaraBox-1.15.0-beta.6-arm64-v8a.apk`、`NaraBox-1.15.0-beta.6-universal.apk`，均 34M，含 R8 混淆与签名）。
+
 ## 2026-12-25 — 四次审计实证 bug 全量修复与单测补齐
 
 **Android 客户端（`clients/android`）**
