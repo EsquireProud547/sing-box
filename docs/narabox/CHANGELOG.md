@@ -2,6 +2,41 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 第七轮深度审计实证 bug 全量修复、单测扩充与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **修复部分链安装失败与 xtables 锁争用导致 `cleaned`/`initialCleanDone` 误置为 `true`**（`dns_hijack.go`）：新增 `v4Touched`/`v6NatTouched`/`v6BlockTouched` 在尝试安装链之前即记录触碰状态，使 `cleanup()` 在 `initialCleanDone == true` 且安装中途失败（`*Active` 仍为 `false`）时仍必定清扫该链；`deleteChainFully()` / `deleteChainFullyContext()` 返回清理是否真正成功并识别 xtables 锁错误（`exit status 4` / `xtables lock`）及超轮次上限，避免锁争用或超时后误标干净导致下一次 `iptables-restore --noflush` 叠加重复 `OUTPUT` 跳转。
+- **单测扩展至 49 例**（`hardening_test.go`）：新增 `TestCleanupSweepsTouchedChainAfterPartialSetupFailureAndLockError`。
+
+**Android 客户端（`clients/android`）**
+- **修复 `probeRunning()` 崩溃探活抹掉残留标记导致 `sing-box-*` 内核规则永久残留**（`RootDaemonController.kt`）：
+  - `probeRunning()` 改用 `resolveTargetDaemon()` 兜底 `pidFile` 恢复存活守护进程（避免 `root-tun.state` 缺失时误拆活进程 DNS 链与控制 socket），并同步删除 `command.sock.tmp`；
+  - 探活发现崩溃残留且仅做 `includeSharedSingTun = false` 清理时，持久化 `root-tun.shared-dirty` 标记（含自定义 `iproute2_table_index`）纳入 `hasLeftoverState()`，确保后续 `ServiceTransitions` 切模式或重启时仍执行 `includeSharedSingTun = true` 完整清理（仅在清理成功后删除该标记；`stopInternal()` 清理失败时同样保留标记）；
+  - `stopInternal()` 仅将 `"EXITED_CLEAN"` 视作优雅退出（`"NOT_RUNNING"` 走完整残留清理与 `chown -h -R`）；
+  - `buildStopAndWaitScript()` 修复旧版 toybox 不支持 `sleep 0.1` 回退 `sleep 1` 时步进仍为 1 导致阻塞最长 120 秒的问题（回退 `sleep 1` 时步进改为 `+10`）；
+  - `start()` 修复 `repeat(5)` 内误用 `return@repeat`（等同 `continue`）导致重复 `su` 与 5 次写状态文件；`syncBootScript(false)` 校验 `rm -f` 退出码并在 `ServiceSettingsScreen` 切模式失败时提示且不误清 `rootBootScriptEnabled`。
+- **修复 `RootTunService` 停服/告警竞态与 `ServiceNotification` 残余通知竞态**（`RootTunService.kt`、`ServiceNotification.kt`）：
+  - `RootTunService` 引入 `serviceSessionSeq` 会话序号，`stopService()` 持锁复核会话与 `Status.Stopping` 并携带 `expectedGeneration`，`stopAndAlert()` 在 `Status.Stopping` 时不再提前切 `Status.Stopped`/`stopSelf()` 破坏 `awaitStopped()` 屏障，消除旧停服协程误杀新启动守护进程的竞态；
+  - `ServiceNotification` 新增锁内 `closed` 标记并将 `notify()` 纳入 `notificationBuilderLock`、`close()` 同步 `cancel(notificationId)`，杜绝退服后异步状态回调重新弹出不可划掉的常驻通知。
+- **修复 `RuntimeTunInjector` 协议冲突、`NORMAL` 调优错配与 1.15 `routing_mark` 遗漏**（`RuntimeTunInjector.kt`）：
+  - `applyDialerOptions()` 对 `anytls`（上游 `protocol/anytls/outbound.go` 禁止 `tcp_fast_open`）及已含 `network_strategy`/`network_type` 的出站跳过注入 `tcp_fast_open`，避免开启 TFO 后配置校验崩溃；
+  - 将 `networkStrategy`/`fallbackDelay` 移至 `runMode != ServiceMode.ROOT_TUN` 公共路由段使 `NORMAL` 模式同样生效，并让 `hasNonDefaultTuning()` 在 `NORMAL` 模式下忽略纯 TUN 选项；`ROOT_TUN` 下对 `"default_mark": null`/空值同样补写 `0x04000000`；`stripRoutingMarks()` 补齐 `services[].mesh_with[].routing_mark`（`DERPMeshOptions`）与 `tailcat` inbound 顶层 `routing_mark`。
+- **修复 `ProfileMerger` 悬空/循环 detour、JS `async main` 静默置空与 `Files` 原子写权限窗口**（`ProfileMerger.kt`、`JsOverrideEngine.kt`、`Files.kt`）：
+  - `ProfileMerger` 剔除副配置节点指向未合并副 `endpoints`/未知 tag 以及副配置同名分组（防与主分组形成循环）的 `detour`；丢弃空分组时将回退 tag 同步重映射至 `route.rules`/`dns.servers`/`rule_set`/`ntp`/`endpoints`/`services`/`http_clients` 及出站 `detour`；
+  - `JsOverrideEngine` 检测并拒绝返回 `Promise` 的 `async main()`（防止 `JSON.stringify` 将配置静默清空为 `{}`）；
+  - `File.writeTextAtomically(..., ownerOnly = true)` 改为先建空临时文件并设 `0600` 再写入正文，消除短暂权限窗口。
+- **修复 `EditOverrideScreen` 大脚本旋屏崩溃、多用户扫描覆盖、协程取消吞没与 `narabox://` 扫码校验**（`EditOverrideScreen.kt`、`OverrideListScreen.kt`、`PerAppProxyScreen.kt`、`QRScanViewModel.kt`）：
+  - `EditOverrideScreen` 将最高 2 MB 的代码正文由 `rememberSaveable`（Binder `Bundle`）迁至 `EditOverrideEditorViewModel`，消除大脚本切后台/旋屏触发 `TransactionTooLargeException` 崩溃；
+  - `OverrideListScreen`（文件/URL 导入）与 `EditOverrideScreen`（调试运行）将 `runCatching` 替换为显式重抛 `CancellationException`；
+  - `PerAppProxyScreen` 扫描中国应用改以 `packageCache.spec` 建键防止双开/工作空间应用互相覆盖、为合成副用户包保护 `publicSourceDir == null`、并在非 Root/查询失败时的剪贴板导入中同步保留导入的 `#userId` 条目；
+  - `QRScanViewModel` 放行 `narabox://import-remote-profile` 与 `MainActivity`/`AndroidManifest` 对齐。
+- **单测扩展至 15 类 98 例**：扩充 `RootDaemonControllerScriptTest.kt`、`RuntimeTunInjectorTest.kt`、`ProfileMergerTest.kt`、`JsOverrideEngineTest.kt`、`PerAppProxyClipboardTest.kt`。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 49 例全通过）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（NDK `30.0.16248370`，`libbox.aar` 25M / `26,132,660` bytes、`libbox-legacy.aar` 21M / `21,388,750` bytes、`libboxcore.so` 5.8K / `5,872` bytes，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest` 通过（15 类 98 例 0 失败）；`./gradlew :app:assembleOtherDebug`（`144,492,777` bytes）与 `./gradlew :app:assembleOtherRelease`（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,440,996` bytes，34M，R8 混淆与签名）全部成功。
+
 ## 2026-12-25 — 第六轮深度审计实证 bug 全量修复、单测扩充与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**

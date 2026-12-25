@@ -114,7 +114,7 @@ import (
 - **取消、状态标记与回滚对称铁律（源于重载丢 DNS 劫持、IPv6 超时残留与清理超时漏删审查）**：
   - 带 `ctx` 的多阶段安装/重载函数（如 `applyConfigLocked`、`rootDnsHijack.setup`），**拆除旧状态前必须先检查 `ctx.Err()`**；若在拆完旧规则后发现 `ctx` 已被取消且非停止态，必须恢复旧配置（`lastGoodConfig`）的 DNS 劫持，禁止把仍在运行的服务置于无 DNS 劫持状态。
   - 多阶段安装中途（例如 IPv4 已生效、IPv6 超时/取消）返回错误前，**必须调用 `r.cleanup()`** 撤销已安装的规则/路由。
-  - **`cleanup()` 的跳过优化标记必须以完成成功为前提**：`cleaned`、`initialCleanDone` 等用于跳过后续清理/重复 fork 的布尔状态，**仅当本次清理未超时/未取消（`ctx.Err() == nil`）时才允许置为 `true`**；超时/失败时必须保持 `false`，防止残留链演变成重复 `OUTPUT` 跳转。
+  - **`cleanup()` 的跳过优化标记必须以完成成功为前提**：`cleaned`、`initialCleanDone` 等用于跳过后续清理/重复 fork 的布尔状态，**仅当本次清理未超时、未取消且未发生 xtables 锁错误（`exit status 4`/`xtables lock`）时才允许置为 `true`**；且安装任一链之前必须先置位对应的 `*Touched` 标志，确保安装中途失败时 `cleanup()` 仍必定清扫该链，防止残留链演变成重复 `OUTPUT` 跳转。
   - `rollbackConfigLocked` 在进入回滚或因无 `lastGoodConfig`/回滚失败而关闭服务时，**必须先清理失败尝试留下的 DNS 劫持规则**；若回滚恢复了旧实例且当前处于 Doze 暂停态（`desiredPaused.Load()`），**必须为回滚实例重新应用暂停**。
   - 从启用 DNS 劫持重载为关闭 DNS 劫持时，重载成功后同样必须刷新 Android DNS 缓存（`ndc resolver flushdefaultif`），避免旧的假 DNS 缓存残留。
   - 注意上游 `daemon.StartedService.StartOrReloadService(ctx, ...)` 派生实例生命周期使用的是服务内部 `s.ctx` 而非调用方 `ctx`，调用方 `ctx` 超时不会自动中断正在执行的 `box.New`/`instance.Start`；因此外层必须做超时后的状态收敛与回滚。
@@ -190,7 +190,7 @@ import (
    - **CIDR 清洗按字段区分（源于 `0.0.0.0/0` 与 `0.0.0.0/1` 被误删审查）**：`RuntimeTunInjector` 过滤非法前缀时必须区分接口/DNS 地址（`address`/`dns_address` 禁止任意前缀的 `0.0.0.0`/`::` 与 loopback）与路由前缀（`route_address` 保留 `0.0.0.0/0..31` 与 `::/0..127`；`route_exclude_address` 保留 `0.0.0.0/8` 等合法网段，仅剔除 loopback、`0.0.0.0/0`、`::/0`、`/32`、`/128`）。
    - **ROOT_TUN 字段清理完整与上游 1.15 对齐**：
      - `RuntimeTunInjector` 在 `runMode == ServiceMode.VPN` 下禁止删除用户配置里的 `include_uid`/`exclude_interface` 等 TUN 字段；在 `ROOT_TUN` 下启用 `perAppEnabled` 时必须同时清除 profile 残留的 `include_uid_range`/`exclude_uid_range`/`include_android_user`。
-     - `ROOT_TUN` 启用 `auto_redirect` 时，除删除 `route.default_mark` 外，必须清理**全部包含 `DialerOptions` 的配置段**（`outbounds`、`endpoints`、`dns.servers`、`http_clients`）中的 `routing_mark`，对齐上游 `common/dialer/default.go` 的冲突校验。
+     - `ROOT_TUN` 启用 `auto_redirect` 时，除删除 `route.default_mark` 外，必须清理**全部包含 `DialerOptions` 的配置段**（`outbounds`、`endpoints`、`dns.servers`、`http_clients`、`services` 含 `mesh_with`、`ntp`、`inbounds` 含 `tls.acme`/`tls.reality.handshake`/`handshake`/`handshake_for_server_name` 及 `tailcat` 顶层）中的 `routing_mark`，对齐上游 `common/dialer/default.go` 的冲突校验；全局注入 `tcp_fast_open` 时必须跳过 `anytls`（`protocol/anytls/outbound.go` 拒绝 TFO）与已配置 `network_strategy`/`network_type` 的出站。
      - `ProfileMerger` 等处理出站引用的逻辑须同时兼容 sing-box `v1.15.0-beta.6+` 的字符串与对象形式参数化 `OutboundReference`（`{"tag": "..."}`）。
      - VPN 下使用 `Settings.perAppProxyList` 时必须先 `substringBefore('#')` 去掉 ROOT_TUN 多用户后缀；`RootPackageResolver` 解析 `cmd package list packages --user all -U` 时必须按逗号拆分多 UID（`uid:10123,1010123`），且 UI 需兼容仅存在于工作空间/副用户的包。
    - **订阅更新与远程下载规则**：`HTTPClient.getWithHeaders` 在 `useProxy == false`（默认）时必须使用 libbox 原生 HTTP 客户端（与上游 `getString` 同栈）；`HttpURLConnection` 仅允许用于用户显式开启的 `useProxy == true` 本地代理路径（VPN 模式下优先读取 `VPNService.activeHttpProxy`）。注意 `useProxy == false` 路径不会强制截断 `maxBytes`，所有远程覆写导入/刷新入口必须自行校验非空与字节上限。
@@ -214,11 +214,11 @@ import (
      - **`setupLibbox` 锁内零 `su` 原则**：`Application.setupLibbox()` 持有 `setupAccess` 锁期间禁止发起同步 `su` shell，同步 Root socket 路径应在释放锁后采用零 `su` 的 `LocalSocket` 探活。
      - **探活 socket 不得串线**：`ServiceTransitions.awaitLibboxStopped` 在探测 libbox 控制面之前必须先调用 `RootDaemonController.clearCommandSocketPathOverride()`，确保探测的是 `<filesDir>/command.sock` 而非残留的 `root-tun/command.sock`。
      - **绑定 Service 复用复位与冷启动初始化**：`RootTunService` 在 `onStartCommand()` 必须立即复位 `stoppedIntentionally = false`、标记 `startedBySelf` 并始终履行前台通知契约（含 `Stopping` 窗口期），同时在启动协程最前面显式执行 `Settings.dataStore.initialize()` 与 `Application.application.setupLibbox()`（覆盖开机脚本冷启动）；仅绑定未启动的实例在 `onDestroy()` 时不得误触停服清理。
-     - **清理边界**：状态探测（`probeRunning()`）只允许清理 `narabox-*` 自有链和自有规则文件（`includeSharedSingTun = false`），严禁在探针里删除全局 `sing-box`/`sing-box-*` 链或 `table 2022` 的 `ip rule`。
+     - **清理边界**：状态探测（`probeRunning()`）须通过 `resolveTargetDaemon()` 识别活进程（防 `stateFile` 缺失误拆活进程），发现死残留时只清理 `narabox-*` 自有链（`includeSharedSingTun = false`）并持久化 `root-tun.shared-dirty` 标记（纳入 `hasLeftoverState()`），待后续 `stopInternal()`/`ServiceTransitions` 完成共享 `sing-box`/`table 2022`/`pref 1` 清理成功后再删除。
      - **模式切换必须串行且等待完成**：切换 VPN/Normal/Root TUN 或重启服务时，统一走 `bg/ServiceTransitions.kt`（`prepareForSwitch` / `prepareNonRootStart`，内部同时等待 `RootTunService.awaitStopped()` 与 `BoxService.awaitStopped()` 再兜底停 daemon 与探测 socket）。非 Root 启动路径先做纯文件检查 `hasLeftoverState()`，避免给无 Root 用户弹 `su` 授权框。
-     - **参数隔离与快速直通一致性**：Root 专属参数（`tunAutoRedirect`、`tunRootBypassDirect`、`tunOverrideAndroidVpn`、`tunSharedInterfaces`、`tunBypassRuleSetTags`）只允许在 `RootTunService` 和 `RuntimeTunInjector` 的 `ROOT_TUN` 分支生效；`NORMAL` 模式下若用户显式调整了 DNS/Route/Dialer 参数须正常应用而不注入 TUN；`BoxService` 直通快路径必须检测并迁移旧版 `stack: "gvisor"`/`"mixed"`；`PerAppProxyScreen` 在 root 包列表查询失败时仍须保留已选的 `#userId` 多用户条目。
-     - **通知与后台低开销**：`ServiceNotification` 仅在亮屏启动时开启状态流并缓存格式化网速文本，禁止在无变化时重复执行 Binder `notify()`。
-   - **Compose 并发状态铁律**：Compose `SnapshotStateMap` / 列表状态项不得直接传入 `Dispatchers.IO` 协程遍历或原地修改；必须在主线程做不可变快照（如 `optionValues.toMap()` 或构造新 `OverrideItem` 副本）后再切后台线程持久化。
+     - **参数隔离与快速直通一致性**：Root 专属参数（`tunAutoRedirect`、`tunRootBypassDirect`、`tunOverrideAndroidVpn`、`tunSharedInterfaces`、`tunBypassRuleSetTags`）只允许在 `RootTunService` 和 `RuntimeTunInjector` 的 `ROOT_TUN` 分支生效；`NORMAL` 模式下若用户显式调整了 DNS/Route（含 `networkStrategy`）/Dialer 参数须正常应用而不注入 TUN，且 `hasNonDefaultTuning()` 忽略纯 TUN 项；`BoxService` 直通快路径必须检测并迁移旧版 `stack: "gvisor"`/`"mixed"`；`PerAppProxyScreen` 在 root 包列表查询失败时仍须保留已选的 `#userId` 多用户条目，扫描应用按 `spec` 建键防双开覆盖。
+     - **通知与后台低开销**：`ServiceNotification` 仅在亮屏启动时开启状态流并缓存格式化网速文本，禁止在无变化时重复执行 Binder `notify()`，并在 `notificationBuilderLock` 内协调 `closed` 与 `notify()`/`cancel()` 防退服后残余常驻通知。
+   - **Compose 并发与保存状态铁律**：Compose `SnapshotStateMap` / 列表状态项不得直接传入 `Dispatchers.IO` 协程遍历或原地修改；必须在主线程做不可变快照（如 `optionValues.toMap()` 或构造新 `OverrideItem` 副本）后再切后台线程持久化；**严禁将大型编辑正文（如最高 2 MB 的覆写脚本）存入 `rememberSaveable`（Binder `Bundle`）**，应放入 `ViewModel` 防 `TransactionTooLargeException`。
 3. **配置覆写与合并安全**：
    - 跑 QuickJS 脚本必须保留超时限制（QuickJS native evaluation timeout），防止用户脚本死循环把主进程卡死。
    - `RuntimeTunInjector` 的保底注入逻辑不能被“关闭覆写开关”跳过（见 commit `7d3b2e0`）：Root TUN 要正常工作，TUN inbound 和 DNS 路由注入必须始终生效；注入 `narabox-mixed-in` 等辅助入站时必须先做 tag 去重。
