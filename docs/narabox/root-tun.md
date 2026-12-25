@@ -35,7 +35,7 @@ libboxcore.so narabox-root \
 守护进程在 `<base-dir>/command.sock` 监听 Unix Domain Socket：
 
 - 单实例保护：在 `<base-dir>/root-tun.lock` 上以 `O_NOFOLLOW` 打开并校验普通文件后持有 `flock(LOCK_EX|LOCK_NB)` 独占锁（进程退出自动释放，锁文件本身保留）。第二个实例启动会直接以 `another narabox-root instance is already running` 失败退出，不会 unlink 已运行实例的 socket、覆盖 PID 文件或争抢同名 iptables 链；PID 文件同样以 `O_NOFOLLOW` 写入，符号链接会报错并记 Warn。
-- 权限：`umask(0o117)` 原子创建 `0660` socket，校验 `Lstat` 为 `ModeSocket` 后用 `Lchown <uid>:<gid>`（`--uid`/`--gid` 任一传入即可，未传的一方保持原属主），避免在 App 可写目录中跟随符号链接执行 `chown`/`chmod`。
+- 权限与发布：`StartOrReloadService` 启动并发 goroutine 之前，先在暂存路径 `<base-dir>/command.sock.tmp` 上以 `umask(0o117)` 原子创建 `0660` socket，校验 `Lstat` 为 `ModeSocket` 后用 `Lchown <uid>:<gid>`（`--uid`/`--gid` 任一传入即可，未传的一方保持原属主），避免在并发 I/O 期间修改全局 `umask` 剥离目录执行位，也避免跟随符号链接；待核心启动、DNS 劫持与 `grpcServer.Serve` 就绪后再原子 `os.Rename` 发布为 `command.sock`。
 - 协议：gRPC，注册了两个上游服务外加标准健康检查：
   - `daemon.StartedService`：查询状态、连接列表、日志流等（与 libbox 客户端同一套接口；不包含重载/停止方法）。
   - `daemon.ManagedService`：`ReloadService` / `StopService` 等托管服务接口。
@@ -52,8 +52,8 @@ libboxcore.so narabox-root \
 | --- | --- |
 | 信号 `SIGHUP` | 信号在 `runNaraboxRoot` 入口即注册（早于任何副作用）；就绪后由信号 goroutine 投递到 `hupChan`，主循环启动独立 goroutine 调 `ServiceReload(ctx)`（不阻塞 SIGTERM/ServiceStop；多次 SIGHUP 由 `reloadMu` 串行化；启动阶段收到 SIGHUP 仅告警忽略），从 `--config-file` 重新读取配置 |
 | gRPC `ManagedService.ReloadService` | 重新读取 `configPath` 并应用；请求 `ctx` 贯穿启动与 DNS 劫持安装，取消/超时会在提交 `lastGoodConfig` 前触发回滚 |
-| 信号 `SIGINT` / `SIGTERM` | 信号 goroutine 立即 cancel 上下文并置 `stopping`，`cleanup()` 先取消再等 `reloadMu`（在途重载的外部命令带上下文预算会尽快中止）→ 停 TUN/核心 → 清理 iptables（≤5s 预算）→ 优雅停 gRPC（超时 1 秒强停）→ 刷 DNS 缓存（≤2s）→ 删 socket/PID → `chown` 工作目录 |
-| 信号 `SIGUSR1` / `SIGUSR2` | Android Doze 休眠/唤醒联动：`SIGUSR1` 调用 `CloseIdleConnections()` + `PauseManager().DevicePause()`，`SIGUSR2` 调用 `PauseManager().DeviceWake()`，降低熄屏待机功耗 |
+| 信号 `SIGINT` / `SIGTERM` | 信号 goroutine 立即 cancel 上下文并置 `stopping`；若在启动期到达，执行完整 `failCleanup` 后优雅返回 `nil`（退出码 0）；运行期触发 `cleanup()` 先取消再等 `reloadMu` → 停 TUN/核心 → 清理 iptables（≤5s 预算）→ 优雅停 gRPC（超时 1 秒强停）→ 刷 DNS 缓存（≤2s）→ 删 socket/PID → `chown` 工作目录 |
+| 信号 `SIGUSR1` / `SIGUSR2` | Android Doze 休眠/唤醒联动（原子状态合并，不丢弃最新信号；启动期信号在就绪后补执行，且重载新实例自动延续 Doze 暂停态）：`SIGUSR1` 调用 `CloseIdleConnections()` + `PauseManager().DevicePause()`，`SIGUSR2` 调用 `PauseManager().DeviceWake()`，降低熄屏待机功耗 |
 | gRPC `ServiceStop` / App 触发停止 | 置 `stopping`、cancel 上下文并关闭 `stopChan`（`sync.Once` 保护），触发与 SIGTERM 相同的 `cleanup()` 流程 |
 
 **配置回滚机制（`applyConfigLocked`）**：
@@ -73,7 +73,7 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
 
 - **触发条件**：解析 JSON 中第一个 `type == "tun"` 的 inbound，要求其 `auto_route` 或 `auto_redirect` 为真（或者显式指定了 `dns_mode`），且计算出的 `dns_mode` 为 `hijack`（`auto_route: true` 时 `dns_mode` 默认为 `hijack`）。不满足条件则不装 iptables 规则；存在多个 `dns_mode: hijack` 的 tun inbound 时只为第一个安装并打 Warn。
 - **地址与标记对齐上游 sing-tun**：
-  - TUN DNS 地址优先取 `dns_address`（严格过滤，与 sing-tun 行为一致），未指定时取 `address` 对应网段的 `.Next()`（仅当该地址族有 TUN 前缀时）。
+  - TUN DNS 地址优先取 `dns_address`（严格过滤并 `.Unmap()`，与 sing-tun 行为一致），未指定时取 `address`（同步兼容已废弃的 `inet4_address`/`inet6_address`）对应网段的 `.Next()`（仅当该地址族有 TUN 前缀时）。
   - `fwmark`：默认 `0x04000000`（`defaultRootTunMark`），Android 保留掩码 `0xE31FFFFF` 用于避让系统标记。
   - 自动排除 `exclude_uid` / `exclude_uid_range` 与自身 App UID，避免代理循环；UID range 解析支持十进制与 `0x` 前缀，`start > end` 视为非法并拒绝该配置（比上游严格，避免 `ranges.Revert` 异常把全部 UID 纳入排除）。
 - **iptables 链**：

@@ -2,6 +2,31 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 三次深度审计与实证缺陷全量修复
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **消除 `command.sock` 并发 `umask(0o117)` 权限破坏竞态**（`run.go`）：将 `bindCommandSocket` 提前到 `StartOrReloadService` 之前的单线程阶段并绑定在暂存路径 `command.sock.tmp`，待核心启动、DNS 劫持与 `grpcServer.Serve` 就绪后再原子 `os.Rename` 发布至 `command.sock`（在并发测试中已实证 `umask(0o117)` 会剥离并发 `MkdirAll` 的目录执行位引发 `permission denied`）；启动期收到 `SIGINT`/`SIGTERM` 时走完整 `failCleanup` 并返回 `nil`（优雅退出码 0）。
+- **Doze 信号合并与重载状态同步**（`run.go`、`service.go`）：取消容量有限的 `pauseChan` 丢弃新信号的问题，改用 `pendingPause` + 单槽合并通知通道，启动期间到达的 `SIGUSR1`/`SIGUSR2` 在 `startupDone` 后立即补执行；`DevicePause()`/`DeviceWake()` 接入 `reloadMu` 串行保护，并在 `applyConfigLocked` 切换新实例后同步维持 Doze 暂停态。
+- **旧版 TUN 地址字段兼容与 IPv4-mapped IPv6 规范化**（`dns_config.go`）：`parseRootDnsConfigForOS` 同步兼容 deprecated 的 `inet4_address`/`inet6_address`，并对解析出的前缀与 `dns_address` 执行 `.Unmap()`，避免 `::ffff:x.x.x.x` 误判为 IPv6。
+- **单测扩展至 38 例**（`hardening_test.go`）：新增 `TestStagedUnixSocketRenamePublishesAcceptingListener`、`TestParseRootDnsConfigLegacyInetAddressesAndUnmap`，并扩展 `TestDevicePauseAndWakeSafeWithNilService` 验证 `desiredPaused` 状态同步。
+
+**Android 客户端（`clients/android`）**
+- **Root TUN 停止/重载竞态与无目标误清理修复**（`RootDaemonController.kt`、`RootTunService.kt`）：
+  - `stopInternal()` 仅在实际存在目标进程或磁盘残留状态时执行 `runResidualCleanupShell` 与 `chown -h -R`（避免编译失败等未启动场景误触全局 `sing-box` 清理），并同步清理 `command.sock.tmp`；
+  - 停止轮询与 `SIGKILL` 前当 `startTimeTicks > 0` 时校验 `isProcessAlive(target)` 防止 PID 复用误杀；
+  - 新增 `stopping` 原子标记，`reload()` 在停止并发发生时不回写已删除的 `runtime-root.json`，`RootTunService.reloadService()` 在停止态下不误弹错误弹窗；
+  - Magisk 开机脚本（抽出 `buildBootScript`）增加 `|| am startservice` 降级，兼容 `otherLegacy`（API 23–25）。
+- **VPN 重叠包名差集与多用户选择保留**（`VpnPackagePolicy.kt`、`PerAppProxyScreen.kt`）：`VpnPackagePolicy.resolve` 在 `include` 与 `exclude` 重叠时先计算差集 `include - exclude`（仅当差集非空时采用，避免反转为全局代理）；`PerAppProxyScreen` 在 VPN 模式下不再把 Root TUN 保存的副用户条目（`pkg#userId`）标为缺失或于保存时覆盖清空。
+- **旧版 TUN 字段规范化、单对象鉴权代理与空白共享接口修复**（`RuntimeTunInjector.kt`、`HTTPClient.kt`）：`RuntimeTunInjector` 统一将旧版 `inet4_*`/`inet6_*` 迁移合并至 `address`/`route_address`/`route_exclude_address` 后再执行 IPv6/非法前缀过滤；空白 `sharedInterfaces` 不再误注入 `include_interface: ["lo"]`；`injectVpnHttpProxy` 与 `HTTPClient.resolveLocalProxyEndpoint` 均兼容 sing-box 单对象 `users` 鉴权字段，不再误复用带认证端口。
+- **覆写与合并引擎修复**（`ProfileMerger.kt`、`JsOverrideEngine.kt`、`DeclarativePatcher.kt`）：`ProfileMerger` 对链式代理（`detour`）按递归解析后的上游节点指纹计算去重，避免同名不同落地误合并并允许异名同链去重，同时在丢弃空分组时清理其他分组对其的悬空引用；`JsOverrideEngine` 将 `console`/`deepMerge` 隔离在外层闭包参数，允许用户脚本顶层 `const console`/`let deepMerge` 而不触发 `SyntaxError`；`DeclarativePatcher.combineArray` 剥离 `_replace` 并执行 `_delete`。
+- **UI 并发、状态持久化与死参数清理**（`ProfilesCard.kt`、`ScriptOptionsSheet.kt`、`EditOverrideScreen.kt`、`ServiceSettingsScreen.kt`、`Navigation.kt`、`MainActivity.kt`）：`ProfilesCard` 合并配置改按实际勾选顺序确定基准并支持列表滚动；`ScriptOptionsSheet` 引入递增版本号跳过乱序落盘的过期快照；`EditOverrideScreen` 用 `rememberSaveable` 保护未保存代码与导入草稿防配置变更丢失，且调试编译改为 `RootPackageResolver.resolveUidsForStart` 对齐运行期校验；移除 `ServiceSettingsScreen` 未使用的 `serviceConnection` 参数。
+- **单测扩展至 64 例**：新增 `VpnPackagePolicyTest`、`RootDaemonControllerScriptTest`、`RuntimeTunInjectorTest`、`ProfileMergerTest`、`DeclarativePatcherTest`、`JsOverrideEngineTest` 6 项回归测试。
+
+**本地验证结果**
+- Go：`gofmt` 为空、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 38 例全通过）、`go test -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译全通过。
+- 原生库：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 25 MB、`libbox-legacy.aar` 21 MB、`libboxcore.so` 5.8 KB，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 通过（64 项单测 0 失败）；`:app:assembleOtherRelease` 成功（见下方构建记录）。
+
 ## 2026-12-25 — TUN 资源/功耗/吞吐优化与同类缺陷修复
 
 **Go 核心（`experimental/naraboxroot/`、`cmd/sing-box/cmd_narabox_root.go`）**
@@ -175,6 +200,14 @@
 - 未向远端 push 任何分支/子模块。
 
 ## Release 构建记录
+
+### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765，三次深度审计全量修复版）
+
+- 命令：`cd clients/android && ./gradlew :app:assembleOtherRelease -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m" --max-workers=2`（BUILD SUCCESSFUL，6m28s；含 R8 `minifyOtherReleaseWithR8`、`lintVitalOtherRelease`、`packageOtherRelease`）。
+- 产物目录：`clients/android/app/build/outputs/apk/other/release/`
+  - `NaraBox-1.15.0-beta.6-arm64-v8a.apk` — **35,458,951 bytes**（33.82 MiB），SHA-256 `383586f69840f4bcc21f8b34edadd69fa6eebece55a496e8f4ed81a25d31cfa0`
+  - `NaraBox-1.15.0-beta.6-universal.apk` — 同内容（仅 arm64 ABI），SHA-256 同上
+- 原生库：已随本次 Go 核心修复通过 `./clients/android/scripts/build_core.sh` 重新编译并校验 `narabox_run_root` 导出（NDK 30.0.16248370）。
 
 ### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765，TUN 性能优化与同类缺陷修复版）
 
