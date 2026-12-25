@@ -36,10 +36,13 @@ type rootDnsHijack struct {
 	addedRules    []*netlink.Rule
 	addedRoutes   []*netlink.Route
 	attempted     bool
+	cleaned       bool
 }
 
 func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID int) error {
-	r.cleanup()
+	if !r.cleaned {
+		r.cleanup()
+	}
 
 	cfg, err := parseRootDnsConfig(configBytes)
 	if err != nil {
@@ -48,6 +51,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 	if cfg == nil || (!cfg.dns4.IsValid() && !cfg.dns6.IsValid()) {
 		return nil
 	}
+	r.cleaned = false
 	if cfg.hijackTunCount > 1 {
 		log.StdLogger().Warn("root dns hijack: multiple tun inbounds use dns_mode hijack (", cfg.hijackTunCount, "), only the first one is configured")
 	}
@@ -428,6 +432,7 @@ func (r *rootDnsHijack) cleanup() {
 	r.v4Active = false
 	r.v6NatActive = false
 	r.v6BlockActive = false
+	r.cleaned = true
 }
 
 func (r *rootDnsHijack) saveRulesFile() {

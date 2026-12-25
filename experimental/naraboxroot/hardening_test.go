@@ -364,3 +364,52 @@ func TestParseRootDnsConfigLegacyInetAddressesAndUnmap(t *testing.T) {
 	require.Equal(t, "172.19.0.2", cfg.dns4.String())
 	require.Equal(t, "fdfe:dcba:9876::2", cfg.dns6.String())
 }
+
+func TestRootDnsHijackSkipsRedundantCleanupAfterClean(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	restoreLog := filepath.Join(dir, "restore.log")
+	iptPath := filepath.Join(dir, "iptables")
+	ip6Path := filepath.Join(dir, "ip6tables")
+	restorePath := filepath.Join(dir, "iptables-restore")
+	ip6RestorePath := filepath.Join(dir, "ip6tables-restore")
+
+	require.NoError(t, os.WriteFile(iptPath, []byte("#!/bin/sh\necho \"v4 $*\" >> "+iptLog+"\nfor a in \"$@\"; do if [ \"$a\" = \"-D\" ]; then exit 1; fi; done\nexit 0\n"), 0o755))
+	require.NoError(t, os.WriteFile(ip6Path, []byte("#!/bin/sh\necho \"v6 $*\" >> "+iptLog+"\nfor a in \"$@\"; do if [ \"$a\" = \"-D\" ]; then exit 1; fi; done\nexit 0\n"), 0o755))
+	require.NoError(t, os.WriteFile(restorePath, []byte("#!/bin/sh\necho v4 >> "+restoreLog+"\ncat >/dev/null\nexit 0\n"), 0o755))
+	require.NoError(t, os.WriteFile(ip6RestorePath, []byte("#!/bin/sh\necho v6 >> "+restoreLog+"\ncat >/dev/null\nexit 0\n"), 0o755))
+	writeFakeBinary(t, dir, "ndc")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h := rootDnsHijack{
+		rulesFile:     filepath.Join(dir, "root-tun-dns.rules"),
+		iptablesPath:  iptPath,
+		ip6tablesPath: ip6Path,
+	}
+	// Simulate applyConfigLocked: cleanup() already ran, then setup() installs via iptables-restore.
+	h.cleanup()
+	require.True(t, h.cleaned)
+	require.NoError(t, os.Remove(iptLog))
+
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"address": "172.19.0.1/30"
+		}]
+	}`)
+	require.NoError(t, h.setup(context.Background(), cfg, 10000))
+	require.False(t, h.cleaned)
+	// Because cleanup() already marked state clean and setup() used *-restore, iptables/ip6tables
+	// must NOT be forked redundantly during setup().
+	_, statErr := os.Stat(iptLog)
+	require.True(t, os.IsNotExist(statErr), "setup() after cleanup() must skip redundant iptables teardown forks")
+	restoreCalls, err := os.ReadFile(restoreLog)
+	require.NoError(t, err)
+	require.Contains(t, string(restoreCalls), "v4")
+	require.Contains(t, string(restoreCalls), "v6")
+}

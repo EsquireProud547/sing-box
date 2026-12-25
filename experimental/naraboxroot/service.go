@@ -5,6 +5,7 @@ package naraboxroot
 import (
 	"context"
 	"os"
+	runtimeDebug "runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -224,6 +225,9 @@ func (h *naraboxRootHandler) applyPauseLocked(paused bool) {
 		if pm := instance.PauseManager(); pm != nil {
 			pm.DevicePause()
 		}
+		// Return idle heap spans to Android's kernel immediately on Doze entry to cut
+		// standby RSS and reduce lmkd kill pressure.
+		runtimeDebug.FreeOSMemory()
 	} else {
 		if pm := instance.PauseManager(); pm != nil {
 			pm.DeviceWake()

@@ -335,9 +335,20 @@ func Run(opts Options) error {
 			rulesFile: filepath.Join(absBaseDir, "root-tun-dns.rules"),
 		},
 	}
-	if opts.OOMKillerEnabled && opts.OOMMemoryLimit > 0 {
-		runtimeDebug.SetMemoryLimit(int64(oomkiller.RuntimeMemoryLimit(opts.OOMMemoryLimit)))
-		defer runtimeDebug.SetMemoryLimit(math.MaxInt64)
+	// Always keep sing-box's adaptive memory monitor active: when the user did not enable an
+	// explicit OOM limit, run in monitor-only available-memory mode (killerDisabled=true,
+	// limit=0) so sing-tun's native Go stack gets MemoryPressure slab shrinking and automatic
+	// idle FreeOSMemory() without ever killing user connections.
+	effectiveOOMEnabled := true
+	effectiveOOMDisabled := true
+	effectiveOOMLimit := uint64(0)
+	if opts.OOMKillerEnabled {
+		effectiveOOMDisabled = opts.OOMKillerDisabled
+		effectiveOOMLimit = opts.OOMMemoryLimit
+		if effectiveOOMLimit > 0 {
+			runtimeDebug.SetMemoryLimit(int64(oomkiller.RuntimeMemoryLimit(effectiveOOMLimit)))
+			defer runtimeDebug.SetMemoryLimit(math.MaxInt64)
+		}
 	}
 
 	handlerPtr.Store(handler)
@@ -345,9 +356,9 @@ func Run(opts Options) error {
 		Context:           ctx,
 		Handler:           handler,
 		LogMaxLines:       logMaxLines,
-		OOMKillerEnabled:  opts.OOMKillerEnabled,
-		OOMKillerDisabled: opts.OOMKillerDisabled,
-		OOMMemoryLimit:    opts.OOMMemoryLimit,
+		OOMKillerEnabled:  effectiveOOMEnabled,
+		OOMKillerDisabled: effectiveOOMDisabled,
+		OOMMemoryLimit:    effectiveOOMLimit,
 	})
 	handler.startedService = startedService
 	managedService := daemon.NewManagedService(daemon.ManagedServiceOptions{
