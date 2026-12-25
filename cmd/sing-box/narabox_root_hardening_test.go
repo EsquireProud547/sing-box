@@ -4,15 +4,19 @@ package main
 
 import (
 	"context"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
+
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestRunIptablesContextRejectsEmptyBinary(t *testing.T) {
@@ -93,6 +97,31 @@ func TestWritePIDFileRejectsSymlink(t *testing.T) {
 	data, err = os.ReadFile(pidPath)
 	require.NoError(t, err)
 	require.Equal(t, "123", string(data))
+}
+
+func TestSaveRulesFileRejectsSymlinkTmp(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
+	rulesPath := filepath.Join(dir, "root-tun-dns.rules")
+	require.NoError(t, os.Symlink(target, rulesPath+".tmp"))
+
+	rule := netlink.NewRule()
+	rule.Family = unix.AF_INET
+	rule.Priority = 8999
+	rule.Table = 2022
+	rule.Dst = netip.MustParsePrefix("172.19.0.2/32")
+	h := rootDnsHijack{
+		rulesFile:  rulesPath,
+		addedRules: []*netlink.Rule{rule},
+	}
+	h.saveRulesFile()
+
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(data))
+	_, statErr := os.Stat(rulesPath)
+	require.True(t, os.IsNotExist(statErr))
 }
 
 func TestDeleteChainFullyStopsAfterJumpRemoval(t *testing.T) {

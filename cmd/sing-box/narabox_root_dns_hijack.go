@@ -67,12 +67,13 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
 		if !cfg.dns6.IsValid() && r.ip6tablesPath != "" {
-			// The block branch only runs for an IPv4-only TUN, where sing-tun keeps enableIPv6=false and
-			// never enables TPROXY, so tproxy marks are disabled to match configureMarks().
-			exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, runtime.GOOS == "android", false)
+			// sing-tun sets enableIPv6 = len(Inet6Address) > 0 and enables TPROXY on Android whenever
+			// enableIPv6 is true (even if dns_address is IPv4-only or the IPv6 prefix has no Next()).
+			exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, runtime.GOOS == "android", cfg.tunAddr6.IsValid())
 			if err := r.setupIPv6Block(ctx, exemptions, appUID, cfg.excludedUIDRanges); err != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
 				if ctx.Err() != nil {
+					r.cleanup()
 					return E.Cause(ctx.Err(), "setup ipv6 dns block")
 				}
 			} else {
@@ -112,6 +113,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable: ", err)
 				r.cleanupIPv6Nat()
 				if ctx.Err() != nil {
+					r.cleanup()
 					return E.Cause(ctx.Err(), "setup ipv6 dns nat")
 				}
 				// Blocking ipv6 DNS only makes sense when an ipv4 DNS fallback exists.
@@ -120,6 +122,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 					if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
 						log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 						if ctx.Err() != nil {
+							r.cleanup()
 							return E.Cause(ctx.Err(), "setup ipv6 dns block")
 						}
 					} else {
@@ -135,6 +138,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 				if ctx.Err() != nil {
+					r.cleanup()
 					return E.Cause(ctx.Err(), "setup ipv6 dns block")
 				}
 			} else {
@@ -263,7 +267,11 @@ func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExe
 		markExpr := fmt.Sprintf("0x%x/0x%x", exemption.value, exemption.mask)
 		steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
-	steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "::1/128", "-j", "RETURN"})
+	steps = append(steps,
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "::1/128", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "fe80::/10", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "ff00::/8", "-j", "RETURN"},
+	)
 	steps = appendOwnerExcludeSteps(steps, "filter", naraboxDnsV6BlockChain, appUID, excludedRanges)
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "REJECT"},
@@ -386,7 +394,7 @@ func (r *rootDnsHijack) saveRulesFile() {
 		return
 	}
 	tmp := r.rulesFile + ".tmp"
-	if err := os.WriteFile(tmp, []byte(sb.String()), 0o644); err != nil {
+	if err := writeRegularFileNoFollow(tmp, []byte(sb.String()), 0o644); err != nil {
 		log.StdLogger().Warn("root dns hijack: write rules file failed: ", err)
 		return
 	}
@@ -394,6 +402,26 @@ func (r *rootDnsHijack) saveRulesFile() {
 		log.StdLogger().Warn("root dns hijack: rename rules file failed: ", err)
 		_ = os.Remove(tmp)
 	}
+}
+
+func writeRegularFileNoFollow(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, perm)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return E.New("target is not a regular file")
+	}
+	if err = f.Truncate(0); err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return err
 }
 
 func (r *rootDnsHijack) removeRulesFile() {

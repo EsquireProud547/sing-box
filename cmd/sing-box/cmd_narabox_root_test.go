@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/ranges"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -490,8 +492,126 @@ func TestNaraboxRootHandlerServiceStopAndReloadAfterStop(t *testing.T) {
 }
 
 func TestRollbackWithoutLastGoodConfigReturnsError(t *testing.T) {
-	handler := &naraboxRootHandler{ctx: context.Background()}
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	rule := netlink.NewRule()
+	rule.Dst = netip.MustParsePrefix("172.19.0.2/32")
+	handler := &naraboxRootHandler{
+		ctx: context.Background(),
+		dnsHijack: rootDnsHijack{
+			attempted:  true,
+			v4Active:   true,
+			addedRules: []*netlink.Rule{rule},
+		},
+	}
 	serviceErr, hijackErr := handler.rollbackConfigLocked("test")
 	require.Error(t, serviceErr)
 	require.NoError(t, hijackErr)
+	require.False(t, handler.dnsHijack.v4Active)
+	require.Empty(t, handler.dnsHijack.addedRules)
+	require.Len(t, rec.deletedRules, 1)
+}
+
+func TestApplyConfigLockedPreCanceledPreservesActiveHijack(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	rule := netlink.NewRule()
+	rule.Dst = netip.MustParsePrefix("172.19.0.2/32")
+	handler := &naraboxRootHandler{
+		ctx: context.Background(),
+		dnsHijack: rootDnsHijack{
+			attempted:  true,
+			v4Active:   true,
+			addedRules: []*netlink.Rule{rule},
+		},
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := handler.applyConfigLocked(canceledCtx, []byte(`{}`))
+	require.Error(t, err)
+	require.True(t, handler.dnsHijack.v4Active, "pre-canceled reload must not tear down active dns hijack")
+	require.Len(t, handler.dnsHijack.addedRules, 1)
+	require.Empty(t, rec.deletedRules)
+}
+
+func TestRootDnsHijackIPv6BlockLocalBypassAndDualStackTProxyMark(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	writeFakeBinary(t, dir, "ndc")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns.rules")}
+	// Dual-stack TUN with explicit IPv4-only dns_address: sing-tun enables IPv6 (and TPROXY on Android),
+	// while dns6 is invalid so narabox installs narabox-dns-v6blk.
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_redirect": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+			"dns_address": ["172.19.0.2"]
+		}]
+	}`)
+	require.NoError(t, h.setup(context.Background(), cfg, 10000))
+	require.True(t, h.v6BlockActive)
+
+	ip6Log, err := os.ReadFile(filepath.Join(dir, "ip6tables.log"))
+	require.NoError(t, err)
+	logStr := string(ip6Log)
+	require.Contains(t, logStr, "narabox-dns-v6blk -d fe80::/10 -j RETURN")
+	require.Contains(t, logStr, "narabox-dns-v6blk -d ff00::/8 -j RETURN")
+	// On Linux (test host), enableTProxy=true allocates a non-zero tproxyMark exemption.
+	parsedCfg, err := parseRootDnsConfig(cfg)
+	require.NoError(t, err)
+	require.True(t, parsedCfg.tunAddr6.IsValid())
+	_, tproxyMark := autoRedirectIPv6BlockMarksForOS(parsedCfg, false, parsedCfg.tunAddr6.IsValid())
+	require.NotZero(t, tproxyMark)
+	require.Contains(t, logStr, fmt.Sprintf("narabox-dns-v6blk -m mark --mark 0x%x/", tproxyMark))
+	h.cleanup()
+}
+
+func TestRootDnsHijackIPv6TimeoutCleansUpIPv4(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ndc")
+	// Hanging ip6tables triggers iptablesSetupBudget timeout after IPv4 rules/routes are installed.
+	ip6Script := filepath.Join(dir, "ip6tables")
+	require.NoError(t, os.WriteFile(ip6Script, []byte("#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"-D\" ] || [ \"$a\" = \"-F\" ] || [ \"$a\" = \"-X\" ]; then exit 0; fi; done\nexec sleep 30\n"), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	oldSetupBudget := iptablesSetupBudget
+	iptablesSetupBudget = 200 * time.Millisecond
+	t.Cleanup(func() { iptablesSetupBudget = oldSetupBudget })
+
+	rulesFile := filepath.Join(dir, "root-tun-dns.rules")
+	h := rootDnsHijack{rulesFile: rulesFile}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	err := h.setup(context.Background(), cfg, 10000)
+	require.Error(t, err)
+	require.False(t, h.v4Active, "ipv4 dns hijack must be rolled back when ipv6 setup times out")
+	require.Empty(t, h.addedRules)
+	require.Empty(t, h.addedRoutes)
+	require.GreaterOrEqual(t, len(rec.deletedRules), 1)
+	require.GreaterOrEqual(t, len(rec.deletedRoute), 1)
 }

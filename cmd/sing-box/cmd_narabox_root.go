@@ -151,6 +151,19 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 	if tempDir == "" {
 		tempDir = os.TempDir()
 	}
+	absTempDir, err := filepath.Abs(tempDir)
+	if err != nil {
+		return E.Cause(err, "resolve temp dir")
+	}
+	tempDir = absTempDir
+	pidFilePath := naraboxPIDFile
+	if pidFilePath != "" {
+		absPIDFile, pidAbsErr := filepath.Abs(pidFilePath)
+		if pidAbsErr != nil {
+			return E.Cause(pidAbsErr, "resolve pid file path")
+		}
+		pidFilePath = absPIDFile
+	}
 
 	// Register signals before any side effects so SIGTERM/SIGINT during startup cancels the
 	// startup context and still runs failCleanup instead of the default immediate exit.
@@ -243,8 +256,8 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 	})
 
 	cleanupPIDFile := func() {
-		if naraboxPIDFile != "" {
-			_ = os.Remove(naraboxPIDFile)
+		if pidFilePath != "" {
+			_ = os.Remove(pidFilePath)
 		}
 	}
 	failCleanup := func() {
@@ -260,8 +273,8 @@ func runNaraboxRoot(cmd *cobra.Command) error {
 		}
 	}
 
-	if naraboxPIDFile != "" {
-		if pidErr := writePIDFile(naraboxPIDFile, os.Getpid()); pidErr != nil {
+	if pidFilePath != "" {
+		if pidErr := writePIDFile(pidFilePath, os.Getpid()); pidErr != nil {
 			log.StdLogger().Warn("write pid file failed: ", pidErr)
 		}
 	}
