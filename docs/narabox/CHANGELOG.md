@@ -2,6 +2,24 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 规范对齐、卫生清理、单测补齐与零风险包体积优化
+
+**项目规范（`docs/narabox/AI_AGENT_GUIDE.md`）**
+- 修正过时路径与 socket 规范描述（`experimental/naraboxroot/`、暂存 `command.sock.tmp` + `umask(0o117)` + `Lchown` + 原子 `Rename`），扩展上游零 diff 承诺至 `option/`/`route/`/`daemon/`/`protocol/`。
+- 沉淀第 5/6 轮实证 Bug 防复发硬规则：Go 清理超时状态守卫、Doze 回滚保活、单测 `filemanager.WithDefault` 隔离；Android 协程 `CancellationException` 禁吞、持久化迁至 `ServiceTransitions.scope`、`writeTextAtomically`、Shell 去 `|| true` 与 `starttime` 核验、多语言字符串一致性与上游 `.golangci.yml` v2 / `.editorconfig` 对齐。
+
+**Go 核心（`experimental/naraboxroot/`）**
+- 抽离 `runReloadWorker()`（`run.go`），在 `hardening_test.go` 新增 `TestRunReloadWorkerCoalescesBurstSignals`、`TestDevicePauseAndWakeDeduplicateRedundantCalls`，`naraboxroot` 单测扩展至 **46 例**。
+
+**Android 客户端（`clients/android`）**
+- **代码卫生与作用域加固**：删除 `RootDaemonController.isTargetAlive` 死代码、`DeclarativePatcher` 未用 `key` 参数、3 处未用 import（`RootTunService`/`ProfileMerger`/`ServiceSettingsScreen`），将 `HTTPClient`/`ServiceSettingsScreen` 内联 FQN 规范为顶层 import；`EditOverrideScreen`（保存）与 `OverrideListScreen`（开关/远程更新/排序/删除）持久化迁移至 Application 级 `ServiceTransitions.scope` 并显式重抛 `CancellationException`。
+- **单测命名规范与高价值补齐（扩展至 14 类 84 例）**：统一 `ConfigCompilerTest.kt` 为反引号命名并改用 `runTest`，补齐 JSON+YAML+JS 混合编排、报错日志保留与 `validator` 映射单测；新增 `FilesTest.kt`（原子写入与 `ownerOnly` 权限）、`ServiceNotificationTest.kt`（网速格式化），并在 `RootDaemonControllerScriptTest.kt` 补齐 `parseState` 与 `extractConfiguredRouteTables` 单测。
+- **零风险 APK 体积优化**：`gradle.properties` 显式开启 `android.r8.optimizedResourceShrinking=true`，`app/build.gradle.kts` 排除 `META-INF/*.version`、`META-INF/NOTICE*`、`kotlin/**/*.kotlin_builtins`、`kotlin-tooling-metadata.json`（确认无 `kotlin-reflect` 依赖），Release APK 减少 130+ 条冗余元数据条目与 ~35 KB 体积（`35,468,267` → `35,433,692` bytes，34M）。
+
+**本地验证结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 46 例全通过）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译通过。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 通过（14 类 84 项单测 0 失败）；`./gradlew :app:assembleOtherRelease` 成功（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` 35,433,692 bytes）。
+
 ## 2026-12-25 — TUN 资源/功耗深度优化与同类问题专项修复（第二轮）
 
 **Go 核心（`experimental/naraboxroot/`）**
