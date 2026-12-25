@@ -28,6 +28,7 @@ libboxcore.so narabox-root \
 | `--uid` / `--gid` | 建议传 | App 的 UID/GID，用于 `chown command.sock`、文件归属，以及 **Android UID 看门狗**；只传其中一个也会用 `-1` 语义保留另一属主 |
 | `--pid-file` | 否 | PID 文件路径（Android 传 `files/root-tun.pid`），启动前转绝对路径，正常退出时删除 |
 | `--log-max-lines` | 否 | `StartedService` 环形日志缓冲行数，默认 `3000`（Android 未显式传） |
+| `--oom-killer-enabled` / `--oom-killer-disabled` / `--oom-memory-limit` | 否 | 透传用户 OOM 控压设置（字节上限），设置 `debug.SetMemoryLimit` 并向 `sing-tun` 原生 Go 栈提供 `MemoryPressure` 动态缓冲缩容 |
 
 ## 2. 控制通道（command.sock）
 
@@ -52,6 +53,7 @@ libboxcore.so narabox-root \
 | 信号 `SIGHUP` | 信号在 `runNaraboxRoot` 入口即注册（早于任何副作用）；就绪后由信号 goroutine 投递到 `hupChan`，主循环启动独立 goroutine 调 `ServiceReload(ctx)`（不阻塞 SIGTERM/ServiceStop；多次 SIGHUP 由 `reloadMu` 串行化；启动阶段收到 SIGHUP 仅告警忽略），从 `--config-file` 重新读取配置 |
 | gRPC `ManagedService.ReloadService` | 重新读取 `configPath` 并应用；请求 `ctx` 贯穿启动与 DNS 劫持安装，取消/超时会在提交 `lastGoodConfig` 前触发回滚 |
 | 信号 `SIGINT` / `SIGTERM` | 信号 goroutine 立即 cancel 上下文并置 `stopping`，`cleanup()` 先取消再等 `reloadMu`（在途重载的外部命令带上下文预算会尽快中止）→ 停 TUN/核心 → 清理 iptables（≤5s 预算）→ 优雅停 gRPC（超时 1 秒强停）→ 刷 DNS 缓存（≤2s）→ 删 socket/PID → `chown` 工作目录 |
+| 信号 `SIGUSR1` / `SIGUSR2` | Android Doze 休眠/唤醒联动：`SIGUSR1` 调用 `CloseIdleConnections()` + `PauseManager().DevicePause()`，`SIGUSR2` 调用 `PauseManager().DeviceWake()`，降低熄屏待机功耗 |
 | gRPC `ServiceStop` / App 触发停止 | 置 `stopping`、cancel 上下文并关闭 `stopChan`（`sync.Once` 保护），触发与 SIGTERM 相同的 `cleanup()` 流程 |
 
 **配置回滚机制（`applyConfigLocked`）**：
@@ -78,7 +80,7 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
   - `narabox-dns-out`：IPv4/通用 DNS 输出重定向链。除 mark/UID/loopback 外，与上游本地绕过语义对齐：RETURN `127.0.0.0/8`、`169.254.0.0/16`、`224.0.0.0/4`、`255.255.255.255`（IPv6 为 `::1/128`、`fe80::/10`、`ff00::/8`），且 DNAT 规则带 `! -o lo`，不劫持发往本机/局域网服务的 DNS。
   - `narabox-dns-v6blk`：IPv6 DNS 阻断链（用于未走 NAT 的 IPv6 侧防泄漏/策略阻断），RETURN 放行 `::1/128`、`fe80::/10`、`ff00::/8`，REJECT 同样带 `! -o lo` 只拦非本机目的地。mark 豁免按上游 `configureMarks`/`packetMarkMask` 对齐并显式接收 `enableTProxy`：Android 使用 `input|output|reset`（enableTProxy 时并入 `tproxy`）掩码，非 Android 使用 output 专用掩码与全掩码；auto_redirect 阻断分支按 `cfg.tunAddr6.IsValid()` 传入 `enableTProxy`（与上游 `enableIPv6 = len(Inet6Address) > 0` 一致，覆盖双栈 TUN + 仅 IPv4 `dns_address` 场景）。仅当存在可用 IPv4 DNS（`dns4`）时才在 IPv6 NAT 失败后回退到阻断，避免 IPv6-only TUN 被断 DNS；`ip6tables` 缺失或存在多个 tun hijack inbound、使用包名/MAC/接口过滤时会打 Warn 日志（这些过滤不会体现在 owner 豁免规则中）。
   - 兼容性说明：`--uid-owner 0 RETURN` 会放行所有 root 进程（含 netd 等系统组件）的 53 端口流量；这是为无 `route.default_mark` 配置时避免 sing-box 自流量回环的兜底，配置了 `default_mark` 时优先依赖 mark 豁免。
-  - 程序通过 `runIptablesContext`（基于 `exec.CommandContext`）调用外部 `iptables`/`ip6tables`：单次调用带 **15 秒超时**（`iptablesCommandTimeout`）及 **1 秒 `WaitDelay`**（防止包装脚本留下子进程占用输出管道导致无限挂起）。安装阶段整体受 **`iptablesSetupBudget = 8s`** 约束（随请求 `ctx` 取消），清理阶段受 **`iptablesCleanupBudget = 5s`** 约束（`cleanup()` 内三条链共享同一 deadline）；`ndc` 刷新 DNS 缓存带 2 秒超时；删除链有界重试最多 `32` 轮（`maxChainDeletePasses`）。Android 侧 `stopInternal` 等 `SIGTERM` 9 秒（覆盖 5s iptables + 1s gRPC + 2s ndc 及余量后再 SIGKILL），`onDestroy` 在独立线程中最多等 15 秒（避免主线程 ANR），异常超时仍由残 cleanup/看门狗兜底。
+  - 规则安装优先调用同目录的 `iptables-restore --noflush -w 2` / `ip6tables-restore --noflush -w 2` 以单次原子事务提交整条链（大幅降低多排除应用时的 fork 耗时与超时风险）；若 `*-restore` 不可用或被 ROM 拒绝，自动回退逐条 `iptables` 调用。外部命令单次带 **15 秒超时**（`iptablesCommandTimeout`）及 **1 秒 `WaitDelay`**（防止包装脚本留下子进程占用输出管道导致无限挂起）。安装阶段整体受 **`iptablesSetupBudget = 8s`** 约束（随请求 `ctx` 取消），清理阶段受 **`iptablesCleanupBudget = 5s`** 约束（`cleanup()` 内三条链共享同一 deadline）；`ndc` 刷新 DNS 缓存带 2 秒超时；删除链有界重试最多 `32` 轮（`maxChainDeletePasses`）。Android 侧 `stopInternal` 等 `SIGTERM` 9 秒（覆盖 5s iptables + 1s gRPC + 2s ndc 及余量后再 SIGKILL），`onDestroy` 在独立线程中最多等 15 秒（避免主线程 ANR），异常超时仍由残留 cleanup/看门狗兜底。
 - **残留记录与清理文件**：
   - 安装的路由规则会写入 `<base-dir>/root-tun-dns.rules`（每行格式：`inet|inet6 <priority> <table> <dst_prefix>`，先以 `O_NOFOLLOW` + regular file 校验写 `.tmp` 再原子 `rename`；写/重命名失败会打 Warn）。
   - Android 端启动前如果检测到 `root-tun-dns.rules`、`root-tun-dns.rules.tmp`、`root-tun.state`、`root-tun.pid`、`command.sock`、`root-stderr.log` 或旧状态文件残留，会执行 `runResidualCleanupShell()` 清理上次异常崩溃留下的路由/规则（链内跳转删除上限为 32 轮，与 Go 侧一致）；`root-tun.lock` 有意保留下次复用。
@@ -88,8 +90,8 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
 
 仅在 **`runtime.GOOS == "android"` 且 `--uid >= 0`** 时启用：
 
-- 每 5 秒扫一次 `/proc/<pid>` 的 `Stat_t.Uid`，检查是否还有该 UID 的存活进程。
-- 连续 **3 次**（约 15 秒）都查不到该 UID 的任何进程时，认为 App 已被强制停止或卸载，主动触发 `ServiceStop()` 清理退出，避免 root TUN 在后台变成“孤儿进程”永久接管网络。
+- 每 10 秒巡检一次 App 存活状态：优先缓存上次命中的 PID 做单次 `syscall.Stat("/proc/<pid>")`（0 堆分配），仅在首次或缓存 PID 退出时用无排序 `Readdirnames(-1)` 回退扫描 `/proc`。
+- 连续 **3 次**（约 30 秒）都查不到该 UID 的任何进程时，认为 App 已被强制停止或卸载，主动触发 `ServiceStop()` 清理退出，避免 root TUN 在后台变成“孤儿进程”永久接管网络。
 - 如果 `/proc` 目录读取失败，视为“进程仍存在”，不会误杀守护进程。
 
 ## 6. 不支持/受限的能力
