@@ -464,18 +464,13 @@ func Run(opts Options) error {
 	// Single reload worker coalesces burst SIGHUP signals (1 in-flight + at most 1 queued)
 	// without spawning unbounded goroutines or blocking SIGTERM/ServiceStop.
 	reloadWorkChan := make(chan struct{}, 1)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-reloadWorkChan:
-				if reloadErr := handler.ServiceReload(ctx); reloadErr != nil {
-					log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
-				}
-			}
+	go runReloadWorker(ctx, reloadWorkChan, func(reloadCtx context.Context) error {
+		if reloadErr := handler.ServiceReload(reloadCtx); reloadErr != nil {
+			log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
+			return reloadErr
 		}
-	}()
+		return nil
+	})
 
 	cleanup := func() {
 		handler.stopping.Store(true)
@@ -538,6 +533,20 @@ func Run(opts Options) error {
 			}
 		case <-pauseNotify:
 			applyPendingPause()
+		}
+	}
+}
+
+func runReloadWorker(ctx context.Context, queue <-chan struct{}, reloadFn func(context.Context) error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-queue:
+			if ctx.Err() != nil {
+				return
+			}
+			_ = reloadFn(ctx)
 		}
 	}
 }

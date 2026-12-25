@@ -601,3 +601,97 @@ func TestWatchdogBacksOffDuringDozeAndResumesOnWake(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, checks.Load(), int32(3))
 }
+
+func TestRunReloadWorkerCoalescesBurstSignals(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	queue := make(chan struct{}, 1)
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondDone := make(chan struct{})
+	var runs atomic.Int32
+
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		runReloadWorker(ctx, queue, func(context.Context) error {
+			n := runs.Add(1)
+			if n == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			} else if n == 2 {
+				close(secondDone)
+			}
+			return nil
+		})
+	}()
+
+	enqueue := func() {
+		select {
+		case queue <- struct{}{}:
+		default:
+		}
+	}
+	enqueue()
+	<-firstEntered
+
+	// Burst 5 more signals while the first reload is still running; they must coalesce into 1 queued run.
+	for range 5 {
+		enqueue()
+	}
+	close(releaseFirst)
+
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("coalesced reload did not execute")
+	}
+	time.Sleep(30 * time.Millisecond)
+	require.Equal(t, int32(2), runs.Load(), "burst SIGHUP signals must coalesce to 1 in-flight + 1 queued")
+
+	cancel()
+	select {
+	case <-workerDone:
+	case <-time.After(time.Second):
+		t.Fatal("reload worker did not exit on context cancellation")
+	}
+}
+
+func TestDevicePauseAndWakeDeduplicateRedundantCalls(t *testing.T) {
+	dir := t.TempDir()
+	ctx := filemanager.WithDefault(context.Background(), dir, dir, -1, -1)
+	ctx = include.Context(ctx)
+	goodCfg := `{"log":{"level":"error"},"outbounds":[{"type":"direct","tag":"direct"}]}`
+
+	handler := &naraboxRootHandler{ctx: ctx}
+	started := daemon.NewStartedService(daemon.ServiceOptions{
+		Context: ctx,
+		Handler: handler,
+	})
+	t.Cleanup(func() {
+		_ = started.CloseService()
+		started.Close()
+	})
+	handler.startedService = started
+	require.NoError(t, started.StartOrReloadService(ctx, goodCfg, nil))
+
+	handler.DevicePause()
+	require.True(t, handler.desiredPaused.Load())
+	require.True(t, started.Instance().PauseManager().IsDevicePaused())
+
+	// Second pause is a no-op because desiredPaused.Swap(true) is already true.
+	handler.DevicePause()
+	require.True(t, handler.desiredPaused.Load())
+	require.True(t, started.Instance().PauseManager().IsDevicePaused())
+
+	handler.DeviceWake()
+	require.False(t, handler.desiredPaused.Load())
+	require.False(t, started.Instance().PauseManager().IsDevicePaused())
+
+	// Second wake is also a safe no-op.
+	handler.DeviceWake()
+	require.False(t, handler.desiredPaused.Load())
+	require.False(t, started.Instance().PauseManager().IsDevicePaused())
+}
