@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package naraboxroot
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/ranges"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -304,7 +305,7 @@ func deleteChainFullyContext(ctx context.Context, bin, table, hook, chain string
 	if bin == "" {
 		return
 	}
-	for i := 0; i < maxChainDeletePasses; i++ {
+	for range maxChainDeletePasses {
 		if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-D", hook, "-j", chain); err != nil {
 			break
 		}
@@ -438,10 +439,6 @@ func resolveBinary(preferred, fallbackName string) string {
 		return p
 	}
 	return ""
-}
-
-func runIptables(bin string, args ...string) error {
-	return runIptablesContext(context.Background(), iptablesCommandTimeout, bin, args...)
 }
 
 // runIptablesContext bounds external iptables execution with a deadline so a hung

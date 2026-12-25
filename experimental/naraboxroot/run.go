@@ -1,0 +1,427 @@
+//go:build linux
+
+package naraboxroot
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/daemon"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service/filemanager"
+
+	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
+)
+
+const (
+	naraboxDnsOutChain      = "narabox-dns-out"
+	naraboxDnsV6BlockChain  = "narabox-dns-v6blk"
+	defaultRootTunMark      = uint32(0x04000000)
+	androidReservedMarkMask = uint32(0xE31FFFFF)
+	maxChainDeletePasses    = 32
+	iptablesCommandTimeout  = 15 * time.Second
+)
+
+// Options configures a narabox-root daemon instance.
+type Options struct {
+	ConfigFile  string
+	BaseDir     string
+	WorkingDir  string
+	TempDir     string
+	UID         int
+	GID         int
+	LogMaxLines int
+	PIDFile     string
+}
+
+// RunArgs parses CLI-style arguments (as invoked by the Android launcher or CLI) and runs the daemon.
+func RunArgs(args []string) error {
+	if len(args) > 0 && args[0] == "version" {
+		_, _ = fmt.Fprintln(os.Stdout, "sing-box version", C.Version)
+		return nil
+	}
+	if len(args) > 0 && args[0] == "narabox-root" {
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet("narabox-root", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var (
+		opts       Options
+		altConfig  string
+		altConfig2 string
+	)
+	fs.StringVar(&opts.ConfigFile, "config-file", "", "path to compiled sing-box JSON configuration")
+	fs.StringVar(&altConfig, "config", "", "fallback config path")
+	fs.StringVar(&altConfig2, "c", "", "fallback config path")
+	fs.StringVar(&opts.BaseDir, "base-dir", "", "base directory for command.sock")
+	fs.StringVar(&opts.WorkingDir, "working-dir", "", "working directory for cache and rule-sets")
+	fs.StringVar(&opts.TempDir, "temp-dir", "", "temporary directory")
+	fs.IntVar(&opts.UID, "uid", -1, "target Android app UID for socket and cache ownership")
+	fs.IntVar(&opts.GID, "gid", -1, "target Android app GID for socket and cache ownership")
+	fs.IntVar(&opts.LogMaxLines, "log-max-lines", 3000, "maximum retained log lines")
+	fs.StringVar(&opts.PIDFile, "pid-file", "", "optional PID file path")
+	if err := fs.Parse(args); err != nil {
+		return E.Cause(err, "parse narabox-root flags")
+	}
+	if opts.ConfigFile == "" {
+		if altConfig != "" {
+			opts.ConfigFile = altConfig
+		} else if altConfig2 != "" {
+			opts.ConfigFile = altConfig2
+		}
+	}
+	return Run(opts)
+}
+
+// acquireInstanceLock takes an exclusive advisory lock in baseDir so a second narabox-root
+// instance cannot unlink the live socket, overwrite the PID file, or fight over shared
+// narabox-* iptables chains. The kernel releases the lock automatically on process exit.
+func acquireInstanceLock(baseDir string) (*os.File, error) {
+	lockPath := filepath.Join(baseDir, "root-tun.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, E.Cause(err, "open instance lock file")
+	}
+	info, statErr := lockFile.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
+		_ = lockFile.Close()
+		if statErr != nil {
+			return nil, E.Cause(statErr, "stat instance lock file")
+		}
+		return nil, E.New("instance lock file is not a regular file")
+	}
+	if err = unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		return nil, E.Cause(err, "another narabox-root instance is already running")
+	}
+	_ = lockFile.Truncate(0)
+	_, _ = lockFile.WriteString(strconv.Itoa(os.Getpid()))
+	return lockFile, nil
+}
+
+// writePIDFile writes pid without following symlinks (baseDir may be app-controlled).
+func writePIDFile(path string, pid int) error {
+	return writeRegularFileNoFollow(path, []byte(strconv.Itoa(pid)), 0o644)
+}
+
+// Run starts and runs the narabox-root daemon until stopped by signal, gRPC ServiceStop, or watchdog.
+func Run(opts Options) error {
+	if opts.ConfigFile == "" {
+		return E.New("--config-file is required")
+	}
+	// Resolve all user-provided paths to absolute paths before chdir into working dir.
+	configPath, err := filepath.Abs(opts.ConfigFile)
+	if err != nil {
+		return E.Cause(err, "resolve config path")
+	}
+	if opts.BaseDir == "" {
+		return E.New("--base-dir is required")
+	}
+	if opts.WorkingDir == "" {
+		return E.New("--working-dir is required")
+	}
+	absBaseDir, err := filepath.Abs(opts.BaseDir)
+	if err != nil {
+		return E.Cause(err, "resolve base dir")
+	}
+	absWorkingDir, err := filepath.Abs(opts.WorkingDir)
+	if err != nil {
+		return E.Cause(err, "resolve working dir")
+	}
+	tempDir := opts.TempDir
+	if tempDir == "" {
+		tempDir = os.TempDir()
+	}
+	absTempDir, err := filepath.Abs(tempDir)
+	if err != nil {
+		return E.Cause(err, "resolve temp dir")
+	}
+	tempDir = absTempDir
+	pidFilePath := opts.PIDFile
+	if pidFilePath != "" {
+		absPIDFile, pidAbsErr := filepath.Abs(pidFilePath)
+		if pidAbsErr != nil {
+			return E.Cause(pidAbsErr, "resolve pid file path")
+		}
+		pidFilePath = absPIDFile
+	}
+	logMaxLines := opts.LogMaxLines
+	if logMaxLines <= 0 {
+		logMaxLines = 3000
+	}
+
+	// Register signals before any side effects so SIGTERM/SIGINT during startup cancels the
+	// startup context and still runs failCleanup instead of the default immediate exit.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigChan := make(chan os.Signal, 4)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	sigDone := make(chan struct{})
+	defer func() {
+		close(sigDone)
+		signal.Stop(sigChan)
+	}()
+	termChan := make(chan struct{}, 1)
+	hupChan := make(chan struct{}, 1)
+	var handlerPtr atomic.Pointer[naraboxRootHandler]
+	var startupDone atomic.Bool
+	go func() {
+		for {
+			select {
+			case sig := <-sigChan:
+				switch sig {
+				case syscall.SIGINT, syscall.SIGTERM:
+					select {
+					case termChan <- struct{}{}:
+					default:
+					}
+					cancel()
+					if h := handlerPtr.Load(); h != nil {
+						h.stopping.Store(true)
+						h.cancel()
+					}
+				case syscall.SIGHUP:
+					if !startupDone.Load() {
+						log.StdLogger().Warn("SIGHUP during startup ignored")
+						continue
+					}
+					select {
+					case hupChan <- struct{}{}:
+					default:
+					}
+				}
+			case <-sigDone:
+				return
+			}
+		}
+	}()
+
+	if err := os.MkdirAll(absBaseDir, 0o755); err != nil {
+		return E.Cause(err, "create base dir")
+	}
+	if err := os.MkdirAll(absWorkingDir, 0o755); err != nil {
+		return E.Cause(err, "create working dir")
+	}
+	lockFile, err := acquireInstanceLock(absBaseDir)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return E.Cause(ctxErr, "startup interrupted")
+	}
+	if err := os.Chdir(absWorkingDir); err != nil {
+		return E.Cause(err, "chdir working dir")
+	}
+
+	ctx = filemanager.WithDefault(ctx, absWorkingDir, tempDir, opts.UID, opts.GID)
+	// Match libbox/boxdd: let daemon's deprecated.ContextWithCollector report warnings
+	// to the UI instead of fatally terminating the daemon via stderrManager.
+	// Do NOT register adapter.PlatformInterface so protocol/tun uses native Linux/Android TUN + auto_route/auto_redirect.
+	ctx = include.Context(ctx)
+
+	handler := &naraboxRootHandler{
+		configPath: configPath,
+		appUID:     opts.UID,
+		ctx:        ctx,
+		cancel:     cancel,
+		stopChan:   make(chan struct{}),
+		dnsHijack: rootDnsHijack{
+			rulesFile: filepath.Join(absBaseDir, "root-tun-dns.rules"),
+		},
+	}
+	handlerPtr.Store(handler)
+	startedService := daemon.NewStartedService(daemon.ServiceOptions{
+		Context:     ctx,
+		Handler:     handler,
+		LogMaxLines: logMaxLines,
+	})
+	handler.startedService = startedService
+	managedService := daemon.NewManagedService(daemon.ManagedServiceOptions{
+		Handler: handler,
+	})
+
+	cleanupPIDFile := func() {
+		if pidFilePath != "" {
+			_ = os.Remove(pidFilePath)
+		}
+	}
+	failCleanup := func() {
+		handler.stopping.Store(true)
+		handler.cancel()
+		handler.cleanupDnsHijack()
+		handler.closeServices()
+		startedService.Close()
+		flushAndroidDnsCache()
+		cleanupPIDFile()
+		if opts.UID >= 0 || opts.GID >= 0 {
+			chownRecursive(absWorkingDir, opts.UID, opts.GID)
+		}
+	}
+
+	if pidFilePath != "" {
+		if pidErr := writePIDFile(pidFilePath, os.Getpid()); pidErr != nil {
+			log.StdLogger().Warn("write pid file failed: ", pidErr)
+		}
+	}
+
+	startupInterrupted := func() error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return nil
+	}
+
+	configBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		failCleanup()
+		return E.Cause(err, "read config")
+	}
+	if ctxErr := startupInterrupted(); ctxErr != nil {
+		failCleanup()
+		return E.Cause(ctxErr, "startup interrupted")
+	}
+	if err := startedService.StartOrReloadService(ctx, string(configBytes), nil); err != nil {
+		failCleanup()
+		return E.Cause(err, "start root tun service")
+	}
+	handler.lastGoodConfig = append([]byte(nil), configBytes...)
+	if ctxErr := startupInterrupted(); ctxErr != nil {
+		failCleanup()
+		return E.Cause(ctxErr, "startup interrupted")
+	}
+	if err := handler.setupDnsHijack(ctx, configBytes); err != nil {
+		failCleanup()
+		return E.Cause(err, "setup root dns hijack")
+	}
+	if ctxErr := startupInterrupted(); ctxErr != nil {
+		failCleanup()
+		return E.Cause(ctxErr, "startup interrupted")
+	}
+
+	sockPath := filepath.Join(absBaseDir, "command.sock")
+	_ = os.Remove(sockPath)
+	oldUmask := unix.Umask(0o077)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{
+		Name: sockPath,
+		Net:  "unix",
+	})
+	unix.Umask(oldUmask)
+	if err != nil {
+		failCleanup()
+		return E.Cause(err, "listen command socket")
+	}
+	if opts.UID >= 0 || opts.GID >= 0 {
+		if chownErr := os.Chown(sockPath, opts.UID, opts.GID); chownErr != nil {
+			_ = listener.Close()
+			_ = os.Remove(sockPath)
+			failCleanup()
+			return E.Cause(chownErr, "chown command socket")
+		}
+	}
+	if err := os.Chmod(sockPath, 0o660); err != nil {
+		_ = listener.Close()
+		_ = os.Remove(sockPath)
+		failCleanup()
+		return E.Cause(err, "chmod command socket")
+	}
+	if ctxErr := startupInterrupted(); ctxErr != nil {
+		_ = listener.Close()
+		_ = os.Remove(sockPath)
+		failCleanup()
+		return E.Cause(ctxErr, "startup interrupted")
+	}
+
+	grpcServer := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(daemon.UnaryLocaleInterceptor),
+		grpc.ChainStreamInterceptor(daemon.StreamLocaleInterceptor),
+	)
+	daemon.RegisterStartedServiceServer(grpcServer, startedService)
+	daemon.RegisterManagedServiceServer(grpcServer, managedService)
+	healthServer := health.NewServer()
+	healthServer.SetServingStatus(daemon.StartedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+	healthServer.SetServingStatus(daemon.ManagedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+	grpc_health_v1.RegisterHealthServer(grpcServer, healthServer)
+
+	go func() {
+		_ = grpcServer.Serve(listener)
+	}()
+
+	// Watchdog: if the owning Android app has no remaining processes (force-stop, uninstall,
+	// SIGKILL of app process), stop cleanly so TUN/iptables rules do not outlive the app forever.
+	if runtime.GOOS == "android" && opts.UID >= 0 {
+		go runAppUIDWatchdog(ctx, opts.UID, func() {
+			_ = handler.ServiceStop()
+		})
+	}
+
+	cleanup := func() {
+		handler.stopping.Store(true)
+		// Cancel before waiting for reloadMu so an in-flight reload aborts promptly.
+		handler.cancel()
+		handler.reloadMu.Lock()
+		handler.cleanupDnsHijack()
+		handler.closeServices()
+		startedService.Close()
+		handler.reloadMu.Unlock()
+
+		stopped := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(time.Second):
+			grpcServer.Stop()
+		}
+		common.Close(listener)
+		flushAndroidDnsCache()
+		_ = os.Remove(sockPath)
+		cleanupPIDFile()
+		if opts.UID >= 0 || opts.GID >= 0 {
+			chownRecursive(absWorkingDir, opts.UID, opts.GID)
+		}
+	}
+
+	startupDone.Store(true)
+	for {
+		select {
+		case <-handler.stopChan:
+			cleanup()
+			return nil
+		case <-termChan:
+			cleanup()
+			return nil
+		case <-ctx.Done():
+			cleanup()
+			return nil
+		case <-hupChan:
+			// Run reload off the signal loop so SIGTERM/SIGINT and ServiceStop stay responsive;
+			// ServiceReload serializes concurrent reloads with reloadMu.
+			go func() {
+				if reloadErr := handler.ServiceReload(ctx); reloadErr != nil {
+					log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
+				}
+			}()
+		}
+	}
+}

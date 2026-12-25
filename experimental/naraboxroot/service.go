@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package naraboxroot
 
 import (
 	"context"
@@ -15,6 +15,7 @@ import (
 
 type naraboxRootHandler struct {
 	configPath     string
+	appUID         int
 	ctx            context.Context
 	cancel         context.CancelFunc
 	startedService *daemon.StartedService
@@ -31,7 +32,7 @@ func (h *naraboxRootHandler) setupDnsHijack(ctx context.Context, configBytes []b
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
 	h.dnsHijack.attempted = true
-	return h.dnsHijack.setup(ctx, configBytes, naraboxUID)
+	return h.dnsHijack.setup(ctx, configBytes, h.appUID)
 }
 
 func (h *naraboxRootHandler) cleanupDnsHijack() {

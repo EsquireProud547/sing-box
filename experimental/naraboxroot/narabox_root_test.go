@@ -1,19 +1,22 @@
 //go:build linux
 
-package main
+package naraboxroot
 
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/ranges"
 
 	"github.com/stretchr/testify/require"
@@ -179,12 +182,40 @@ func TestParseRootDnsConfigStrictDNSAddressAndAutoRoute(t *testing.T) {
 		}]
 	}`), true)
 	require.NoError(t, err)
-	// Effective included UIDs are {3000, 5000..5005}; excluded ranges must exclude them.
 	for _, ex := range uidCfg.excludedUIDRanges {
 		require.False(t, rangeContains(ex, 3000), "included uid 3000 must not be in excluded ranges")
 		require.False(t, rangeContains(ex, 5002), "included uid range 5000:5005 must not be in excluded ranges")
 	}
 	require.True(t, rangesContainAny(uidCfg.excludedUIDRanges, 1000), "excluded uid 1000 must be in excluded ranges")
+}
+
+func TestParseUIDListAndRangesInvalidAndHex(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := parseUIDListAndRanges(badoption.Listable[uint32]{1000}, badoption.Listable[string]{"0x10:0x20", "100:100"})
+	require.NoError(t, err)
+	require.Equal(t, []ranges.Range[uint32]{
+		ranges.NewSingle[uint32](1000),
+		ranges.New[uint32](0x10, 0x20),
+		ranges.New[uint32](100, 100),
+	}, parsed)
+
+	for _, bad := range []string{"200:100", ":100", "100:", "100", "abc:200", "100:xyz"} {
+		_, err = parseUIDListAndRanges(nil, badoption.Listable[string]{bad})
+		require.Error(t, err, "expected invalid uid range %q to fail", bad)
+	}
+}
+
+func TestParseOptionalMarkEdgeCases(t *testing.T) {
+	t.Parallel()
+	const fallback = uint32(0x04000000)
+	require.Equal(t, fallback, parseOptionalMark(nil, fallback))
+	require.Equal(t, fallback, parseOptionalMark([]byte(`null`), fallback))
+	require.Equal(t, fallback, parseOptionalMark([]byte(`0`), fallback))
+	require.Equal(t, fallback, parseOptionalMark([]byte(`"0"`), fallback))
+	require.Equal(t, fallback, parseOptionalMark([]byte(`"not-a-num"`), fallback))
+	require.Equal(t, uint32(0x1234), parseOptionalMark([]byte(`4660`), fallback))
+	require.Equal(t, uint32(0x1234), parseOptionalMark([]byte(`" 0x1234 "`), fallback))
 }
 
 func rangeContains(r ranges.Range[uint32], v uint32) bool {
@@ -255,6 +286,35 @@ func (r *fakeNetlinkRecorder) install(t *testing.T) {
 	}
 }
 
+func TestFindTunLinkFallbackByIPAddress(t *testing.T) {
+	oldList, oldAddrList := netlinkLinkList, netlinkAddrList
+	t.Cleanup(func() {
+		netlinkLinkList, netlinkAddrList = oldList, oldAddrList
+	})
+	eth0 := &fakeLink{attrs: netlink.LinkAttrs{Index: 2, Name: "eth0"}}
+	tunAuto := &fakeLink{attrs: netlink.LinkAttrs{Index: 99, Name: "tun42"}}
+	netlinkLinkList = func() ([]netlink.Link, error) {
+		return []netlink.Link{eth0, tunAuto}, nil
+	}
+	netlinkAddrList = func(link netlink.Link, family int) ([]netlink.Addr, error) {
+		if link.Attrs().Index == 99 {
+			return []netlink.Addr{
+				{IPNet: &net.IPNet{IP: net.ParseIP("172.19.0.1"), Mask: net.CIDRMask(30, 32)}},
+			}, nil
+		}
+		return []netlink.Addr{
+			{IPNet: &net.IPNet{IP: net.ParseIP("192.168.1.2"), Mask: net.CIDRMask(24, 32)}},
+		}, nil
+	}
+
+	link, err := findTunLink("", netip.MustParseAddr("172.19.0.1"), netip.Addr{})
+	require.NoError(t, err)
+	require.Equal(t, "tun42", link.Attrs().Name)
+
+	_, err = findTunLink("", netip.MustParseAddr("10.0.0.1"), netip.Addr{})
+	require.Error(t, err)
+}
+
 func writeFakeBinary(t *testing.T, dir, name string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -323,7 +383,6 @@ func TestRootDnsHijackSetupAndCleanupExactTracking(t *testing.T) {
 	require.False(t, h.v4Active)
 	require.Empty(t, h.addedRules)
 	require.Empty(t, h.addedRoutes)
-	// Exact only: one rule and one route deleted, matching the exact objects we added.
 	require.Len(t, rec.deletedRules, 1)
 	require.Len(t, rec.deletedRoute, 1)
 	require.Equal(t, netip.MustParsePrefix("172.19.0.2/32"), rec.deletedRules[0].Dst)
@@ -337,6 +396,57 @@ func TestRootDnsHijackSetupAndCleanupExactTracking(t *testing.T) {
 	require.Len(t, rec.deletedRoute, 1)
 }
 
+func TestRootDnsHijackIPv6NatFallbackToBlockAndSkipOnIPv6Only(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ndc")
+	// Fake ip6tables fails nat table (-t nat) but allows filter table (-t filter).
+	ip6Script := filepath.Join(dir, "ip6tables")
+	require.NoError(t, os.WriteFile(ip6Script, []byte(`#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "nat" ]; then exit 1; fi
+  if [ "$a" = "-D" ]; then exit 1; fi
+done
+exit 0
+`), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Dual-stack TUN: IPv6 NAT fails -> falls back to IPv6 block because dns4 exists.
+	h := rootDnsHijack{rulesFile: filepath.Join(dir, "dual.rules")}
+	dualCfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	require.NoError(t, h.setup(context.Background(), dualCfg, 10000))
+	require.True(t, h.v4Active)
+	require.False(t, h.v6NatActive)
+	require.True(t, h.v6BlockActive)
+	h.cleanup()
+
+	// IPv6-only TUN: IPv6 NAT fails -> must NOT block IPv6 DNS because there is no IPv4 fallback.
+	hV6Only := rootDnsHijack{rulesFile: filepath.Join(dir, "v6only.rules")}
+	v6OnlyCfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"address": ["fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	require.NoError(t, hV6Only.setup(context.Background(), v6OnlyCfg, 10000))
+	require.False(t, hV6Only.v4Active)
+	require.False(t, hV6Only.v6NatActive)
+	require.False(t, hV6Only.v6BlockActive)
+	hV6Only.cleanup()
+}
+
 func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 	rec := &fakeNetlinkRecorder{}
 	rec.install(t)
@@ -348,7 +458,6 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	h := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns.rules")}
-	// IPv4-only TUN with explicit Android default marks.
 	cfg := []byte(`{
 		"inbounds": [{
 			"type": "tun",
@@ -363,7 +472,6 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 	ip6Log, err := os.ReadFile(filepath.Join(dir, "ip6tables.log"))
 	require.NoError(t, err)
 	require.True(t, h.v6BlockActive)
-	// Must exempt inputMark (0x400000), not only outputMark.
 	require.Contains(t, string(ip6Log), "narabox-dns-v6blk -m mark --mark 0x400000/")
 	require.Contains(t, string(ip6Log), "narabox-dns-v6blk ! -o lo -p udp --dport 53 -j REJECT")
 	require.Contains(t, string(ip6Log), "narabox-dns-v6blk ! -o lo -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
@@ -374,7 +482,6 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 		autoRedirectOutputMark: 0x200000,
 		autoRedirectResetMark:  0x600000,
 	}
-	// enableTProxy=true (full TUN with IPv6 family): tproxy free bit is included.
 	exemptions, tproxy := autoRedirectIPv6BlockMarksForOS(cfgDefault, true, true)
 	require.Equal(t, uint32(0x800000), tproxy)
 	require.Equal(t, []markExemption{
@@ -383,7 +490,6 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 		{value: 0x600000, mask: 0xe00000},
 		{value: 0x800000, mask: 0xe00000},
 	}, exemptions)
-	// enableTProxy=false (IPv4-only TUN block branch): sing-tun never sets tproxy marks.
 	exemptionsNoTproxy, tproxyNo := autoRedirectIPv6BlockMarksForOS(cfgDefault, true, false)
 	require.Zero(t, tproxyNo)
 	require.Equal(t, []markExemption{
@@ -407,13 +513,11 @@ func TestAutoRedirectIPv6BlockMarksNonAndroidMatchesPacketMarkMask(t *testing.T)
 	require.Contains(t, exemptions, markExemption{value: cfg.autoRedirectOutputMark, mask: expectedOutputMask})
 	require.Contains(t, exemptions, markExemption{value: cfg.autoRedirectResetMark, mask: ^uint32(0)})
 	require.Contains(t, exemptions, markExemption{value: tproxyMark, mask: ^uint32(0)})
-	// Output-mark exemption mask must still match packets carrying the output mark alone.
 	require.Equal(t, cfg.autoRedirectOutputMark, cfg.autoRedirectOutputMark&expectedOutputMask)
 }
 
 func TestAutoRedirectOutputMarkMaskSharedBits(t *testing.T) {
 	t.Parallel()
-	// sing-tun defaults: input 0x2023, output 0x2024, reset 0x2025.
 	mask := autoRedirectOutputMarkMask(0x2023, 0x2024, 0x2025)
 	require.Equal(t, uint32(0x2025), mask)
 	require.Equal(t, uint32(0x2024), uint32(0x2024)&mask)
@@ -469,6 +573,38 @@ func TestChownRecursiveSkipsSymlinkTargets(t *testing.T) {
 	require.ElementsMatch(t, []string{dir, sub, subFile}, changed)
 	require.NotContains(t, changed, link)
 	require.NotContains(t, changed, target)
+}
+
+func TestRunAppUIDWatchdogStopsAfterThreeConsecutiveMissesAndResetsOnSeen(t *testing.T) {
+	oldInterval, oldHasProc := watchdogInterval, hasProcessWithUID
+	t.Cleanup(func() {
+		watchdogInterval, hasProcessWithUID = oldInterval, oldHasProc
+	})
+	watchdogInterval = 5 * time.Millisecond
+
+	// Miss twice, then seen once (resets counter), then miss three times -> must trigger stop.
+	sequence := []bool{false, false, true, false, false, false}
+	var idx atomic.Int32
+	hasProcessWithUID = func(uid int) bool {
+		require.Equal(t, 10123, uid)
+		i := int(idx.Add(1)) - 1
+		if i < len(sequence) {
+			return sequence[i]
+		}
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	stopped := make(chan struct{})
+	go runAppUIDWatchdog(ctx, 10123, func() { close(stopped) })
+
+	select {
+	case <-stopped:
+		require.GreaterOrEqual(t, int(idx.Load()), 6, "watchdog must reset counter on seen and require 3 consecutive misses")
+	case <-ctx.Done():
+		require.Fail(t, "watchdog did not stop after 3 consecutive misses")
+	}
 }
 
 func TestNaraboxRootHandlerServiceStopAndReloadAfterStop(t *testing.T) {
@@ -542,6 +678,53 @@ func TestApplyConfigLockedPreCanceledPreservesActiveHijack(t *testing.T) {
 	require.Empty(t, rec.deletedRules)
 }
 
+func TestApplyConfigLockedCanceledDuringCleanupRestoresLastGoodHijack(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	writeFakeBinary(t, dir, "ndc")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	// Cancel the request ctx as soon as cleanupDnsHijack deletes the existing netlink rule.
+	origDel := netlinkRuleDel
+	netlinkRuleDel = func(rule *netlink.Rule) error {
+		reqCancel()
+		return origDel(rule)
+	}
+	t.Cleanup(func() { netlinkRuleDel = origDel })
+
+	lastGood := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"address": "172.19.0.1/30"
+		}]
+	}`)
+	existingRule := netlink.NewRule()
+	existingRule.Dst = netip.MustParsePrefix("172.19.0.2/32")
+	handler := &naraboxRootHandler{
+		appUID:         10000,
+		ctx:            context.Background(),
+		lastGoodConfig: lastGood,
+		dnsHijack: rootDnsHijack{
+			rulesFile:  filepath.Join(dir, "root-tun-dns.rules"),
+			attempted:  true,
+			v4Active:   true,
+			addedRules: []*netlink.Rule{existingRule},
+		},
+	}
+
+	err := handler.applyConfigLocked(reqCtx, []byte(`{}`))
+	require.Error(t, err)
+	require.True(t, handler.dnsHijack.v4Active, "dns hijack must be restored for running lastGoodConfig when canceled during cleanup")
+	require.Len(t, handler.dnsHijack.addedRules, 1)
+}
+
 func TestRootDnsHijackIPv6BlockLocalBypassAndDualStackTProxyMark(t *testing.T) {
 	rec := &fakeNetlinkRecorder{}
 	rec.install(t)
@@ -553,8 +736,6 @@ func TestRootDnsHijackIPv6BlockLocalBypassAndDualStackTProxyMark(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	h := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns.rules")}
-	// Dual-stack TUN with explicit IPv4-only dns_address: sing-tun enables IPv6 (and TPROXY on Android),
-	// while dns6 is invalid so narabox installs narabox-dns-v6blk.
 	cfg := []byte(`{
 		"inbounds": [{
 			"type": "tun",
@@ -571,7 +752,6 @@ func TestRootDnsHijackIPv6BlockLocalBypassAndDualStackTProxyMark(t *testing.T) {
 	logStr := string(ip6Log)
 	require.Contains(t, logStr, "narabox-dns-v6blk -d fe80::/10 -j RETURN")
 	require.Contains(t, logStr, "narabox-dns-v6blk -d ff00::/8 -j RETURN")
-	// On Linux (test host), enableTProxy=true allocates a non-zero tproxyMark exemption.
 	parsedCfg, err := parseRootDnsConfig(cfg)
 	require.NoError(t, err)
 	require.True(t, parsedCfg.tunAddr6.IsValid())
@@ -588,7 +768,6 @@ func TestRootDnsHijackIPv6TimeoutCleansUpIPv4(t *testing.T) {
 	dir := t.TempDir()
 	writeFakeBinary(t, dir, "iptables")
 	writeFakeBinary(t, dir, "ndc")
-	// Hanging ip6tables triggers iptablesSetupBudget timeout after IPv4 rules/routes are installed.
 	ip6Script := filepath.Join(dir, "ip6tables")
 	require.NoError(t, os.WriteFile(ip6Script, []byte("#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"-D\" ] || [ \"$a\" = \"-F\" ] || [ \"$a\" = \"-X\" ]; then exit 0; fi; done\nexec sleep 30\n"), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -614,4 +793,12 @@ func TestRootDnsHijackIPv6TimeoutCleansUpIPv4(t *testing.T) {
 	require.Empty(t, h.addedRoutes)
 	require.GreaterOrEqual(t, len(rec.deletedRules), 1)
 	require.GreaterOrEqual(t, len(rec.deletedRoute), 1)
+}
+
+func TestRunArgsValidationAndVersion(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, RunArgs([]string{"version"}))
+	require.Error(t, RunArgs([]string{"narabox-root"}))
+	require.Error(t, RunArgs([]string{"narabox-root", "--unknown-flag"}))
+	require.Error(t, RunArgs([]string{"narabox-root", "--config-file", "/tmp/x.json"}))
 }

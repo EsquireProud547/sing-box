@@ -10,7 +10,7 @@
   },
   "build": {
     "tags": [
-      "with_gvisor", "with_quic", "with_wireguard", "with_utls", "with_naive_outbound",
+      "with_quic", "with_wireguard", "with_utls", "with_naive_outbound",
       "with_clash_api", "with_usbip", "with_openvpn", "with_openconnect",
       "with_ikev2", "with_sstp", "badlinkname", "tfogo_checklinkname0", "with_tailscale",
       "ts_omit_logtail", "ts_omit_ssh", "ts_omit_drive", "ts_omit_taildrop",

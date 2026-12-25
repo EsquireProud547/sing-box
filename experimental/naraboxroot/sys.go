@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package naraboxroot
 
 import (
 	"context"
@@ -13,8 +13,13 @@ import (
 	"github.com/sagernet/sing-box/log"
 )
 
+var (
+	watchdogInterval  = 5 * time.Second
+	hasProcessWithUID = hasProcessWithUIDProc
+)
+
 func runAppUIDWatchdog(ctx context.Context, uid int, stop func()) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(watchdogInterval)
 	defer ticker.Stop()
 	missingChecks := 0
 	for {
@@ -36,7 +41,7 @@ func runAppUIDWatchdog(ctx context.Context, uid int, stop func()) {
 	}
 }
 
-func hasProcessWithUID(uid int) bool {
+func hasProcessWithUIDProc(uid int) bool {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		// If /proc cannot be read, do not kill the daemon spuriously.

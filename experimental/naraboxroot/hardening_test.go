@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package naraboxroot
 
 import (
 	"context"
@@ -29,7 +29,6 @@ func TestRunIptablesContextTimeoutKillsHungCommand(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "fake-iptables")
-	// exec replaces the shell so CommandContext kills the sleeping process directly.
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755))
 
 	start := time.Now()
@@ -44,7 +43,6 @@ func TestRunIptablesRejectsWrapperGrandchildPipeHang(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "fake-iptables-spawn")
-	// Non-exec child inherits stdout/stderr pipes; WaitDelay must bound pipe draining.
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nsleep 30 &\nexec sleep 30\n"), 0o755))
 
 	start := time.Now()
@@ -172,8 +170,6 @@ func TestDeleteChainFullyBoundedByCleanupBudget(t *testing.T) {
 
 func TestRouteOptionsFindProcessMatchesUpstreamBoolType(t *testing.T) {
 	t.Parallel()
-	// Upstream option.RouteOptions.FindProcess is bool (not *bool); narabox-root relies on
-	// platformInterface == nil rather than mutating upstream structs.
 	var explicitFalse option.RouteOptions
 	require.NoError(t, json.Unmarshal([]byte(`{"find_process":false}`), &explicitFalse))
 	var fp bool = explicitFalse.FindProcess
