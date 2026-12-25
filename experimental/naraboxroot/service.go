@@ -7,11 +7,16 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/daemon"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
 )
+
+// reloadTimeout bounds a single ServiceReload (including core restart and DNS hijack setup)
+// so a blocking client without a gRPC deadline cannot hang indefinitely.
+var reloadTimeout = 40 * time.Second
 
 type naraboxRootHandler struct {
 	configPath     string
@@ -107,6 +112,10 @@ func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent [
 // reportReloadFailure rolls back after a failed/canceled reload and returns an error that
 // distinguishes service rollback failure from a service rollback that lost DNS hijack.
 func (h *naraboxRootHandler) reportReloadFailure(cause error, reason, stage string) error {
+	if h.stopping.Load() {
+		h.cleanupDnsHijack()
+		return os.ErrClosed
+	}
 	// Roll back with the daemon lifetime context: the request ctx may already be canceled.
 	serviceErr, hijackErr := h.rollbackConfigLocked(reason)
 	flushAndroidDnsCache()
@@ -125,6 +134,9 @@ func (h *naraboxRootHandler) reportReloadFailure(cause error, reason, stage stri
 func (h *naraboxRootHandler) rollbackConfigLocked(reason string) (serviceErr error, hijackErr error) {
 	// Always clear any DNS hijack rules from the failed/canceled apply before rolling back or closing.
 	h.cleanupDnsHijack()
+	if h.stopping.Load() {
+		return os.ErrClosed, nil
+	}
 	if len(h.lastGoodConfig) == 0 {
 		h.closeServices()
 		return E.New("no working configuration recorded for rollback"), nil
@@ -152,7 +164,13 @@ func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
 	if err != nil {
 		return E.Cause(err, "read config for reload")
 	}
-	return h.applyConfigLocked(ctx, content)
+	reloadCtx := ctx
+	var cancel context.CancelFunc
+	if reloadTimeout > 0 {
+		reloadCtx, cancel = context.WithTimeout(ctx, reloadTimeout)
+		defer cancel()
+	}
+	return h.applyConfigLocked(reloadCtx, content)
 }
 
 func (h *naraboxRootHandler) SystemProxyStatus() (*daemon.SystemProxyStatus, error) {

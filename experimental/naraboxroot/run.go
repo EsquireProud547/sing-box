@@ -122,6 +122,39 @@ func writePIDFile(path string, pid int) error {
 	return writeRegularFileNoFollow(path, []byte(strconv.Itoa(pid)), 0o644)
 }
 
+// bindCommandSocket creates sockPath with mode 0660 atomically via umask and adjusts
+// ownership with Lchown so a symlink race in app-writable baseDir cannot chown/chmod
+// an arbitrary file outside baseDir.
+func bindCommandSocket(sockPath string, uid, gid int) (*net.UnixListener, error) {
+	_ = os.Remove(sockPath)
+	oldUmask := unix.Umask(0o117)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{
+		Name: sockPath,
+		Net:  "unix",
+	})
+	unix.Umask(oldUmask)
+	if err != nil {
+		return nil, E.Cause(err, "listen command socket")
+	}
+	info, statErr := os.Lstat(sockPath)
+	if statErr != nil || info.Mode()&os.ModeSocket == 0 {
+		_ = listener.Close()
+		_ = os.Remove(sockPath)
+		if statErr != nil {
+			return nil, E.Cause(statErr, "stat command socket")
+		}
+		return nil, E.New("command socket path is not a unix socket")
+	}
+	if uid >= 0 || gid >= 0 {
+		if chownErr := lchown(sockPath, uid, gid); chownErr != nil {
+			_ = listener.Close()
+			_ = os.Remove(sockPath)
+			return nil, E.Cause(chownErr, "chown command socket")
+		}
+	}
+	return listener, nil
+}
+
 // Run starts and runs the narabox-root daemon until stopped by signal, gRPC ServiceStop, or watchdog.
 func Run(opts Options) error {
 	if opts.ConfigFile == "" {
@@ -318,30 +351,10 @@ func Run(opts Options) error {
 	}
 
 	sockPath := filepath.Join(absBaseDir, "command.sock")
-	_ = os.Remove(sockPath)
-	oldUmask := unix.Umask(0o077)
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{
-		Name: sockPath,
-		Net:  "unix",
-	})
-	unix.Umask(oldUmask)
+	listener, err := bindCommandSocket(sockPath, opts.UID, opts.GID)
 	if err != nil {
 		failCleanup()
-		return E.Cause(err, "listen command socket")
-	}
-	if opts.UID >= 0 || opts.GID >= 0 {
-		if chownErr := os.Chown(sockPath, opts.UID, opts.GID); chownErr != nil {
-			_ = listener.Close()
-			_ = os.Remove(sockPath)
-			failCleanup()
-			return E.Cause(chownErr, "chown command socket")
-		}
-	}
-	if err := os.Chmod(sockPath, 0o660); err != nil {
-		_ = listener.Close()
-		_ = os.Remove(sockPath)
-		failCleanup()
-		return E.Cause(err, "chmod command socket")
+		return err
 	}
 	if ctxErr := startupInterrupted(); ctxErr != nil {
 		_ = listener.Close()
