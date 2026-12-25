@@ -2,6 +2,26 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-25 — 二次深度审计全量修复（生命周期、1.15 引用兼容、安全加固与 UI 并发）
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **Unix Socket 符号链接 TOCTOU 加固**（`run.go`）：抽出 `bindCommandSocket`，使用 `unix.Umask(0o117)` 原子创建 `0660` 权限的 `command.sock`，配合 `os.Lstat` 校验 `ModeSocket` 与 `lchown` 设属主，移除跟随符号链接的 `os.Chown`/`os.Chmod`。
+- **服务端重载超时与停止期跳过回滚**（`service.go`）：`ServiceReload` 附加默认 `40s` 服务端超时预算（`reloadTimeout`），避免无 gRPC deadline 的阻塞客户端无限挂起；`reportReloadFailure` 与 `rollbackConfigLocked` 在 `h.stopping.Load()` 为真时仅清理 DNS 劫持并返回 `os.ErrClosed`，不再在退服过程中尝试重启 `lastGoodConfig`。
+- **单测扩展至 30 例**（`hardening_test.go`）：新增 `TestBindCommandSocketCreates0660AndUsesLchown`、`TestRollbackConfigLockedSkipsRestartWhenStopping`、`TestServiceReloadEnforcesServerTimeout`。
+
+**Android 客户端（`clients/android`）**
+- **Root TUN 生命周期与前台契约修复**（`RootTunService.kt`）：新增 `startedBySelf` 区分“本实例启动”与“仅绑定/探活恢复”，避免未启动绑定实例解绑销毁（如 `ROOT_TUN -> VPN` 切换或关闭主界面）误触后台 `su` 残留清理或误杀已运行守护进程；`onStartCommand` 在 `Stopping`/`Started`/`Starting` 状态下同样调用 `notification.show(...)` 满足 Android 12+ 前台服务 5 秒契约，取消/告警清理路径包裹 `NonCancellable`。
+- **守护进程启动取消、重载超时与残留清理加固**（`RootDaemonController.kt`）：`start()` 早期取消或 `ticks == 0` 窗口通过 `fallbackPid` 兜底终止新进程；`reload()` 将 `TimeoutCancellationException` 转为显式 `Result.failure` 汇报 UI 且仅在未成功时恢复磁盘旧配置；`buildResidualCleanupScript` 增加 `set -f` 防通配符展开，并在 `includeSharedSingTun = true` 时补充清理自定义 `iproute2_table_index` 与 `sing-tun` `auto_redirect` 的 `pref 1` 策略路由规则。
+- **分应用卸载防锁死与旧 API 兼容**（`RootPackageResolver.kt`、`PerAppProxyScreen.kt`）：新增模式感知的 `resolveUidsForStart`（排除模式忽略已卸载包，包含模式仅当全部目标缺失时阻断），补 `pm list packages -U` 兼容回退并加锁保护缓存写入；`PerAppProxyScreen` 展示已卸载/不可用条目提示并支持一键清理。
+- **sing-box 1.15 `OutboundReference` 补齐与 `routing_mark` 深度清理**（`RuntimeTunInjector.kt`、`ProfileMerger.kt`）：`applyDialerOptions` 与 `applyRootBypassDirect` 兼容对象形式 `detour`/`outbound`；`stripRoutingMarks` 覆盖 `services`、`ntp`、`endpoints[].derp_dialer/wireguard_dialer`、`services[].control_dialer/tunnel_dialer` 与 `inbounds[].tls.acme` 并在最终写回 `inbounds` 后执行；`injectVpnHttpProxy` 规范化 `"[::1]"`；`ProfileMerger` 在保留对象形式分组引用、重映射 `endpoints`/`http_clients`/`services` `detour` 的同时防止已有分组退化为空 `outbounds`。
+- **VPN 低版本路由回归与代理更新修复**（`VPNService.kt`、`HTTPClient.kt`）：API < 33 仅在 `routeRange` 非空且全部非法时才回退默认路由（不再覆盖显式空路由排除）；`activeHttpProxy` 在 Android < 10 上同样记录；`HTTPClient` 重定向校验强制限制 `http`/`https` 并拒绝 `https -> http` 降级。
+- **UI 并发安全、防重入与引导补全**（`OverrideListScreen.kt`、`EditOverrideScreen.kt`、`ScriptOptionsSheet.kt`、`ServiceSettingsScreen.kt`、`ProfilesCard.kt`、`EditProfileScreen.kt`、`OverrideItem.kt`）：新增 `OverrideItem.copy()`，消除 IO 线程原地修改 Compose 状态与排序越界风险；`EditOverrideScreen` 保存加 `isSaving` 防双击、全量 `runCatching` 保护，调试预览在 VPN 模式下补齐 `ensureTunInbound = true`；`ScriptOptionsSheet` 用 `Mutex` 串行化开关写库；`ServiceSettingsScreen` 切回 VPN 模式时自动清理已开启的 Magisk 开机脚本；`ProfilesCard` 合并失败自动删除孤儿文件并提示基准配置规则；`EditProfileScreen` 为“通过代理更新”补充流量头解析说明；同步修正 `build_core.sh` / `README.md` 的 `otherLegacy minSdk 23` 注释。
+
+**本地验证结果**
+- Go：`gofmt` 通过、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 30 例全通过）、`go test -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译全通过。
+- 原生库：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 25 MB、`libbox-legacy.aar` 21 MB、`libboxcore.so` 5.8 KB，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 通过（57 项单测 0 失败）；`:app:assembleOtherRelease` 成功（见下方构建记录）。
+
 ## 2026-12-25 — 核心架构合并瘦身（APK 60MB → 33.8MB）、单测补全与规范对齐
 
 **包体积瘦身与架构统一（APK -40.9%、解压占用 -45.4%）**
@@ -135,6 +155,14 @@
 - 未向远端 push 任何分支/子模块。
 
 ## Release 构建记录
+
+### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765，二次审计全量修复版）
+
+- 命令：`cd clients/android && ./gradlew :app:assembleOtherRelease -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m" --max-workers=2`（BUILD SUCCESSFUL，6m04s；含 R8 `minifyOtherReleaseWithR8`、`convertShrunkResourcesToBinaryOtherRelease`、`optimizeOtherReleaseResources`、`lintVitalOtherRelease`）。
+- 产物目录：`clients/android/app/build/outputs/apk/other/release/`
+  - `NaraBox-1.15.0-beta.6-arm64-v8a.apk` — **35,449,007 bytes**（33.81 MiB），SHA-256 `393114fa8b9cc35534468def75e4240a40c43e330415999b64400a4d816b2524`
+  - `NaraBox-1.15.0-beta.6-universal.apk` — 同内容（仅 arm64 ABI），SHA-256 同上
+- 原生库：已随本次 Go 核心修复通过 `./clients/android/scripts/build_core.sh` 重新编译并校验 `narabox_run_root` 导出（NDK 30.0.16248370）。
 
 ### 2026-12-25 — `assembleOtherRelease`（1.15.0-beta.6 / versionCode 765，核心合并瘦身版）
 

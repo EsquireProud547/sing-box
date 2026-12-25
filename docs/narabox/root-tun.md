@@ -34,7 +34,7 @@ libboxcore.so narabox-root \
 守护进程在 `<base-dir>/command.sock` 监听 Unix Domain Socket：
 
 - 单实例保护：在 `<base-dir>/root-tun.lock` 上以 `O_NOFOLLOW` 打开并校验普通文件后持有 `flock(LOCK_EX|LOCK_NB)` 独占锁（进程退出自动释放，锁文件本身保留）。第二个实例启动会直接以 `another narabox-root instance is already running` 失败退出，不会 unlink 已运行实例的 socket、覆盖 PID 文件或争抢同名 iptables 链；PID 文件同样以 `O_NOFOLLOW` 写入，符号链接会报错并记 Warn。
-- 权限：`umask(0o077)` 创建，随后 `chown <uid>:<gid>`（`--uid`/`--gid` 任一传入即可，未传的一方保持原属主）并 `chmod 0660`，只允许 root 和 App 自己访问。
+- 权限：`umask(0o117)` 原子创建 `0660` socket，校验 `Lstat` 为 `ModeSocket` 后用 `Lchown <uid>:<gid>`（`--uid`/`--gid` 任一传入即可，未传的一方保持原属主），避免在 App 可写目录中跟随符号链接执行 `chown`/`chmod`。
 - 协议：gRPC，注册了两个上游服务外加标准健康检查：
   - `daemon.StartedService`：查询状态、连接列表、日志流等（与 libbox 客户端同一套接口；不包含重载/停止方法）。
   - `daemon.ManagedService`：`ReloadService` / `StopService` 等托管服务接口。
@@ -56,7 +56,7 @@ libboxcore.so narabox-root \
 
 **配置回滚机制（`applyConfigLocked`）**：
 
-1. 每次 reload 由 `reloadMu` 串行化，停止中（`stopping.Load()`）直接拒绝；入口先检查 `ctx.Err()` 再拆除当前 DNS 劫持（若拆完规则后发现请求已取消且非停止态，则恢复 `lastGoodConfig` 的 DNS 劫持）；核心启动后、DNS 劫持后也会检查请求 `ctx`，取消/超时（如 Android 45 秒超时）会先清理新规则再回滚，避免“内存已生效、磁盘被调用方恢复”的分叉。
+1. 每次 reload 由 `reloadMu` 串行化，停止中（`stopping.Load()`）直接拒绝，且 `ServiceReload` 服务端默认附加 `40s` 超时预算（防止无 deadline 的阻塞客户端无限挂起）；入口先检查 `ctx.Err()` 再拆除当前 DNS 劫持（若拆完规则后发现请求已取消且非停止态，则恢复 `lastGoodConfig` 的 DNS 劫持）；核心启动后、DNS 劫持后也会检查请求 `ctx`，取消/超时会先清理新规则再回滚（若此时守护进程已在停止态，则跳过重启旧配置直接清理返回 `os.ErrClosed`），避免“内存已生效、磁盘被调用方恢复”的分叉。
 2. 应用新配置前先清理当前 DNS 劫持规则，调用 `StartOrReloadService` 启动/重载核心，再按新配置重建 DNS 劫持；初始安装/重载安装分别受 `iptablesSetupBudget = 8s` 总预算约束，IPv6 阶段超时/取消时会调用 `cleanup()` 一并撤销已安装的 IPv4 规则/路由。
 3. 如果核心启动失败、DNS 劫持建立失败或被取消，`rollbackConfigLocked` 会先清理失败/取消配置可能留下的 DNS 劫持规则，再回滚到内存中的 `lastGoodConfig`（上一次确认可用的配置，初次启动成功后写入）；没有 `lastGoodConfig` 可用或服务回滚失败时会先清理规则、再关闭服务并返回明确错误，不会谎报“已回滚”。
 4. `reportReloadFailure` 区分两种回滚结果：**服务回滚失败**（`CloseService` 关停并报 `rollback failed`）与**服务已回滚但 DNS 劫持恢复失败**（服务保留运行、无劫持，返回 `service rolled back but dns hijack restore failed`，由日志/调用方告警）。**因此 `CloseService()` 不能用 `sync.Once` 包住**（它自身幂等，但一次失败的 rollback 关闭后 daemon 可能还要继续跑）。

@@ -71,7 +71,7 @@ CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build \
 它会生成三份产物（**全部只编 `arm64-v8a`**）：
 
 1. `clients/android/app/libs/libbox.aar`：普通非 Root VPN Service 与 Root TUN 共享的 sing-box 核心（导出 `narabox_run_root` C 符号）。
-2. `clients/android/app/libs/libbox-legacy.aar`：`otherLegacy` flavor 使用（minSdk 21/23 兼容线，同样导出 `narabox_run_root`）。
+2. `clients/android/app/libs/libbox-legacy.aar`：`otherLegacy` flavor 使用（`minSdk 23` 兼容线，同样导出 `narabox_run_root`）。
 3. `clients/android/app/src/main/jniLibs/arm64-v8a/libboxcore.so`：**由 `scripts/narabox_launcher.c` 编译出的 5.8 KB 轻量 C PIE 启动器**，通过 `dlopen` 加载同目录的 `libbox.so` 并调用 `narabox_run_root`，省去重复打包 ~63 MB Go 核心二进制。
 
 ```bash
