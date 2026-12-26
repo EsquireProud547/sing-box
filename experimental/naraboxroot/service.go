@@ -52,6 +52,15 @@ func (h *naraboxRootHandler) cleanupDnsHijack() {
 	h.dnsHijack.cleanup()
 }
 
+func (h *naraboxRootHandler) cleanupDnsHijackIfNeeded() {
+	h.dnsMu.Lock()
+	defer h.dnsMu.Unlock()
+	if !h.dnsHijack.attempted && !h.dnsHijack.hasPersistedState() {
+		return
+	}
+	h.dnsHijack.cleanup()
+}
+
 func (h *naraboxRootHandler) hasActiveDnsHijack() bool {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()

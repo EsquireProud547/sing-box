@@ -12,9 +12,10 @@ import (
 
 //export narabox_run_root
 func narabox_run_root(argc C.int, argv **C.char) C.int {
-	args := make([]string, 0, int(argc))
+	var args []string
 	if argc > 1 && argv != nil {
 		rawArgs := unsafe.Slice(argv, int(argc))
+		args = make([]string, 0, len(rawArgs)-1)
 		for _, raw := range rawArgs[1:] {
 			args = append(args, C.GoString(raw))
 		}

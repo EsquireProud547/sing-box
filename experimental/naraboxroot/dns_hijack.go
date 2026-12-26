@@ -5,6 +5,7 @@ package naraboxroot
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -416,7 +417,8 @@ func applyChainSteps(ctx context.Context, bin, table, hook, chain string, steps 
 			// Callers invoke r.cleanup() immediately on context cancellation/timeout; skip a duplicate cleanup pass here.
 			return err
 		} else if isIptablesLockError(err) {
-			deleteChainFully(bin, table, hook, chain)
+			// Skip redundant deleteChainFully here: callers invoke r.cleanup() immediately on
+			// error, and re-probing a locked xtables table holds reloadMu + dnsMu needlessly.
 			return err
 		} else if !deleteChainFully(bin, table, hook, chain) {
 			// Do not fall back to sequential -I OUTPUT 1 insertions on a dirty/locked chain.
@@ -493,10 +495,9 @@ func deleteChainFullyContext(ctx context.Context, bin, table, hook, chain string
 			err := runIptablesContext(ctx, iptablesCommandTimeout, bin, spec...)
 			if err != nil {
 				if ctx.Err() != nil || isIptablesLockError(err) {
-					cleanOK = false
-				} else {
-					exhausted = true
+					return false
 				}
+				exhausted = true
 				break
 			}
 		}
@@ -506,12 +507,12 @@ func deleteChainFullyContext(ctx context.Context, bin, table, hook, chain string
 	}
 	if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-F", chain); err != nil {
 		if ctx.Err() != nil || isIptablesLockError(err) {
-			cleanOK = false
+			return false
 		}
 	}
 	if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-X", chain); err != nil {
 		if ctx.Err() != nil || isIptablesLockError(err) {
-			cleanOK = false
+			return false
 		}
 	}
 	return cleanOK && ctx.Err() == nil
@@ -595,18 +596,28 @@ func (r *rootDnsHijack) cleanup() {
 
 	// On initial cleanup, also remove any stale kernel rules persisted by a previously crashed
 	// daemon before removing root-tun-dns.rules so old policy rules never leak permanently.
-	if fullSweep {
-		r.cleanupPersistedRulesFile()
+	if fullSweep && !r.cleanupPersistedRulesFile() {
+		cleanOK = false
 	}
 	// Delete only the exact netlink rules/routes added by this instance.
+	var remainingRules []*netlink.Rule
 	for _, rule := range r.addedRules {
-		_ = netlinkRuleDel(rule)
+		if err := netlinkRuleDel(rule); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+			log.StdLogger().Warn("root dns hijack: delete rule failed: ", err)
+			remainingRules = append(remainingRules, rule)
+			cleanOK = false
+		}
 	}
-	r.addedRules = nil
+	r.addedRules = remainingRules
+	var remainingRoutes []*netlink.Route
 	for _, route := range r.addedRoutes {
-		_ = netlinkRouteDel(route)
+		if err := netlinkRouteDel(route); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+			log.StdLogger().Warn("root dns hijack: delete route failed: ", err)
+			remainingRoutes = append(remainingRoutes, route)
+			cleanOK = false
+		}
 	}
-	r.addedRoutes = nil
+	r.addedRoutes = remainingRoutes
 
 	// Only mark state clean and remove persisted rules/dirty markers when teardown completed
 	// within the cleanup budget without xtables lock failures. If teardown failed, retain
@@ -639,6 +650,20 @@ func (r *rootDnsHijack) dirtyFilePath() string {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(r.rulesFile), "root-tun-dns.dirty")
+}
+
+func (r *rootDnsHijack) hasPersistedState() bool {
+	if r.rulesFile != "" {
+		if _, err := os.Lstat(r.rulesFile); err == nil {
+			return true
+		}
+	}
+	if dirtyPath := r.dirtyFilePath(); dirtyPath != "" {
+		if _, err := os.Lstat(dirtyPath); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *rootDnsHijack) writeDirtyFile() {
@@ -722,19 +747,34 @@ func writeRegularFileNoFollow(path string, data []byte, perm os.FileMode) error 
 	return err
 }
 
-func (r *rootDnsHijack) cleanupPersistedRulesFile() {
+func (r *rootDnsHijack) cleanupPersistedRulesFile() bool {
 	if r.rulesFile == "" {
-		return
+		return true
 	}
 	f, err := os.OpenFile(r.rulesFile, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return
+		return errors.Is(err, os.ErrNotExist)
 	}
 	defer f.Close()
 	info, statErr := f.Stat()
 	if statErr != nil || !info.Mode().IsRegular() {
-		return
+		return statErr == nil
 	}
+	deleteRuleLoop := func(rule *netlink.Rule) bool {
+		for range maxChainDeletePasses {
+			delErr := netlinkRuleDel(rule)
+			if delErr != nil {
+				if errors.Is(delErr, unix.ENOENT) || errors.Is(delErr, unix.ESRCH) {
+					return true
+				}
+				log.StdLogger().Warn("root dns hijack: delete persisted rule failed: ", delErr)
+				return false
+			}
+		}
+		log.StdLogger().Warn("root dns hijack: persisted rule deletion exceeded max passes: prio=", rule.Priority)
+		return false
+	}
+	cleanOK := true
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -757,10 +797,8 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() {
 			rule.Family = family
 			rule.Priority = prio
 			rule.Type = unix.FR_ACT_NOP
-			for range maxChainDeletePasses {
-				if netlinkRuleDel(rule) != nil {
-					break
-				}
+			if !deleteRuleLoop(rule) {
+				cleanOK = false
 			}
 		case 4:
 			family := 0
@@ -783,10 +821,8 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() {
 			rule.Priority = prio
 			rule.Table = table
 			rule.Dst = dst
-			for range maxChainDeletePasses {
-				if netlinkRuleDel(rule) != nil {
-					break
-				}
+			if !deleteRuleLoop(rule) {
+				cleanOK = false
 			}
 		case 5:
 			family := 0
@@ -813,13 +849,16 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() {
 			rule.MarkSet = true
 			rule.Mask = int(int32(uint32(markVal)))
 			rule.Dst = dst
-			for range maxChainDeletePasses {
-				if netlinkRuleDel(rule) != nil {
-					break
-				}
+			if !deleteRuleLoop(rule) {
+				cleanOK = false
 			}
 		}
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		log.StdLogger().Warn("root dns hijack: read rules file failed: ", scanErr)
+		return false
+	}
+	return cleanOK
 }
 
 func (r *rootDnsHijack) removeRulesFile() {

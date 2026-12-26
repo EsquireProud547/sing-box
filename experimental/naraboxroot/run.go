@@ -375,7 +375,7 @@ func Run(opts Options) error {
 	failCleanup := func() {
 		handler.stopping.Store(true)
 		handler.cancel()
-		handler.cleanupDnsHijack()
+		handler.cleanupDnsHijackIfNeeded()
 		handler.closeServices()
 		startedService.Close()
 		closeListener()
