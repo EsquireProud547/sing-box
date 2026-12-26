@@ -2,6 +2,40 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-27 — 第十三轮 TUN 性能/资源优化与同类问题深度修复、单测扩充及全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **冷启动 / 清理链探测减负**（`dns_hijack.go`）：`deleteChainFullyContext()` 增设 `isIptablesMissingChainError()` 并先执行单次 `iptables -w 2 -t <table> -S <chain>` 探测；若链不存在则直接返回 `true`，将冷启动阶段 3 条自有链的探测开销由 15 次子进程 fork 降至 3 次（下降 80%）；遇 `ctx` 取消或 xtables 锁冲突立即短路返回 `false`。
+- **补齐同类清理与锁冲突缺陷**（`dns_hijack.go`）：
+  - `cleanupIPv6Nat()` 改为追踪 `netlinkRuleDel`/`netlinkRouteDel` 错误（仅忽略 `unix.ENOENT`/`unix.ESRCH`），保留删除失败的 IPv6 规则/路由，记录 Warn 并置 `v6NatTouched = true`、`v6NatDirty = true`、`initialCleanDone = false`；
+  - `cleanup()` 在 `!cleanOK && len(r.addedRules) > 0` 时于写 `root-tun-dns.dirty` 前先调用 `r.saveRulesFile()`，确保安装中途失败且 netlink 删除受阻时仍将真实残留规则持久化给 Android 兜底清理；
+  - `hasPersistedState()` 纳入 `root-tun-dns.rules.tmp`；`cleanupPersistedRulesFile()` 在文件非常规文件或 `Stat()` 失败时记录 Warn 并返回 `false`；
+  - `applyChainSteps()` 顺序回退分支在 `-N` 遇到 `ctx.Err() != nil` 或 `isIptablesLockError(err)` 时立即返回错误，避免对已锁定表再触发一次 `-F` 超时等待。
+- **单测扩展至 61 例**（`hardening_test.go`）：适配 `TestDeleteChainFullyRemovesUdpTcpAndLegacyJumps`（含首条 `-S` 探测），新增 `TestDeleteChainFullySkipsDeletesWhenChainMissing`、`TestCleanupIPv6NatRetainsFailedRulesAndPersistsMidSetupRules`、`TestApplyChainStepsAbortsOnFallbackNewChainLockError`。
+
+**Android 客户端（`clients/android`）**
+- **TUN 网络监控去重与自旋修复**（`DefaultNetworkMonitor.kt`，上游定制分叉点）：
+  - 修复 `linkProperties.interfaceName == null` 时无 `Thread.sleep(100)` 的忙等自旋；
+  - 缓存 `(lastNetwork, lastInterfaceName, lastInterfaceIndex)`（按 `listener` 重置），在 `onCapabilitiesChanged` 频繁触发但底层网卡与 `Network` 均未变更时跳过 `NetworkInterface.getByName()` 与冗余 JNI `updateDefaultInterface()` 调用，降低稳态 TUN CPU 与 Binder/JNI 开销。
+- **Root 残留清理减负与竞态/边界加固**（`RootDaemonController.kt`、`ServiceNotification.kt`、`BoxService.kt`）：
+  - `buildResidualCleanupScript()` 的 `clean_chain()` 同步先探测 `iptables -w 2 -t "$tbl" -S "$ch"`，链不存在时直接返回 0（跳过 4 次冗余 `-D`/`-F`/`-X` fork），exit 4 时置 `clean_rc=1` 并立即返回；
+  - `RootDaemonController.reload()` 在释放 `operationMutex` 并完成 `setupLibbox()` 后复核 `!stopping.get() && launchGeneration.get() == generation`，防止滞后重载请求误拨新重启守护进程；提升 `WHITESPACE_REGEX` 复用并清理失败的开机脚本 `.tmp`；
+  - `ServiceNotification` 将 `ACTION_SCREEN_OFF` 下的 `commandClient.disconnect()` 纳入 `synchronized(notificationBuilderLock)`，消除与 `ACTION_SCREEN_ON` 并发乱序；
+  - `BoxService` 将 `fileDescriptor` 改为 `@Volatile` 并统一经 `closeFileDescriptor()` 释放；`serviceReload0()` 在读盘/编译异常分支与编译后均复核 `Stopping`/`Stopped` 状态，并在 `commandServerLock` 内读取 `commandServer`。
+- **CIDR/端口严格校验、传递式内置出站保留与 UI/协程取消一致性修复**（`RuntimeTunInjector.kt`、`HTTPClient.kt`、`ProfileMerger.kt`、`OverrideListScreen.kt`、`ServiceSettingsScreen.kt`、`EditProfileContentViewModel.kt`、`DashboardViewModel.kt`、`EditProfileViewModel.kt`、`AppChangeReceiver.kt`）：
+  - `RuntimeTunInjector` 通过 `parsePrefixLength()` 拒绝带符号/非数字前缀（如 `10.0.0.0/+24`、`0.0.0.0/+0`），`injectVpnHttpProxy()` 对齐校验 `port in 1..65535`；
+  - `HTTPClient.resolveLocalProxyEndpoint()` 复用 `RuntimeConfigHelper.extractLocalProxyEndpoint()` 消除重复解析；
+  - `ProfileMerger` 改用 `ArrayDeque` BFS 工作表传递式保留副配置链式自定义内置出站（如 `node -> direct-hop1 -> direct-hop2`），待闭包建完后再重映射内部 `detour`；
+  - `OverrideListScreen` 远程刷新与 URL 导入均剥离 `\uFEFF` BOM 并拒绝 HTML 错误页；
+  - `ServiceSettingsScreen` 监听 `Lifecycle.Event.ON_RESUME` 刷新 `tunStack`，避免在网络性能调优页重置后返回仍显示旧值；
+  - `EditProfileContentViewModel`、`DashboardViewModel`、`EditProfileViewModel` 与 `AppChangeReceiver` 补齐显式重抛 `CancellationException`。
+- **单测扩展至 15 类 137 例**：扩充 `RootDaemonControllerScriptTest.kt`（`-S` 跳过缺失链 POSIX `sh` 实测）、`ProfileMergerTest.kt`（链式内置出站传递保留）、`RuntimeTunInjectorTest.kt`（带符号前缀拒绝与端口边界校验）。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet ./experimental/naraboxroot/... ./cmd/sing-box/...` 通过、`go test -race -count=1 ./experimental/naraboxroot/` 通过（61 例，19.924s）、`TestSetCommandSocketPathOverride` 通过；无 tag / 默认 tags / `android/arm64` / `darwin/arm64` / `windows/amd64` 全部编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` `26,103,771` bytes / 25M、`libbox-legacy.aar` `21,464,956` bytes / 21M、`libboxcore.so` `5,872` bytes / 5.8K，`narabox_run_root` 导出校验通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:compileOtherLegacyDebugKotlin :app:compilePlayDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug :app:assembleOtherRelease` 一次通过（15 类 137 例 0 失败 0 跳过）；Debug APK（`144,502,662` bytes / 138M）与 Release APK（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,514,896` bytes / 34M，R8 + `lintVital` + 签名）全部构建成功。
+
 ## 2026-12-26 — 第十二轮全面审计实证 bug 修复、单测扩充与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**
