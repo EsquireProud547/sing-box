@@ -2,6 +2,36 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-26 — 第九轮全量深度审计实证 bug 修复、单测扩充与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **双栈 `auto_redirect` 关闭 DNS 劫持时补齐 Android DNS 缓存刷新**（`dns_hijack.go`、`service.go`）：新增 `autoRedirectHijackActive` 跟踪上游 `sing-tun` 原生接管的 DNS 劫持状态并纳入 `hasActiveDnsHijack()`，修复默认双栈 `auto_redirect` 模式下重载为 `dns_mode: "disabled"` 时 `hadHijack` 为 `false` 漏调 `ndc resolver flushdefaultif` 的问题（且不增加任何冗余 iptables 清理 fork）。
+- **按链追踪清理失败脏态防止重复 `OUTPUT` 跳转**（`dns_hijack.go`）：新增 `v4Dirty`/`v6NatDirty`/`v6BlockDirty` 按链记录 `deleteChainFullyContext` 失败（如 xtables 锁争用/超时），阻止 `setup()` 在上一轮清理未完成时继续对同一条链执行 `iptables-restore --noflush` 叠加重复 `OUTPUT` 跳转，同时避免异常 `ip6tables` 影响 IPv4 劫持；同步修正 `narabox_root_test.go` 假 `ip6tables` `-D` 退出码及 `hardening_test.go` 子进程 fork 与 `flock` 并行竞态。
+- **单测扩展至 53 例**（`hardening_test.go`）：新增 `TestAutoRedirectDualStackDisableHijackFlushesDnsCache` 与 `TestDnsHijackSetupAbortsWhenCleanupFailed`。
+
+**Android 客户端（`clients/android`）**
+- **模式切换与启停竞态修复**（`ServiceTransitions.kt`、`ServiceSettingsScreen.kt`、`RootTunService.kt`、`BoxService.kt`、`MainActivity.kt`）：
+  - `ServiceTransitions` 新增全局 `isSwitchingMode: StateFlow<Boolean>`（`tryBeginModeSwitch`/`endModeSwitch`）消除离开再进入设置页导致的并发模式切换；`ServiceSettingsScreen.switchRunMode()` 切回 `VPN` 需申请系统授权时改由 Activity 级 `GlobalEventBus.tryEmit(UiEvent.RequestStartService)` 触发 `MainActivity.prepareLauncher`，避免离开设置页后页面级 `ActivityResultLauncher` 已注销导致授权弹窗静默丢失；
+  - `RootTunService` / `BoxService` 新增 `awaitStoppingFinished()`，`BoxService.start()` 与 `MainActivity.startService0()` 在发起 `startForegroundService()` 前等待 `Status.Stopping` 结束，修复快速“停→启”请求在 `Stopping` 窗口期被 `onStartCommand()` 静默丢弃的问题。
+- **模式隔离与本地代理探测作用域收敛**（`ProfileOverrideScreen.kt`、`ServiceSettingsScreen.kt`、`HTTPClient.kt`）：
+  - `ROOT_TUN` 模式下隐藏 `ProfileOverrideScreen` 中仅作用于 VPN 模式的 `Settings.autoRedirect` 卡片以及 `ServiceSettingsScreen` 中仅作用于 VPN 模式的 `allow_bypass` 卡片；
+  - `HTTPClient.resolveLocalProxyEndpoint()` 抽出 `selectProxyCandidateFiles()`，仅在 `Settings.serviceMode == ServiceMode.ROOT_TUN` 时读取 `runtime-root.json`，防止崩溃残留文件干扰 `VPN`/`NORMAL` 模式的代理端口探测。
+- **sing-box 1.15.0-beta.6 Schema 覆盖补全与解析器加固**（`RuntimeTunInjector.kt`、`ProfileMerger.kt`、`YamlJsonCodec.kt`）：
+  - `RuntimeTunInjector` 解析 `route.rule_set[].tag` 改为 `flatMap { asStringList(...) }`，兼容 1.15 数组形式多 tag `rule_set` 匹配 `tunBypassRuleSetTags`；
+  - `RuntimeTunInjector.stripRoutingMarks()` 与 `ProfileMerger.remapBaseReferences()` 补全 1.15 新增的 `certificate_providers[].http_client`、`services[].dashboard.http_client` 及 `services[].tls.acme(.http_client)` 路径；
+  - `YamlJsonCodec.parseConfigToJsonObject()` 对纯注释 YAML/JSONC 返回空对象而非抛错；`anyToJsonElement()` 对 `BigInteger`/`BigDecimal` 改用 `JsonUnquotedLiteral` 避免 `toDouble()` 精度丢失。
+- **Root 脚本与 UI 状态竞态修复**（`RootDaemonController.kt`、`OverrideManager.kt`、`OverrideListScreen.kt`、`EditOverrideScreen.kt`、`PerAppProxyScreen.kt`）：
+  - `RootDaemonController.start()` 在 `logFile.writeText("")` 前先 `logFile.delete()` 避免异常 root 属主日志权限拒绝；`buildResidualCleanupScript()` 通过 `command -v` 解析 `iptables`/`ip6tables`/`restore_bin` 替代 `[ ! -x "$restore_bin" ]`；`buildBootScript()` 在 FBE 目录等待循环后补齐 `[ -d ... ] && [ -r ... ] || exit 0` 并在 `am` 启动命令补传 `--user 0`；
+  - `OverrideManager` 新增 `mutationMutex` 串行化 `move(itemId, delta)` 与 `delete()`，`OverrideListScreen` 上移/下移改为基于数据库最新列表原子交换，消除快速连点旧快照互相覆盖；
+  - `EditOverrideScreen` 将 `editorRef.setSyntax`/`setText` 移入 `if (!editorState.initialized)` 内防止旋屏重置光标与撤销历史；
+  - `PerAppProxyScreen.saveSelectedApplications()` 新增 `clearMissing` 参数，勾选/取消普通应用时保留 `missingSelectedSpecs`，仅在显式点击“清除”/“取消全选”/“导入”时清空。
+- **单测扩展至 15 类 109 例**：扩充 `HTTPClientTest.kt`、`YamlJsonCodecTest.kt`、`RootDaemonControllerScriptTest.kt`、`RuntimeTunInjectorTest.kt`、`ProfileMergerTest.kt`。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 53 例全通过）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（NDK `30.0.16248370`，`libbox.aar` 25M / `26,091,368` bytes、`libbox-legacy.aar` 21M / `21,487,237` bytes、`libboxcore.so` 5.8K / `5,872` bytes，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest` 通过（15 类 109 例 0 失败）；`./gradlew :app:assembleOtherDebug`（`144,494,352` bytes，138M）与 `./gradlew :app:assembleOtherRelease`（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,450,328` bytes，34M，R8 混淆与签名）全部成功。
+
 ## 2026-12-25 — 第八轮 TUN 资源与性能优化 + 同类实证 bug 深度修复与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**
