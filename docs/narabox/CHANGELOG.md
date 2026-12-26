@@ -2,6 +2,52 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-26 — 第十二轮全面审计实证 bug 修复、单测扩充与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **修复 `cgo_export_android.go` 负 `argc` 导致 `make` panic**：将 `args := make([]string, 0, len(rawArgs)-1)` 移入 `if argc > 1 && argv != nil` 分支内，避免异常传入 `argc <= 0` 时直接 panic。
+- **xtables 锁冲突短路与 netlink 清理错误跟踪**（`dns_hijack.go`、`service.go`、`run.go`）：
+  - `applyChainSteps()` 遇到 `isIptablesLockError(err)` 时立即返回错误，跳过冗余 `deleteChainFully`（由上层 `r.cleanup()` 统一清理，避免继续探测锁定的 xtables 表）；
+  - `deleteChainFullyContext()` 在 `ctx.Err() != nil` 或 `isIptablesLockError(err)` 时立即返回 `false` 短路，不再继续执行后续 `-D`/`-F`/`-X` 调用；
+  - `cleanup()` 改为逐条跟踪 `netlinkRuleDel`/`netlinkRouteDel` 错误（仅忽略 `unix.ENOENT` 与 `unix.ESRCH`），保留删除失败条目并置 `cleanOK = false` 与 Warn 日志；
+  - `cleanupPersistedRulesFile()` 返回 `bool`（通过 `deleteRuleLoop` 检查 `ENOENT`/`ESRCH`、记录真实错误与 32 轮上限、并校验 `scanner.Err()`），`cleanup()` 在其返回 `false` 时置 `cleanOK = false` 以保留 `root-tun-dns.rules` 与 `root-tun-dns.dirty`；
+  - 新增 `hasPersistedState()` 与 `cleanupDnsHijackIfNeeded()`，`run.go` 启动失败路径 `failCleanup()` 改调 `cleanupDnsHijackIfNeeded()`，在未调用 `setupDnsHijack` 但存在上次崩溃残留文件时仍执行清理。
+- **单测扩展至 58 例**（`hardening_test.go`）：强化 `TestApplyChainStepsAbortsOnRestoreLockOrFailedCleanup`（断言 restore exit 4 时 `iptLog` 为空、回退锁失败仅执行 1 次调用），新增 `TestCleanupPreservesRulesOnNetlinkErrorAndCleansPersistedStateWhenUnattempted`。
+
+**Android 客户端（`clients/android`）**
+- **服务切换超时对齐与返回值传递**（`ServiceTransitions.kt`、`MainActivity.kt`、`ServiceSettingsScreen.kt`）：
+  - 新增 `STOP_EVERYTHING_TIMEOUT_MS = 40_000L`（替换原 `15_000L`，覆盖完整停服与残留清理链路耗时），`prepareForSwitch()`、`stopEverything()`、`prepareNonRootStartLocked()` 改为返回 `Boolean` 表示是否按时完成清理；
+  - `MainActivity.restartServiceForApplyChange()` 改用默认 `40_000L`；`ServiceSettingsScreen.switchRunMode()` 在 `!prepareForSwitch(wasRunning)` 时中断切换并提示。
+- **Root 残留清理脚本 subshell 退出码丢失与规则文件有界重试修复**（`RootDaemonController.kt`）：
+  - `clean_singtun_iptables` 回退逐条删除循环由管道 `printf ... | while` 改为 heredoc `while ... done <<EOF`，避免 `clean_rc=1` 在子 shell 中丢失；`after_dump` 复核同步检查 `extract_singtun_del_rules` 为空；
+  - 新增 `del_persisted_rule()`（32 轮上限并识别 `Operation not permitted`/`Permission denied`/`Device or resource busy`），`cleanup_rules_file` 对 `inet`/`inet6`/`inet_goto`/`inet6_goto`/`inet_nop`/`inet6_nop` 全量调用，仅在 `rf_clean == 1 && clean_rc == 0` 时删除规则文件与临时/历史文件；调整 `$sharedCleanScript` 先于 `cleanup_rules_file` 执行。
+- **仅代理模式（`NORMAL`）本地代理探测、旧 API 路由兜底与通知竞态修复**（`BoxService.kt`、`RuntimeConfigHelper.kt`、`HTTPClient.kt`、`VPNService.kt`、`ServiceNotification.kt`）：
+  - `BoxService` 新增 `@Volatile var activeNormalHttpProxy: Pair<String, Int>?`（在 `compileForVpnOrNormal` 通过 `RuntimeConfigHelper.extractLocalProxyEndpoint()` 记录无鉴权、无 TLS 的 `mixed`/`http` 入站，停服/失败/非 VPN `onDestroy` 时清零），`HTTPClient.resolveLocalProxyEndpoint()` 在 `ServiceMode.NORMAL` 下复用该地址；`BoxService.serviceReload()` 在 `Stopping`/`Stopped` 态下不再误触 `stopAndAlert`；
+  - `VPNService` 在 API 24–32 旧版路由分支下，当 `addedInet4`/`addedInet6` 来自地址回退且 `inet*RouteRange` 为空时同样补插 `0.0.0.0/0`/`::/0`；
+  - `ServiceNotification` 将 `service.startForeground()` 移入 `synchronized(notificationBuilderLock)` 内，防止与 `close()` 并发竞态。
+- **原子文件权限与覆写持久化安全加固**（`Files.kt`、`OverrideManager.kt`、`OverrideListScreen.kt`、`ScriptOptionsSheet.kt`）：
+  - `File.writeTextAtomically(ownerOnly = true)` 改用 `UUID.randomUUID()` 临时名并优先通过 `Os.open(..., O_CREAT or O_EXCL or O_WRONLY, 0600)` 原子设权（JVM 单测 stub 异常时回退 `createNewFile` + `setReadable`/`setWritable`）；
+  - `OverrideManager.delete()` 与 `deleteByScopeProfileIds()` 改为先删 DB 行（`res > 0`）再删磁盘文件；`update(item)` 在扩展名变更且 `renameTo` 失败时回退为原子写入新文件并删除旧文件；
+  - `OverrideListScreen` 为远程更新增加 per-item `refreshingIds` 并发锁与进度指示器，拒绝 `<!doctype html`/`<html` 错误页并在写回前用 `YamlJsonCodec.parseConfigToJsonObject()` 预校验 YAML/JSON；
+  - `ScriptOptionsSheet` 打开时重载最新 DB 行 `OverrideManager.get(item.id) ?: item`，并以 `OverrideManager.update(...) > 0` 判定保存成功。
+- **有序地址列表、纯数字 IP/CIDR 校验、多 tag 合并与副配置去重修复**（`SettingsKey.kt`、`Settings.kt`、`RuntimeConfigHelper.kt`、`RuntimeTunInjector.kt`、`DeclarativePatcher.kt`、`ProfileMerger.kt`）：
+  - 新增 `TUN_ADDRESSES_ORDERED`、`TUN_DNS_ADDRESSES_ORDERED`、`TUN_ROUTE_ADDRESSES_ORDERED`、`TUN_ROUTE_EXCLUDE_ADDRESSES_ORDERED`（`\n` 分隔保留顺序，兼容旧 `stringSet.sorted()` 回退并双写）；
+  - `RuntimeTunInjector` 以纯 Kotlin 严格数字解析器（`parseIpv4Bytes`/`parseIpv6Bytes`/`parseNumericIpBytes`）取代 `InetAddress.getByName`（杜绝主线程 DNS 解析与前导零 IPv4 八位组），新增字节级 `isMappedIpv4`/`isLoopbackBytes`/`isUnspecifiedBytes` 及公开的 `isValidDnsAddress`/`isValidRouteAddress`/`isValidRouteExcludeAddress`，并在 `inject()` 对路由集合去重；
+  - `DeclarativePatcher.mergeTagKeyedArray()` 改用 `extractTagKeys()` 集合交集匹配，与 `combineArray()` 的 sing-box 1.15 多 tag 数组语义一致；
+  - `ProfileMerger` 新增 `canonicalWithoutTag()`，在 `fingerprint()` 中递归解析 `detour`、`http_client.detour` 与 `realm.http_client.detour`（含 `profileBuiltInByTag`），并在副配置自定义内置出站与同名已有内置出站配置不同时克隆重映射。
+- **UI 状态、协程取消与渠道一致性修复**（`EditProfileViewModel.kt`、`ProfileOverrideScreen.kt`、`ServiceSettingsScreen.kt`、`EditOverrideScreen.kt`、`RuntimeConfigHelper.kt`、`values*/strings.xml`）：
+  - `EditProfileViewModel` 全部 `catch (e: Exception)` 显式重抛 `CancellationException`；
+  - `ProfileOverrideScreen` 在 `ROOT_TUN` 下禁用 Shizuku 门控（`play` 渠道不再误关分应用代理），`scanAndSaveManagedList` 迁至 `ServiceTransitions.scope` 并增加 `isScanning` 防重入与完整异常捕获，`autoRedirect` 开关增加 `isCheckingAutoRedirectRoot` 防重入守卫；
+  - `ServiceSettingsScreen` 使用有序地址与严格校验器，为生效配置预览增加 `previewRequestSeq`（`AtomicLong`）防止旧请求覆盖新结果，空网卡筛选自动回退 `IFACE_FILTER_ALL`，接管与绕过规则集重叠时通过本地化 `R.string.tun_rule_set_overlap` 提示；
+  - `RuntimeConfigHelper.discoverActiveProfileRuleSetTags()` 透传 `runMode = Settings.runMode`；`compileEffectivePreview()` 与 `EditOverrideScreen.runDebugTest()` 改为尽力而为 `RootPackageResolver.resolveUids()` 而非强依赖 Root 授权的 `resolveUidsForStart()`。
+- **单测扩展至 15 类 134 例**：扩充 `RootDaemonControllerScriptTest.kt`、`DeclarativePatcherTest.kt`、`ProfileMergerTest.kt`、`RuntimeTunInjectorTest.kt`。
+- **经核实非 bug / 维持现状**：`applyRootBypassDirect` 保留 `outbound` 与 `action: "bypass"`（上游 `BypassOptions.Outbound`）、`addExternalDnsMarkGuard` 在 `auto_route: true` 跳至 `ruleIndex + 10`（对齐 `sing-tun/tun_linux.go`）、`applyRootUidPolicy` 同时输出 `include_uid`/`exclude_uid`、`openconnect` 移除 `tcp_keep_alive_enabled`（既有单测与规范要求）、`NetworkTuningScreen` 联动 `systemProxyEnabled`、`OverrideItem` 暂无 `updateViaProxy` 列（避免改动 Room schema v4）。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet ./experimental/naraboxroot/... ./cmd/sing-box/...` 通过、`go test -race -count=1 ./experimental/naraboxroot/` 通过（58 例）、`TestSetCommandSocketPathOverride` 通过；无 tag / 默认 tags / `android/arm64` / `darwin/arm64` / `windows/amd64` 编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` `26,151,019` bytes / 25M、`libbox-legacy.aar` `21,413,191` bytes / 21M、`libboxcore.so` `5,872` bytes / 5.8K）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:compileOtherLegacyDebugKotlin :app:compilePlayDebugKotlin :app:testOtherDebugUnitTest` 通过（15 类 134 例 0 失败）；`strings.xml` 占位符对称与清理脚本 `sh -n` 校验通过；Debug APK（`112,344,958` bytes / 108M）与 Release APK（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,512,528` bytes / 34M，R8 + 签名）全部构建成功。
+
 ## 2026-12-26 — 服务设置界面精简与 TUN 接口/网段、DNS 进阶调优及日志级别补全
 
 **Android 客户端（`clients/android`）**
