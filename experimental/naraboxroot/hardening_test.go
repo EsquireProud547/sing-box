@@ -153,12 +153,13 @@ exit 0
 	logData, err := os.ReadFile(filepath.Join(dir, "log"))
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(string(logData)), "\n")
-	require.Len(t, lines, 8)
-	require.Contains(t, lines[0], "-D OUTPUT -p udp --dport 53 -j narabox-dns-out")
-	require.Contains(t, lines[4], "-D OUTPUT -p tcp --dport 53 -j narabox-dns-out")
-	require.Contains(t, lines[5], "-D OUTPUT -j narabox-dns-out")
-	require.Contains(t, lines[6], "-F narabox-dns-out")
-	require.Contains(t, lines[7], "-X narabox-dns-out")
+	require.Len(t, lines, 9)
+	require.Contains(t, lines[0], "-S narabox-dns-out")
+	require.Contains(t, lines[1], "-D OUTPUT -p udp --dport 53 -j narabox-dns-out")
+	require.Contains(t, lines[5], "-D OUTPUT -p tcp --dport 53 -j narabox-dns-out")
+	require.Contains(t, lines[6], "-D OUTPUT -j narabox-dns-out")
+	require.Contains(t, lines[7], "-F narabox-dns-out")
+	require.Contains(t, lines[8], "-X narabox-dns-out")
 }
 
 func TestDeleteChainFullyBoundedByCleanupBudget(t *testing.T) {
@@ -1330,4 +1331,87 @@ func TestCleanupPreservesRulesOnNetlinkErrorAndCleansPersistedStateWhenUnattempt
 	require.True(t, os.IsNotExist(err))
 	_, dirtyErr := os.Stat(dirtyFile)
 	require.True(t, os.IsNotExist(dirtyErr))
+}
+
+func TestDeleteChainFullySkipsDeletesWhenChainMissing(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "log")
+	script := filepath.Join(dir, "iptables")
+	require.NoError(t, os.WriteFile(script, []byte(
+		"#!/bin/sh\necho \"$*\" >> "+logPath+"\necho \"iptables: No chain/target/match by that name.\" >&2\nexit 1\n",
+	), 0o755))
+	require.True(t, deleteChainFully(script, "nat", "OUTPUT", naraboxDnsOutChain))
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	require.Len(t, lines, 1)
+	require.Contains(t, lines[0], "-S "+naraboxDnsOutChain)
+}
+
+func TestCleanupIPv6NatRetainsFailedRulesAndPersistsMidSetupRules(t *testing.T) {
+	dir := t.TempDir()
+	rulesFile := filepath.Join(dir, "root-tun-dns.rules")
+	dirtyFile := filepath.Join(dir, "root-tun-dns.dirty")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+
+	origRuleDel := netlinkRuleDel
+	origRouteDel := netlinkRouteDel
+	t.Cleanup(func() {
+		netlinkRuleDel = origRuleDel
+		netlinkRouteDel = origRouteDel
+	})
+
+	netlinkRuleDel = func(rule *netlink.Rule) error { return unix.EPERM }
+	netlinkRouteDel = func(route *netlink.Route) error { return unix.EPERM }
+
+	v6Rule := netlink.NewRule()
+	v6Rule.Family = unix.AF_INET6
+	v6Rule.Priority = 8999
+	v6Rule.Table = 2022
+	v6Rule.Dst = netip.MustParsePrefix("fdfe:dcba:9876::2/128")
+	v6Route := &netlink.Route{
+		Dst:   &net.IPNet{IP: net.ParseIP("fdfe:dcba:9876::2"), Mask: net.CIDRMask(128, 128)},
+		Table: 2022,
+	}
+
+	h := rootDnsHijack{
+		rulesFile:     rulesFile,
+		iptablesPath:  filepath.Join(dir, "iptables"),
+		ip6tablesPath: filepath.Join(dir, "ip6tables"),
+		addedRules:    []*netlink.Rule{v6Rule},
+		addedRoutes:   []*netlink.Route{v6Route},
+	}
+	h.cleanupIPv6Nat()
+	require.True(t, h.v6NatDirty)
+	require.False(t, h.initialCleanDone)
+	require.Len(t, h.addedRules, 1)
+	require.Len(t, h.addedRoutes, 1)
+
+	h.cleanup()
+	require.False(t, h.cleaned)
+	require.FileExists(t, dirtyFile)
+	saved, err := os.ReadFile(rulesFile)
+	require.NoError(t, err)
+	require.Contains(t, string(saved), "inet6 8999 2022 fdfe:dcba:9876::2/128")
+}
+
+func TestApplyChainStepsAbortsOnFallbackNewChainLockError(t *testing.T) {
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	iptPath := filepath.Join(dir, "iptables")
+	// No iptables-restore sibling -> sequential fallback path; -N hits xtables lock.
+	require.NoError(t, os.WriteFile(iptPath, []byte(
+		"#!/bin/sh\necho \"$*\" >> "+iptLog+"\necho \"Another app is currently holding the xtables lock.\" >&2\nexit 4\n",
+	), 0o755))
+	steps := [][]string{
+		{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-o", "lo", "-j", "RETURN"},
+	}
+	err := applyChainSteps(context.Background(), iptPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
+	require.Error(t, err)
+	data, readErr := os.ReadFile(iptLog)
+	require.NoError(t, readErr)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	require.Len(t, lines, 1)
+	require.Contains(t, lines[0], "-N "+naraboxDnsOutChain)
 }

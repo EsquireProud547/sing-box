@@ -426,7 +426,11 @@ func applyChainSteps(ctx context.Context, bin, table, hook, chain string, steps 
 		}
 	}
 
-	_ = runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-N", chain)
+	if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-N", chain); err != nil {
+		if ctx.Err() != nil || isIptablesLockError(err) {
+			return err
+		}
+	}
 	if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-F", chain); err != nil {
 		return err
 	}
@@ -478,9 +482,29 @@ func isIptablesLockError(err error) bool {
 	return strings.Contains(msg, "xtables lock") || strings.Contains(msg, "exit status 4")
 }
 
+func isIptablesMissingChainError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no chain/target/match by that name") ||
+		strings.Contains(msg, "does not exist")
+}
+
 func deleteChainFullyContext(ctx context.Context, bin, table, hook, chain string) bool {
 	if bin == "" {
 		return true
+	}
+	// Fast-path: netfilter refcounts every jump target, so a nonexistent chain cannot have
+	// live OUTPUT jumps. Probing -S skips 4 redundant -D/-F/-X subprocess forks per missing
+	// chain on cold startup (15 -> 3 forks across the 3 narabox chains).
+	if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-S", chain); err != nil {
+		if ctx.Err() != nil || isIptablesLockError(err) {
+			return false
+		}
+		if isIptablesMissingChainError(err) {
+			return true
+		}
 	}
 	cleanOK := true
 	// Delete current port-53 scoped jumps and legacy unscoped jumps (upgrade/crash leftovers).
@@ -532,10 +556,15 @@ func (r *rootDnsHijack) cleanupIPv6Nat() {
 	}
 
 	// Only remove the exact IPv6 rules/routes we installed (never scan-delete by priority).
+	v6NetlinkClean := true
 	keptRules := make([]*netlink.Rule, 0, len(r.addedRules))
 	for _, rule := range r.addedRules {
 		if rule.Family == unix.AF_INET6 {
-			_ = netlinkRuleDel(rule)
+			if err := netlinkRuleDel(rule); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+				log.StdLogger().Warn("root dns hijack: delete ipv6 rule failed: ", err)
+				keptRules = append(keptRules, rule)
+				v6NetlinkClean = false
+			}
 		} else {
 			keptRules = append(keptRules, rule)
 		}
@@ -545,12 +574,21 @@ func (r *rootDnsHijack) cleanupIPv6Nat() {
 	keptRoutes := make([]*netlink.Route, 0, len(r.addedRoutes))
 	for _, route := range r.addedRoutes {
 		if route.Dst != nil && route.Dst.IP.To4() == nil {
-			_ = netlinkRouteDel(route)
+			if err := netlinkRouteDel(route); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+				log.StdLogger().Warn("root dns hijack: delete ipv6 route failed: ", err)
+				keptRoutes = append(keptRoutes, route)
+				v6NetlinkClean = false
+			}
 		} else {
 			keptRoutes = append(keptRoutes, route)
 		}
 	}
 	r.addedRoutes = keptRoutes
+	if !v6NetlinkClean {
+		r.v6NatTouched = true
+		r.v6NatDirty = true
+		r.initialCleanDone = false
+	}
 	r.v6NatActive = false
 }
 
@@ -631,6 +669,11 @@ func (r *rootDnsHijack) cleanup() {
 		r.v6NatTouched = false
 		r.v6BlockTouched = false
 	} else {
+		// Ensure any live unremoved rules added during a failed setup (before saveRulesFile
+		// ran at the end of setup) are persisted for Android's residual cleanup script.
+		if len(r.addedRules) > 0 {
+			r.saveRulesFile()
+		}
 		r.writeDirtyFile()
 	}
 	r.tableIndex = 0
@@ -655,6 +698,9 @@ func (r *rootDnsHijack) dirtyFilePath() string {
 func (r *rootDnsHijack) hasPersistedState() bool {
 	if r.rulesFile != "" {
 		if _, err := os.Lstat(r.rulesFile); err == nil {
+			return true
+		}
+		if _, err := os.Lstat(r.rulesFile + ".tmp"); err == nil {
 			return true
 		}
 	}
@@ -758,7 +804,12 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() bool {
 	defer f.Close()
 	info, statErr := f.Stat()
 	if statErr != nil || !info.Mode().IsRegular() {
-		return statErr == nil
+		if statErr != nil {
+			log.StdLogger().Warn("root dns hijack: stat rules file failed: ", statErr)
+		} else {
+			log.StdLogger().Warn("root dns hijack: rules file is not a regular file")
+		}
+		return false
 	}
 	deleteRuleLoop := func(rule *netlink.Rule) bool {
 		for range maxChainDeletePasses {
