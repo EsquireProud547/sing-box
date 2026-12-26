@@ -69,7 +69,7 @@ Android 侧核心控制类位于 `app/src/main/java/io/nekohasekai/sfa/bg/`：
 | `YamlJsonCodec.kt` | YAML 与 JSON 互转，用于覆写片段或规则集格式转换 |
 | `DeclarativePatcher.kt` | 声明式补丁：按声明式配置对 JSON 节点做增删改，替代易碎的字符串替换 |
 | `ProfileMerger.kt` | 合并配置片段（如多个覆写片段、订阅配置与追加片段合并） |
-| `RuntimeTunInjector.kt` | **运行时 TUN 注入器**：即使关闭了其他覆写选项，只要走 Root TUN 模式，也会保证注入必要的 TUN inbound 与路由参数；VPN / Root TUN 支持 `dns_mode`/`dns_address`、自定义 `route_address`/`route_exclude_address`；Root TUN 支持 UID 0 策略（`include`/`default`/`exclude` 与空白名单防呆）、网卡包含/排除筛选与 `route_address_set`/`route_exclude_address_set`；`NORMAL`（仅代理）模式自动剥离 `tun` 入站并在纯 TUN 配置上回退注入本地 `mixed`（`127.0.0.1:2080`） |
+| `RuntimeTunInjector.kt` | **运行时 TUN 注入器**：即使关闭了其他覆写选项，只要走 Root TUN 模式，也会保证注入必要的 TUN inbound 与路由参数；VPN / Root TUN 支持自定义 `address`、`dns_mode`/`dns_address`、`route_address`/`route_exclude_address`；Root TUN 支持自定义 `interface_name`、UID 0 策略（`include`/`default`/`exclude` 与空白名单防呆）、网卡包含/排除筛选与 `route_address_set`/`route_exclude_address_set`；`NORMAL`（仅代理）模式自动剥离 `tun` 入站并在纯 TUN 配置上回退注入本地 `mixed`（`127.0.0.1:2080`）；全模式支持 `log.level`/`log.disabled` 与 DNS 进阶调优（`reverse_mapping`、`client_subnet`、`disable_cache`、`cache_file.store_fakeip`） |
 | `RuntimeConfigHelper.kt` | 统一构造 `RuntimeTunParams`、发现本机网卡与当前配置 `rule_set` 候选列表，以及编译并校验只读生效配置预览 |
 | `ConfigCompiler.kt` | 上述步骤的总编排/编译入口，产出最终可执行 JSON（运行时传 `prettyPrint = false` 输出紧凑 JSON，调试与生效配置预览保持格式化输出） |
 

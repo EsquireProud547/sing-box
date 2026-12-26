@@ -2,6 +2,22 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-26 — 服务设置界面精简与 TUN 接口/网段、DNS 进阶调优及日志级别补全
+
+**Android 客户端（`clients/android`）**
+- **服务设置界面精简**（`ServiceSettingsScreen.kt`、`values*/strings.xml`）：
+  - 移除列表底部重复的「查看生效配置」条目，仅保留顶栏右上角 `<>` 快捷入口；
+  - 简化运行模式与各 TUN/Root 选项副标题文案，列表未设置时统一显示简洁状态（「跟随配置」/「未设置」/「自动」），示例提示移至编辑弹窗占位符，避免多行折行。
+- **新增 TUN 接口名与虚拟网段、核心日志级别覆盖、DNS 高级调优补全**（`SettingsKey.kt`、`Settings.kt`、`RuntimeTunInjector.kt`、`RuntimeConfigHelper.kt`、`ServiceSettingsScreen.kt`、`NetworkTuningScreen.kt`）：
+  - Root TUN 支持自定义 `tun.interface_name`（校验 1–15 位合法 Linux 网卡名，VPN 模式自动忽略）；VPN 与 Root TUN 均支持自定义 `tun.address`（CIDR 与合法单播校验，联动 IPv6 过滤与默认回退）；
+  - 全模式（VPN / Root TUN / NORMAL）支持核心日志级别覆盖（`log.level`：`trace`/`debug`/`info`/`warn`/`error` 或 `log.disabled: true`）；
+  - 「网络性能调优 → DNS」新增 `dns.disable_cache`（与 `dns.optimistic` 双向互斥防止 sing-box 启动冲突）、`experimental.cache_file.store_fakeip`、`dns.reverse_mapping` 与 `dns.client_subnet`（ECS，支持 IP/CIDR 校验），全部纳入一键重置；
+  - 说明：`tun.exclude_mptcp` 经核查 `sing-tun/redirect_linux.go`（Android 恒为 `useNFTables = false` 且 `ExcludeMPTCP && !useNFTables` 必然返回 `exclude_mptcp requires nftables`），为避免启用即崩溃，明确未在 Android 客户端暴露。
+- **单测扩展至 15 类 130 例**（`RuntimeTunInjectorTest.kt`）：新增 `interface_name` / `address` / DNS 进阶调优 / `disable_cache` 与 `optimistic` 互斥 / `log.level` 与 `log.disabled` 覆盖及合法性校验单测。
+
+**本地验证与重编结果**
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest` 通过（15 类 130 例 0 失败）；`./gradlew :app:assembleOtherDebug`（`144,497,528` bytes，138M）与 `./gradlew :app:assembleOtherRelease`（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,505,236` bytes，34M，R8 混淆与签名 + `lintVital`）全部成功。
+
 ## 2026-12-26 — 服务设置 P0 可配置项补全、候选自动发现与生效配置预览
 
 **Android 客户端（`clients/android`）**
