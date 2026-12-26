@@ -27,13 +27,11 @@ import (
 )
 
 func TestRunIptablesContextRejectsEmptyBinary(t *testing.T) {
-	t.Parallel()
 	err := runIptablesContext(context.Background(), time.Second, "", "-L")
 	require.Error(t, err)
 }
 
 func TestRunIptablesContextTimeoutKillsHungCommand(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "fake-iptables")
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755))
@@ -59,7 +57,6 @@ func TestRunIptablesRejectsWrapperGrandchildPipeHang(t *testing.T) {
 }
 
 func TestAcquireInstanceLockRejectsSecondInstance(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	first, err := acquireInstanceLock(dir)
 	require.NoError(t, err)
@@ -178,7 +175,6 @@ func TestDeleteChainFullyBoundedByCleanupBudget(t *testing.T) {
 }
 
 func TestRouteOptionsFindProcessMatchesUpstreamBoolType(t *testing.T) {
-	t.Parallel()
 	var explicitFalse option.RouteOptions
 	require.NoError(t, json.Unmarshal([]byte(`{"find_process":false}`), &explicitFalse))
 	var fp bool = explicitFalse.FindProcess
@@ -317,7 +313,6 @@ func TestHasProcessWithUIDProcCachesCurrentProcessPID(t *testing.T) {
 }
 
 func TestDevicePauseAndWakeSafeWithNilService(t *testing.T) {
-	t.Parallel()
 	h := &naraboxRootHandler{}
 	h.DevicePause()
 	require.True(t, h.desiredPaused.Load())
@@ -356,7 +351,6 @@ func TestStagedUnixSocketRenamePublishesAcceptingListener(t *testing.T) {
 }
 
 func TestParseRootDnsConfigLegacyInetAddressesAndUnmap(t *testing.T) {
-	t.Parallel()
 	cfg, err := parseRootDnsConfigForOS([]byte(`{
 		"inbounds": [{
 			"type": "tun",
@@ -447,7 +441,6 @@ func TestCleanupTimeoutLeavesCleanedFalse(t *testing.T) {
 }
 
 func TestParseRootDnsConfigFlagsAndroidReservedDefaultMark(t *testing.T) {
-	t.Parallel()
 	reservedCfg := []byte(`{
 		"inbounds": [{
 			"type": "tun",
@@ -608,7 +601,6 @@ func TestWatchdogBacksOffDuringDozeAndResumesOnWake(t *testing.T) {
 }
 
 func TestRunReloadWorkerCoalescesBurstSignals(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1182,14 +1174,90 @@ func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing
 	require.Equal(t, 49, h.addedRules[0].Priority)
 	require.Equal(t, "1.1.1.1/32", h.addedRules[0].Dst.String())
 	require.Equal(t, 48, h.addedRules[1].Priority)
-	require.Equal(t, 50, h.addedRules[1].Goto)
+	require.Equal(t, 60, h.addedRules[1].Goto)
 	require.Equal(t, uint32(0x04000000), h.addedRules[1].Mark)
 	require.Equal(t, "1.1.1.1/32", h.addedRules[1].Dst.String())
 
 	saved, err := os.ReadFile(rulesFile)
 	require.NoError(t, err)
 	require.Contains(t, string(saved), "inet 49 2022 1.1.1.1/32")
-	require.Contains(t, string(saved), "inet_goto 48 50 0x4000000 1.1.1.1/32")
+	require.Contains(t, string(saved), "inet_goto 48 60 0x4000000 1.1.1.1/32")
+
+	// When auto_route is false with explicit dns_mode=hijack, sing-tun installs no policy rule
+	// at ruleIndex; addExternalDnsMarkGuard must install an explicit FR_ACT_NOP anchor at ruleIndex
+	// so FR_ACT_GOTO resolves instead of falling through to rulePrio.
+	noAutoRouteCfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": false,
+			"dns_mode": "hijack",
+			"iproute2_rule_index": 50,
+			"address": ["172.19.0.1/30"],
+			"dns_address": ["1.1.1.1"]
+		}],
+		"route": {
+			"default_mark": "0x04000000"
+		}
+	}`)
+	require.NoError(t, h.setup(context.Background(), noAutoRouteCfg, 10000))
+	require.Len(t, h.addedRules, 3)
+	require.Equal(t, 49, h.addedRules[0].Priority)
+	require.Equal(t, 50, h.addedRules[1].Priority)
+	require.Equal(t, uint8(unix.FR_ACT_NOP), h.addedRules[1].Type)
+	require.Equal(t, 48, h.addedRules[2].Priority)
+	require.Equal(t, 50, h.addedRules[2].Goto)
+
+	savedNoAutoRoute, err := os.ReadFile(rulesFile)
+	require.NoError(t, err)
+	require.Contains(t, string(savedNoAutoRoute), "inet_nop 50")
+	require.Contains(t, string(savedNoAutoRoute), "inet_goto 48 50 0x4000000 1.1.1.1/32")
+}
+
+func TestCleanupPreservesRulesFileAndWritesDirtyMarkerOnLockFailure(t *testing.T) {
+	dir := t.TempDir()
+	rulesFile := filepath.Join(dir, "root-tun-dns.rules")
+	dirtyFile := filepath.Join(dir, "root-tun-dns.dirty")
+	require.NoError(t, os.WriteFile(rulesFile, []byte("inet 8999 2022 172.19.0.2/32\ninet_nop 9000\n"), 0o644))
+
+	iptPath := filepath.Join(dir, "iptables")
+	ip6Path := filepath.Join(dir, "ip6tables")
+	lockScript := "#!/bin/sh\necho \"xtables lock\" >&2\nexit 4\n"
+	require.NoError(t, os.WriteFile(iptPath, []byte(lockScript), 0o755))
+	require.NoError(t, os.WriteFile(ip6Path, []byte(lockScript), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origRuleDel := netlinkRuleDel
+	t.Cleanup(func() { netlinkRuleDel = origRuleDel })
+	var deletedNop bool
+	netlinkRuleDel = func(rule *netlink.Rule) error {
+		if rule.Type == unix.FR_ACT_NOP && rule.Priority == 9000 && !deletedNop {
+			deletedNop = true
+			return nil
+		}
+		return unix.ENOENT
+	}
+
+	h := rootDnsHijack{
+		rulesFile:     rulesFile,
+		iptablesPath:  iptPath,
+		ip6tablesPath: ip6Path,
+	}
+	h.cleanup()
+	require.True(t, deletedNop, "persisted inet_nop rule must be deleted during initial sweep")
+	require.False(t, h.cleaned)
+	require.FileExists(t, rulesFile, "rulesFile must be preserved when chain cleanup failed")
+	require.FileExists(t, dirtyFile, "dirty marker must be written when chain cleanup failed")
+
+	// Once iptables succeeds, a subsequent cleanup removes both rulesFile and dirtyFile.
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	h.cleanup()
+	require.True(t, h.cleaned)
+	_, err := os.Stat(rulesFile)
+	require.True(t, os.IsNotExist(err))
+	_, dirtyErr := os.Stat(dirtyFile)
+	require.True(t, os.IsNotExist(dirtyErr))
 }
 
 func TestApplyChainStepsAbortsOnRestoreLockOrFailedCleanup(t *testing.T) {

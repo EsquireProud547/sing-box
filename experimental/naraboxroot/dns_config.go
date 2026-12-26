@@ -30,6 +30,7 @@ var (
 
 type rootDnsConfig struct {
 	ifaceName              string
+	autoRoute              bool
 	autoRedirect           bool
 	autoRedirectInputMark  uint32
 	autoRedirectOutputMark uint32
@@ -181,6 +182,7 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 		defaultMark := parseOptionalMark(raw.Route.DefaultMark, defaultRootTunMark)
 		result = &rootDnsConfig{
 			ifaceName:              inb.InterfaceName,
+			autoRoute:              inb.AutoRoute,
 			autoRedirect:           inb.AutoRedirect,
 			autoRedirectInputMark:  parseAutoRedirectMarkForOS(inb.AutoRedirectInputMark, defaultInputMark, isAndroid),
 			autoRedirectOutputMark: parseAutoRedirectMarkForOS(inb.AutoRedirectOutputMark, defaultOutputMark, isAndroid),

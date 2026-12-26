@@ -23,7 +23,6 @@ import (
 )
 
 func TestParseRootDnsConfigListableAndModes(t *testing.T) {
-	t.Parallel()
 
 	singleStringCfg := []byte(`{
 		"inbounds": [
@@ -102,7 +101,6 @@ func TestParseRootDnsConfigListableAndModes(t *testing.T) {
 }
 
 func TestParseRootDnsConfigStrictDNSAddressAndAutoRoute(t *testing.T) {
-	t.Parallel()
 
 	// 1) dns_address only IPv4, TUN dual-stack: must NOT synthesize dns6 via Next().
 	cfg, err := parseRootDnsConfigForOS([]byte(`{
@@ -190,7 +188,6 @@ func TestParseRootDnsConfigStrictDNSAddressAndAutoRoute(t *testing.T) {
 }
 
 func TestParseUIDListAndRangesInvalidAndHex(t *testing.T) {
-	t.Parallel()
 
 	parsed, err := parseUIDListAndRanges(badoption.Listable[uint32]{1000}, badoption.Listable[string]{"0x10:0x20", "100:100"})
 	require.NoError(t, err)
@@ -207,7 +204,6 @@ func TestParseUIDListAndRangesInvalidAndHex(t *testing.T) {
 }
 
 func TestParseOptionalMarkEdgeCases(t *testing.T) {
-	t.Parallel()
 	const fallback = uint32(0x04000000)
 	require.Equal(t, fallback, parseOptionalMark(nil, fallback))
 	require.Equal(t, fallback, parseOptionalMark([]byte(`null`), fallback))
@@ -500,7 +496,6 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 }
 
 func TestAutoRedirectIPv6BlockMarksNonAndroidMatchesPacketMarkMask(t *testing.T) {
-	t.Parallel()
 	cfg := &rootDnsConfig{
 		autoRedirectInputMark:  tun.DefaultAutoRedirectInputMark,
 		autoRedirectOutputMark: tun.DefaultAutoRedirectOutputMark,
@@ -517,7 +512,6 @@ func TestAutoRedirectIPv6BlockMarksNonAndroidMatchesPacketMarkMask(t *testing.T)
 }
 
 func TestAutoRedirectOutputMarkMaskSharedBits(t *testing.T) {
-	t.Parallel()
 	mask := autoRedirectOutputMarkMask(0x2023, 0x2024, 0x2025)
 	require.Equal(t, uint32(0x2025), mask)
 	require.Equal(t, uint32(0x2024), uint32(0x2024)&mask)
@@ -525,7 +519,6 @@ func TestAutoRedirectOutputMarkMaskSharedBits(t *testing.T) {
 }
 
 func TestParseRootDnsConfigWarningsAndCounts(t *testing.T) {
-	t.Parallel()
 	cfg, err := parseRootDnsConfigForOS([]byte(`{
 		"inbounds": [
 			{
@@ -796,7 +789,6 @@ func TestRootDnsHijackIPv6TimeoutCleansUpIPv4(t *testing.T) {
 }
 
 func TestRunArgsValidationAndVersion(t *testing.T) {
-	t.Parallel()
 	require.NoError(t, RunArgs([]string{"version"}))
 	require.Error(t, RunArgs([]string{"narabox-root"}))
 	require.Error(t, RunArgs([]string{"narabox-root", "--unknown-flag"}))

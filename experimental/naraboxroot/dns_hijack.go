@@ -131,7 +131,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 		}
 		r.v4Touched = true
 		bypassExternalMark4 := cfg.mark != 0 && (!cfg.tunPrefix4.IsValid() || !cfg.tunPrefix4.Contains(cfg.dns4))
-		if err := r.setupIPv4(ctx, tunLink, cfg.dns4, cfg.mark, bypassExternalMark4, cfg.ruleIndex, appUID, cfg.excludedUIDRanges); err != nil {
+		if err := r.setupIPv4(ctx, tunLink, cfg.dns4, cfg.mark, bypassExternalMark4, cfg.autoRoute, cfg.ruleIndex, appUID, cfg.excludedUIDRanges); err != nil {
 			r.cleanup()
 			return E.Cause(err, "ipv4 dns hijack")
 		}
@@ -146,7 +146,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 				v6NatErr = E.New("previous ipv6 nat dns hijack cleanup did not complete")
 			} else {
 				bypassExternalMark6 := cfg.mark != 0 && (!cfg.tunPrefix6.IsValid() || !cfg.tunPrefix6.Contains(cfg.dns6))
-				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, bypassExternalMark6, cfg.ruleIndex, appUID, cfg.excludedUIDRanges)
+				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, bypassExternalMark6, cfg.autoRoute, cfg.ruleIndex, appUID, cfg.excludedUIDRanges)
 			}
 			if v6NatErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable: ", v6NatErr)
@@ -219,10 +219,31 @@ func (r *rootDnsHijack) addRouteAndRule(route *netlink.Route, rule *netlink.Rule
 	return nil
 }
 
-func (r *rootDnsHijack) addExternalDnsMarkGuard(family int, dst netip.Prefix, mark uint32, gotoPrio int) error {
-	if r.rulePrio < 2 || gotoPrio <= r.rulePrio {
+// sing-tun installs its auto_route nop anchor rule at ruleIndex + 10 (tun_linux.go nopPriority).
+const singTunAutoRouteNopOffset = 10
+
+func (r *rootDnsHijack) addExternalDnsMarkGuard(family int, dst netip.Prefix, mark uint32, autoRoute bool, ruleIndex int) error {
+	if r.rulePrio < 2 || ruleIndex <= r.rulePrio {
 		log.StdLogger().Warn("root dns hijack: custom dns_address ", dst.Addr(), " outside tun prefix with low iproute2_rule_index; cannot insert fwmark guard")
 		return nil
+	}
+	gotoPrio := ruleIndex
+	if autoRoute {
+		// Jump directly to sing-tun's nop rule (ruleIndex + 10) so marked outbound packets
+		// bypass both our rulePrio and sing-tun's TUN routing rules (ruleIndex..ruleIndex+9).
+		gotoPrio = ruleIndex + singTunAutoRouteNopOffset
+	} else {
+		// Without auto_route, sing-tun installs no policy rule at ruleIndex; in Linux
+		// fib_rules_lookup an unresolved FR_ACT_GOTO target falls through to the next rule
+		// (rulePrio). Install an explicit FR_ACT_NOP anchor rule at ruleIndex so goto resolves.
+		nop := netlink.NewRule()
+		nop.Family = family
+		nop.Priority = gotoPrio
+		nop.Type = unix.FR_ACT_NOP
+		if err := netlinkRuleAdd(nop); err != nil {
+			return err
+		}
+		r.addedRules = append(r.addedRules, nop)
 	}
 	guard := netlink.NewRule()
 	guard.Family = family
@@ -239,7 +260,7 @@ func (r *rootDnsHijack) addExternalDnsMarkGuard(family int, dst netip.Prefix, ma
 	return nil
 }
 
-func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns4 netip.Addr, mark uint32, bypassExternalMark bool, gotoPrio int, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns4 netip.Addr, mark uint32, bypassExternalMark bool, autoRoute bool, ruleIndex int, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns4.AsSlice(), Mask: net.CIDRMask(32, 32)},
@@ -255,7 +276,7 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 		return E.Cause(err, "add ipv4 dns route/rule")
 	}
 	if bypassExternalMark {
-		if err := r.addExternalDnsMarkGuard(unix.AF_INET, dnsPrefix, mark, gotoPrio); err != nil {
+		if err := r.addExternalDnsMarkGuard(unix.AF_INET, dnsPrefix, mark, autoRoute, ruleIndex); err != nil {
 			return E.Cause(err, "add ipv4 dns fwmark guard rule")
 		}
 	}
@@ -281,7 +302,7 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 	return applyChainSteps(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
-func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, bypassExternalMark bool, gotoPrio int, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, bypassExternalMark bool, autoRoute bool, ruleIndex int, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns6.AsSlice(), Mask: net.CIDRMask(128, 128)},
@@ -297,7 +318,7 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 		return E.Cause(err, "add ipv6 dns route/rule")
 	}
 	if bypassExternalMark {
-		if err := r.addExternalDnsMarkGuard(unix.AF_INET6, dnsPrefix, mark, gotoPrio); err != nil {
+		if err := r.addExternalDnsMarkGuard(unix.AF_INET6, dnsPrefix, mark, autoRoute, ruleIndex); err != nil {
 			return E.Cause(err, "add ipv6 dns fwmark guard rule")
 		}
 	}
@@ -391,7 +412,10 @@ func applyChainSteps(ctx context.Context, bin, table, hook, chain string, steps 
 		payload := buildIptablesRestoreScript(table, chain, steps)
 		if err := runIptablesRestoreContext(ctx, iptablesCommandTimeout, restoreBin, payload); err == nil {
 			return nil
-		} else if ctx.Err() != nil || isIptablesLockError(err) {
+		} else if ctx.Err() != nil {
+			// Callers invoke r.cleanup() immediately on context cancellation/timeout; skip a duplicate cleanup pass here.
+			return err
+		} else if isIptablesLockError(err) {
 			deleteChainFully(bin, table, hook, chain)
 			return err
 		} else if !deleteChainFully(bin, table, hook, chain) {
@@ -406,7 +430,9 @@ func applyChainSteps(ctx context.Context, bin, table, hook, chain string, steps 
 	}
 	for _, args := range steps {
 		if err := runIptablesContext(ctx, iptablesCommandTimeout, bin, args...); err != nil {
-			deleteChainFully(bin, table, hook, chain)
+			if ctx.Err() == nil {
+				deleteChainFully(bin, table, hook, chain)
+			}
 			return err
 		}
 	}
@@ -582,7 +608,20 @@ func (r *rootDnsHijack) cleanup() {
 	}
 	r.addedRoutes = nil
 
-	r.removeRulesFile()
+	// Only mark state clean and remove persisted rules/dirty markers when teardown completed
+	// within the cleanup budget without xtables lock failures. If teardown failed, retain
+	// root-tun-dns.rules and persist a root-tun-dns.dirty marker so Android's RootDaemonController
+	// knows not to skip residual shell cleanup after SIGTERM exit.
+	cleanOK = cleanOK && ctx.Err() == nil
+	if cleanOK {
+		r.removeRulesFile()
+		r.removeDirtyFile()
+		r.v4Touched = false
+		r.v6NatTouched = false
+		r.v6BlockTouched = false
+	} else {
+		r.writeDirtyFile()
+	}
 	r.tableIndex = 0
 	r.rulePrio = 0
 	r.dns4 = netip.Addr{}
@@ -591,16 +630,31 @@ func (r *rootDnsHijack) cleanup() {
 	r.v6NatActive = false
 	r.v6BlockActive = false
 	r.autoRedirectHijackActive = false
-	// Only mark state clean when teardown completed within the cleanup budget without xtables lock
-	// failures; otherwise keep cleaned=false and initialCleanDone=false so the next setup() sweeps all chains.
-	cleanOK = cleanOK && ctx.Err() == nil
-	if cleanOK {
-		r.v4Touched = false
-		r.v6NatTouched = false
-		r.v6BlockTouched = false
-	}
 	r.cleaned = cleanOK
 	r.initialCleanDone = cleanOK
+}
+
+func (r *rootDnsHijack) dirtyFilePath() string {
+	if r.rulesFile == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(r.rulesFile), "root-tun-dns.dirty")
+}
+
+func (r *rootDnsHijack) writeDirtyFile() {
+	dirtyPath := r.dirtyFilePath()
+	if dirtyPath == "" {
+		return
+	}
+	if err := writeRegularFileNoFollow(dirtyPath, []byte("dirty\n"), 0o644); err != nil {
+		log.StdLogger().Warn("root dns hijack: write dirty marker failed: ", err)
+	}
+}
+
+func (r *rootDnsHijack) removeDirtyFile() {
+	if dirtyPath := r.dirtyFilePath(); dirtyPath != "" {
+		_ = os.Remove(dirtyPath)
+	}
 }
 
 func (r *rootDnsHijack) saveRulesFile() {
@@ -609,6 +663,14 @@ func (r *rootDnsHijack) saveRulesFile() {
 	}
 	var sb strings.Builder
 	for _, rule := range r.addedRules {
+		if rule.Type == unix.FR_ACT_NOP && rule.Priority > 0 {
+			family := "inet_nop"
+			if rule.Family == unix.AF_INET6 {
+				family = "inet6_nop"
+			}
+			fmt.Fprintf(&sb, "%s %d\n", family, rule.Priority)
+			continue
+		}
 		if rule.Dst == (netip.Prefix{}) {
 			continue
 		}
@@ -677,6 +739,29 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() {
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		switch len(fields) {
+		case 2:
+			family := 0
+			switch fields[0] {
+			case "inet_nop":
+				family = unix.AF_INET
+			case "inet6_nop":
+				family = unix.AF_INET6
+			default:
+				continue
+			}
+			prio, err1 := strconv.Atoi(fields[1])
+			if err1 != nil || prio <= 0 {
+				continue
+			}
+			rule := netlink.NewRule()
+			rule.Family = family
+			rule.Priority = prio
+			rule.Type = unix.FR_ACT_NOP
+			for range maxChainDeletePasses {
+				if netlinkRuleDel(rule) != nil {
+					break
+				}
+			}
 		case 4:
 			family := 0
 			switch fields[0] {
