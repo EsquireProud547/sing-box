@@ -769,7 +769,7 @@ func TestRootDnsHijackIPv6TimeoutCleansUpIPv4(t *testing.T) {
 	writeFakeBinary(t, dir, "iptables")
 	writeFakeBinary(t, dir, "ndc")
 	ip6Script := filepath.Join(dir, "ip6tables")
-	require.NoError(t, os.WriteFile(ip6Script, []byte("#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"-D\" ] || [ \"$a\" = \"-F\" ] || [ \"$a\" = \"-X\" ]; then exit 0; fi; done\nexec sleep 30\n"), 0o755))
+	require.NoError(t, os.WriteFile(ip6Script, []byte("#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"-D\" ]; then exit 1; fi; if [ \"$a\" = \"-F\" ] || [ \"$a\" = \"-X\" ]; then exit 0; fi; done\nexec sleep 30\n"), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	oldSetupBudget := iptablesSetupBudget

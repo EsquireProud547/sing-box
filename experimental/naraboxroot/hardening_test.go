@@ -46,7 +46,6 @@ func TestRunIptablesContextTimeoutKillsHungCommand(t *testing.T) {
 }
 
 func TestRunIptablesRejectsWrapperGrandchildPipeHang(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "fake-iptables-spawn")
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nsleep 30 &\nexec sleep 30\n"), 0o755))
@@ -986,4 +985,97 @@ func TestIdleHeapTrimmerReclaimsAfterBurstAndHonorsCooldown(t *testing.T) {
 	reclaimable = 24 * 1024 * 1024
 	require.True(t, trimmer.maybeTrim(t0.Add(110*time.Second), 0))
 	require.Equal(t, 2, trimCalls)
+}
+
+func TestAutoRedirectDualStackDisableHijackFlushesDnsCache(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	ndcLog := filepath.Join(dir, "ndc.log")
+	ndcScript := "#!/bin/sh\necho \"$*\" >> " + ndcLog + "\nexit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ndc"), []byte(ndcScript), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = filemanager.WithDefault(ctx, dir, dir, -1, -1)
+	ctx = include.Context(ctx)
+
+	handler := &naraboxRootHandler{
+		ctx:      ctx,
+		cancel:   cancel,
+		stopChan: make(chan struct{}),
+		dnsHijack: rootDnsHijack{
+			rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+			iptablesPath:     filepath.Join(dir, "iptables"),
+			ip6tablesPath:    filepath.Join(dir, "ip6tables"),
+			cleaned:          true,
+			initialCleanDone: true,
+		},
+	}
+	started := daemon.NewStartedService(daemon.ServiceOptions{
+		Context:     ctx,
+		Handler:     handler,
+		LogMaxLines: 100,
+	})
+	defer started.Close()
+	handler.startedService = started
+
+	// Dual-stack auto_redirect with default dns_mode=hijack: sing-tun owns DNS hijack,
+	// so v4/v6Nat/v6Block are all false, yet autoRedirectHijackActive must track active hijack.
+	dualStackAutoRedirect := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"auto_redirect": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	require.NoError(t, handler.setupDnsHijack(ctx, dualStackAutoRedirect))
+	require.False(t, handler.dnsHijack.v4Active)
+	require.False(t, handler.dnsHijack.v6NatActive)
+	require.False(t, handler.dnsHijack.v6BlockActive)
+	require.True(t, handler.hasActiveDnsHijack())
+
+	// Reloading to a config with DNS hijack disabled must flush Android's DNS cache.
+	_ = os.Remove(ndcLog)
+	noHijackCfg := []byte(`{"outbounds":[{"type":"direct","tag":"direct"}]}`)
+	handler.reloadMu.Lock()
+	err := handler.applyConfigLocked(ctx, noHijackCfg)
+	handler.reloadMu.Unlock()
+	require.NoError(t, err)
+	require.False(t, handler.hasActiveDnsHijack())
+	ndcBytes, readErr := os.ReadFile(ndcLog)
+	require.NoError(t, readErr)
+	require.Contains(t, string(ndcBytes), "resolver flushdefaultif")
+}
+
+func TestDnsHijackSetupAbortsWhenCleanupFailed(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	restoreLog := filepath.Join(dir, "restore.log")
+	iptPath := filepath.Join(dir, "iptables")
+	ip6Path := filepath.Join(dir, "ip6tables")
+	lockScript := "#!/bin/sh\necho \"Another app is currently holding the xtables lock.\" >&2\nexit 4\n"
+	require.NoError(t, os.WriteFile(iptPath, []byte(lockScript), 0o755))
+	require.NoError(t, os.WriteFile(ip6Path, []byte(lockScript), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "iptables-restore"), []byte("#!/bin/sh\ncat >> "+restoreLog+"\nexit 0\n"), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h := rootDnsHijack{
+		rulesFile:     filepath.Join(dir, "root-tun-dns.rules"),
+		iptablesPath:  iptPath,
+		ip6tablesPath: ip6Path,
+		v4Touched:     true,
+		cleaned:       false,
+	}
+	cfg := []byte(`{"inbounds":[{"type":"tun","interface_name":"tun0","auto_route":true,"address":["172.19.0.1/30"]}]}`)
+	err := h.setup(context.Background(), cfg, 10000)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cleanup did not complete")
+	_, statErr := os.Stat(restoreLog)
+	require.True(t, os.IsNotExist(statErr), "setup() must not invoke iptables-restore when cleanup failed")
 }

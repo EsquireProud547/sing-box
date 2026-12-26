@@ -23,24 +23,28 @@ import (
 )
 
 type rootDnsHijack struct {
-	rulesFile        string
-	tableIndex       int
-	rulePrio         int
-	dns4             netip.Addr
-	dns6             netip.Addr
-	iptablesPath     string
-	ip6tablesPath    string
-	v4Active         bool
-	v6NatActive      bool
-	v6BlockActive    bool
-	v4Touched        bool
-	v6NatTouched     bool
-	v6BlockTouched   bool
-	addedRules       []*netlink.Rule
-	addedRoutes      []*netlink.Route
-	attempted        bool
-	cleaned          bool
-	initialCleanDone bool
+	rulesFile                string
+	tableIndex               int
+	rulePrio                 int
+	dns4                     netip.Addr
+	dns6                     netip.Addr
+	iptablesPath             string
+	ip6tablesPath            string
+	v4Active                 bool
+	v6NatActive              bool
+	v6BlockActive            bool
+	autoRedirectHijackActive bool
+	v4Touched                bool
+	v6NatTouched             bool
+	v6BlockTouched           bool
+	v4Dirty                  bool
+	v6NatDirty               bool
+	v6BlockDirty             bool
+	addedRules               []*netlink.Rule
+	addedRoutes              []*netlink.Route
+	attempted                bool
+	cleaned                  bool
+	initialCleanDone         bool
 }
 
 func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID int) error {
@@ -80,20 +84,25 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
 		if !cfg.dns6.IsValid() && r.ip6tablesPath != "" {
-			// sing-tun sets enableIPv6 = len(Inet6Address) > 0 and enables TPROXY on Android whenever
-			// enableIPv6 is true (even if dns_address is IPv4-only or the IPv6 prefix has no Next()).
-			exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, runtime.GOOS == "android", cfg.tunAddr6.IsValid())
-			r.v6BlockTouched = true
-			if err := r.setupIPv6Block(ctx, exemptions, appUID, cfg.excludedUIDRanges); err != nil {
-				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
-				if ctx.Err() != nil {
-					r.cleanup()
-					return E.Cause(ctx.Err(), "setup ipv6 dns block")
-				}
+			if r.v6BlockDirty {
+				log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 			} else {
-				r.v6BlockActive = true
+				// sing-tun sets enableIPv6 = len(Inet6Address) > 0 and enables TPROXY on Android whenever
+				// enableIPv6 is true (even if dns_address is IPv4-only or the IPv6 prefix has no Next()).
+				exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, runtime.GOOS == "android", cfg.tunAddr6.IsValid())
+				r.v6BlockTouched = true
+				if err := r.setupIPv6Block(ctx, exemptions, appUID, cfg.excludedUIDRanges); err != nil {
+					log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
+					if ctx.Err() != nil {
+						r.cleanup()
+						return E.Cause(ctx.Err(), "setup ipv6 dns block")
+					}
+				} else {
+					r.v6BlockActive = true
+				}
 			}
 		}
+		r.autoRedirectHijackActive = true
 		flushAndroidDnsCache()
 		return nil
 	}
@@ -110,6 +119,10 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 
 	fallbackBlockExemptions := []markExemption{{value: cfg.mark, mask: cfg.mark}}
 	if cfg.dns4.IsValid() {
+		if r.v4Dirty {
+			r.cleanup()
+			return E.New("previous ipv4 dns hijack cleanup did not complete")
+		}
 		if r.iptablesPath == "" {
 			r.cleanup()
 			return E.New("iptables binary not found for ipv4 dns hijack")
@@ -125,8 +138,14 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 	if r.ip6tablesPath != "" {
 		if cfg.dns6.IsValid() {
 			r.v6NatTouched = true
-			if err := r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, appUID, cfg.excludedUIDRanges); err != nil {
-				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable: ", err)
+			var v6NatErr error
+			if r.v6NatDirty {
+				v6NatErr = E.New("previous ipv6 nat dns hijack cleanup did not complete")
+			} else {
+				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, appUID, cfg.excludedUIDRanges)
+			}
+			if v6NatErr != nil {
+				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable: ", v6NatErr)
 				r.cleanupIPv6Nat()
 				if ctx.Err() != nil {
 					r.cleanup()
@@ -134,16 +153,20 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 				}
 				// Blocking ipv6 DNS only makes sense when an ipv4 DNS fallback exists.
 				if cfg.dns4.IsValid() {
-					log.StdLogger().Warn("blocking ipv6 dns to force ipv4 fallback")
-					r.v6BlockTouched = true
-					if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
-						log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
-						if ctx.Err() != nil {
-							r.cleanup()
-							return E.Cause(ctx.Err(), "setup ipv6 dns block")
-						}
+					if r.v6BlockDirty {
+						log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 					} else {
-						r.v6BlockActive = true
+						log.StdLogger().Warn("blocking ipv6 dns to force ipv4 fallback")
+						r.v6BlockTouched = true
+						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
+							log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
+							if ctx.Err() != nil {
+								r.cleanup()
+								return E.Cause(ctx.Err(), "setup ipv6 dns block")
+							}
+						} else {
+							r.v6BlockActive = true
+						}
 					}
 				} else {
 					log.StdLogger().Warn("root dns hijack: ipv6 nat unavailable and no ipv4 dns fallback, ipv6 dns hijack skipped")
@@ -151,6 +174,8 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 			} else {
 				r.v6NatActive = true
 			}
+		} else if r.v6BlockDirty {
+			log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 		} else {
 			r.v6BlockTouched = true
 			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
@@ -435,8 +460,10 @@ func (r *rootDnsHijack) cleanupIPv6Nat() {
 	}
 	if deleteChainFully(r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain) {
 		r.v6NatTouched = false
+		r.v6NatDirty = false
 	} else {
 		r.v6NatTouched = true
+		r.v6NatDirty = true
 		r.initialCleanDone = false
 	}
 
@@ -478,18 +505,27 @@ func (r *rootDnsHijack) cleanup() {
 	// auto_redirect mode while never leaking partially-installed chains.
 	fullSweep := !r.initialCleanDone
 	cleanOK := true
-	if fullSweep || r.v4Active || r.v4Touched {
-		if !deleteChainFullyContext(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain) {
+	if fullSweep || r.v4Active || r.v4Touched || r.v4Dirty {
+		if deleteChainFullyContext(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain) {
+			r.v4Dirty = false
+		} else {
+			r.v4Dirty = true
 			cleanOK = false
 		}
 	}
-	if fullSweep || r.v6NatActive || r.v6NatTouched {
-		if !deleteChainFullyContext(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain) {
+	if fullSweep || r.v6NatActive || r.v6NatTouched || r.v6NatDirty {
+		if deleteChainFullyContext(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain) {
+			r.v6NatDirty = false
+		} else {
+			r.v6NatDirty = true
 			cleanOK = false
 		}
 	}
-	if fullSweep || r.v6BlockActive || r.v6BlockTouched {
-		if !deleteChainFullyContext(ctx, r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain) {
+	if fullSweep || r.v6BlockActive || r.v6BlockTouched || r.v6BlockDirty {
+		if deleteChainFullyContext(ctx, r.ip6tablesPath, "filter", "OUTPUT", naraboxDnsV6BlockChain) {
+			r.v6BlockDirty = false
+		} else {
+			r.v6BlockDirty = true
 			cleanOK = false
 		}
 	}
@@ -512,6 +548,7 @@ func (r *rootDnsHijack) cleanup() {
 	r.v4Active = false
 	r.v6NatActive = false
 	r.v6BlockActive = false
+	r.autoRedirectHijackActive = false
 	// Only mark state clean when teardown completed within the cleanup budget without xtables lock
 	// failures; otherwise keep cleaned=false and initialCleanDone=false so the next setup() sweeps all chains.
 	cleanOK = cleanOK && ctx.Err() == nil
