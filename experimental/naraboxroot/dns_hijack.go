@@ -3,6 +3,7 @@
 package naraboxroot
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -113,7 +115,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 	}
 
 	r.tableIndex = cfg.tableIndex
-	r.rulePrio = max(cfg.ruleIndex-1, 100)
+	r.rulePrio = max(cfg.ruleIndex-1, 1)
 	r.dns4 = cfg.dns4
 	r.dns6 = cfg.dns6
 
@@ -128,7 +130,8 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 			return E.New("iptables binary not found for ipv4 dns hijack")
 		}
 		r.v4Touched = true
-		if err := r.setupIPv4(ctx, tunLink, cfg.dns4, cfg.mark, appUID, cfg.excludedUIDRanges); err != nil {
+		bypassExternalMark4 := cfg.mark != 0 && (!cfg.tunPrefix4.IsValid() || !cfg.tunPrefix4.Contains(cfg.dns4))
+		if err := r.setupIPv4(ctx, tunLink, cfg.dns4, cfg.mark, bypassExternalMark4, cfg.ruleIndex, appUID, cfg.excludedUIDRanges); err != nil {
 			r.cleanup()
 			return E.Cause(err, "ipv4 dns hijack")
 		}
@@ -142,7 +145,8 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 			if r.v6NatDirty {
 				v6NatErr = E.New("previous ipv6 nat dns hijack cleanup did not complete")
 			} else {
-				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, appUID, cfg.excludedUIDRanges)
+				bypassExternalMark6 := cfg.mark != 0 && (!cfg.tunPrefix6.IsValid() || !cfg.tunPrefix6.Contains(cfg.dns6))
+				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, bypassExternalMark6, cfg.ruleIndex, appUID, cfg.excludedUIDRanges)
 			}
 			if v6NatErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable: ", v6NatErr)
@@ -215,19 +219,45 @@ func (r *rootDnsHijack) addRouteAndRule(route *netlink.Route, rule *netlink.Rule
 	return nil
 }
 
-func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns4 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) addExternalDnsMarkGuard(family int, dst netip.Prefix, mark uint32, gotoPrio int) error {
+	if r.rulePrio < 2 || gotoPrio <= r.rulePrio {
+		log.StdLogger().Warn("root dns hijack: custom dns_address ", dst.Addr(), " outside tun prefix with low iproute2_rule_index; cannot insert fwmark guard")
+		return nil
+	}
+	guard := netlink.NewRule()
+	guard.Family = family
+	guard.Priority = r.rulePrio - 1
+	guard.Dst = dst
+	guard.Mark = mark
+	guard.MarkSet = true
+	guard.Mask = int(int32(mark))
+	guard.Goto = gotoPrio
+	if err := netlinkRuleAdd(guard); err != nil {
+		return err
+	}
+	r.addedRules = append(r.addedRules, guard)
+	return nil
+}
+
+func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns4 netip.Addr, mark uint32, bypassExternalMark bool, gotoPrio int, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns4.AsSlice(), Mask: net.CIDRMask(32, 32)},
 		Table:     r.tableIndex,
 	}
+	dnsPrefix := netip.PrefixFrom(dns4, 32)
 	rule := netlink.NewRule()
 	rule.Family = unix.AF_INET
 	rule.Priority = r.rulePrio
-	rule.Dst = netip.PrefixFrom(dns4, 32)
+	rule.Dst = dnsPrefix
 	rule.Table = r.tableIndex
 	if err := r.addRouteAndRule(route, rule); err != nil {
 		return E.Cause(err, "add ipv4 dns route/rule")
+	}
+	if bypassExternalMark {
+		if err := r.addExternalDnsMarkGuard(unix.AF_INET, dnsPrefix, mark, gotoPrio); err != nil {
+			return E.Cause(err, "add ipv4 dns fwmark guard rule")
+		}
 	}
 
 	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
@@ -251,19 +281,25 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 	return applyChainSteps(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
-func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, bypassExternalMark bool, gotoPrio int, appUID int, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns6.AsSlice(), Mask: net.CIDRMask(128, 128)},
 		Table:     r.tableIndex,
 	}
+	dnsPrefix := netip.PrefixFrom(dns6, 128)
 	rule := netlink.NewRule()
 	rule.Family = unix.AF_INET6
 	rule.Priority = r.rulePrio
-	rule.Dst = netip.PrefixFrom(dns6, 128)
+	rule.Dst = dnsPrefix
 	rule.Table = r.tableIndex
 	if err := r.addRouteAndRule(route, rule); err != nil {
 		return E.Cause(err, "add ipv6 dns route/rule")
+	}
+	if bypassExternalMark {
+		if err := r.addExternalDnsMarkGuard(unix.AF_INET6, dnsPrefix, mark, gotoPrio); err != nil {
+			return E.Cause(err, "add ipv6 dns fwmark guard rule")
+		}
 	}
 
 	markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
@@ -355,12 +391,13 @@ func applyChainSteps(ctx context.Context, bin, table, hook, chain string, steps 
 		payload := buildIptablesRestoreScript(table, chain, steps)
 		if err := runIptablesRestoreContext(ctx, iptablesCommandTimeout, restoreBin, payload); err == nil {
 			return nil
-		} else if ctx.Err() != nil {
+		} else if ctx.Err() != nil || isIptablesLockError(err) {
 			deleteChainFully(bin, table, hook, chain)
 			return err
+		} else if !deleteChainFully(bin, table, hook, chain) {
+			// Do not fall back to sequential -I OUTPUT 1 insertions on a dirty/locked chain.
+			return E.Cause(err, "cleanup chain after iptables-restore failure")
 		}
-		// Restore unavailable or incompatible flags (e.g. legacy wrapper without -w): fall back cleanly.
-		deleteChainFully(bin, table, hook, chain)
 	}
 
 	_ = runIptablesContext(ctx, iptablesCommandTimeout, bin, "-w", "2", "-t", table, "-N", chain)
@@ -530,6 +567,11 @@ func (r *rootDnsHijack) cleanup() {
 		}
 	}
 
+	// On initial cleanup, also remove any stale kernel rules persisted by a previously crashed
+	// daemon before removing root-tun-dns.rules so old policy rules never leak permanently.
+	if fullSweep {
+		r.cleanupPersistedRulesFile()
+	}
 	// Delete only the exact netlink rules/routes added by this instance.
 	for _, rule := range r.addedRules {
 		_ = netlinkRuleDel(rule)
@@ -568,6 +610,14 @@ func (r *rootDnsHijack) saveRulesFile() {
 	var sb strings.Builder
 	for _, rule := range r.addedRules {
 		if rule.Dst == (netip.Prefix{}) {
+			continue
+		}
+		if rule.Goto > 0 {
+			family := "inet_goto"
+			if rule.Family == unix.AF_INET6 {
+				family = "inet6_goto"
+			}
+			fmt.Fprintf(&sb, "%s %d %d 0x%x %s\n", family, rule.Priority, rule.Goto, rule.Mark, rule.Dst.String())
 			continue
 		}
 		family := "inet"
@@ -610,9 +660,87 @@ func writeRegularFileNoFollow(path string, data []byte, perm os.FileMode) error 
 	return err
 }
 
+func (r *rootDnsHijack) cleanupPersistedRulesFile() {
+	if r.rulesFile == "" {
+		return
+	}
+	f, err := os.OpenFile(r.rulesFile, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
+		return
+	}
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		switch len(fields) {
+		case 4:
+			family := 0
+			switch fields[0] {
+			case "inet":
+				family = unix.AF_INET
+			case "inet6":
+				family = unix.AF_INET6
+			default:
+				continue
+			}
+			prio, err1 := strconv.Atoi(fields[1])
+			table, err2 := strconv.Atoi(fields[2])
+			dst, err3 := netip.ParsePrefix(fields[3])
+			if err1 != nil || err2 != nil || err3 != nil || prio <= 0 || table <= 0 {
+				continue
+			}
+			rule := netlink.NewRule()
+			rule.Family = family
+			rule.Priority = prio
+			rule.Table = table
+			rule.Dst = dst
+			for range maxChainDeletePasses {
+				if netlinkRuleDel(rule) != nil {
+					break
+				}
+			}
+		case 5:
+			family := 0
+			switch fields[0] {
+			case "inet_goto":
+				family = unix.AF_INET
+			case "inet6_goto":
+				family = unix.AF_INET6
+			default:
+				continue
+			}
+			prio, err1 := strconv.Atoi(fields[1])
+			gotoPrio, err2 := strconv.Atoi(fields[2])
+			markVal, err3 := strconv.ParseUint(fields[3], 0, 32)
+			dst, err4 := netip.ParsePrefix(fields[4])
+			if err1 != nil || err2 != nil || err3 != nil || err4 != nil || prio <= 0 || gotoPrio <= 0 {
+				continue
+			}
+			rule := netlink.NewRule()
+			rule.Family = family
+			rule.Priority = prio
+			rule.Goto = gotoPrio
+			rule.Mark = uint32(markVal)
+			rule.MarkSet = true
+			rule.Mask = int(int32(uint32(markVal)))
+			rule.Dst = dst
+			for range maxChainDeletePasses {
+				if netlinkRuleDel(rule) != nil {
+					break
+				}
+			}
+		}
+	}
+}
+
 func (r *rootDnsHijack) removeRulesFile() {
 	if r.rulesFile != "" {
 		_ = os.Remove(r.rulesFile)
+		_ = os.Remove(r.rulesFile + ".tmp")
 	}
 }
 

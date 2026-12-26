@@ -448,6 +448,12 @@ func Run(opts Options) error {
 		_ = grpcServer.Serve(listener)
 	}()
 
+	if ctx.Err() != nil {
+		grpcServer.Stop()
+		if stopped, stopErr := startupInterrupted(); stopped {
+			return stopErr
+		}
+	}
 	if err := os.Rename(stagingSockPath, sockPath); err != nil {
 		grpcServer.Stop()
 		failCleanup()

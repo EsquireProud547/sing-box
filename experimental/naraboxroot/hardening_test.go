@@ -4,6 +4,7 @@ package naraboxroot
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -276,7 +277,8 @@ func TestApplyChainStepsUsesIptablesRestoreAtomicallyAndFallsBack(t *testing.T) 
 	restoreLog := filepath.Join(dir, "restore.stdin")
 	iptLog := filepath.Join(dir, "ipt.log")
 
-	require.NoError(t, os.WriteFile(iptPath, []byte("#!/bin/sh\necho \"$*\" >> "+iptLog+"\nexit 0\n"), 0o755))
+	iptScript := "#!/bin/sh\necho \"$*\" >> " + iptLog + "\ncase \" $* \" in\n  *\" -D \"*) exit 1 ;;\nesac\nexit 0\n"
+	require.NoError(t, os.WriteFile(iptPath, []byte(iptScript), 0o755))
 	require.NoError(t, os.WriteFile(restorePath, []byte("#!/bin/sh\ncat > "+restoreLog+"\nexit 0\n"), 0o755))
 
 	steps := [][]string{
@@ -1078,4 +1080,142 @@ func TestDnsHijackSetupAbortsWhenCleanupFailed(t *testing.T) {
 	require.Contains(t, err.Error(), "cleanup did not complete")
 	_, statErr := os.Stat(restoreLog)
 	require.True(t, os.IsNotExist(statErr), "setup() must not invoke iptables-restore when cleanup failed")
+}
+
+func TestCleanupRemovesPersistedRulesFileEntriesBeforeUnlink(t *testing.T) {
+	dir := t.TempDir()
+	rulesFile := filepath.Join(dir, "root-tun-dns.rules")
+	rulesTmp := rulesFile + ".tmp"
+	require.NoError(t, os.WriteFile(rulesFile, []byte(
+		"inet 8999 2022 172.19.0.2/32\n"+
+			"inet_goto 8998 9000 0x4000000 1.1.1.1/32\n"+
+			"inet6 8999 2022 fdfe:dcba:9876::2/128\n"+
+			"inet6_goto 8998 9000 0x4000000 2606:4700:4700::1111/128\n",
+	), 0o644))
+	require.NoError(t, os.WriteFile(rulesTmp, []byte("stale"), 0o644))
+
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origRuleDel := netlinkRuleDel
+	t.Cleanup(func() { netlinkRuleDel = origRuleDel })
+	seen := make(map[string]int)
+	var deleted []*netlink.Rule
+	netlinkRuleDel = func(rule *netlink.Rule) error {
+		key := fmt.Sprintf("%d:%d:%d:%d:%x:%s", rule.Family, rule.Priority, rule.Table, rule.Goto, rule.Mark, rule.Dst.String())
+		seen[key]++
+		if seen[key] == 1 {
+			copied := *rule
+			deleted = append(deleted, &copied)
+			return nil
+		}
+		return unix.ENOENT
+	}
+
+	h := rootDnsHijack{
+		rulesFile:     rulesFile,
+		iptablesPath:  filepath.Join(dir, "iptables"),
+		ip6tablesPath: filepath.Join(dir, "ip6tables"),
+	}
+	h.cleanup()
+
+	require.Len(t, deleted, 4)
+	require.Equal(t, 8999, deleted[0].Priority)
+	require.Equal(t, 2022, deleted[0].Table)
+	require.Equal(t, "172.19.0.2/32", deleted[0].Dst.String())
+	require.Equal(t, 8998, deleted[1].Priority)
+	require.Equal(t, 9000, deleted[1].Goto)
+	require.Equal(t, uint32(0x4000000), deleted[1].Mark)
+	require.Equal(t, "1.1.1.1/32", deleted[1].Dst.String())
+	require.Equal(t, unix.AF_INET6, deleted[2].Family)
+	require.Equal(t, unix.AF_INET6, deleted[3].Family)
+	require.Equal(t, 9000, deleted[3].Goto)
+
+	_, err := os.Stat(rulesFile)
+	require.True(t, os.IsNotExist(err))
+	_, tmpErr := os.Stat(rulesTmp)
+	require.True(t, os.IsNotExist(tmpErr))
+
+	// Symlinked rules file must not be followed during persisted rule cleanup.
+	outside := filepath.Join(dir, "outside.rules")
+	require.NoError(t, os.WriteFile(outside, []byte("inet 8999 2022 172.19.0.2/32\n"), 0o644))
+	require.NoError(t, os.Symlink(outside, rulesFile))
+	deleted = nil
+	seen = make(map[string]int)
+	h.initialCleanDone = false
+	h.cleanup()
+	require.Empty(t, deleted, "symlinked rules file must not be parsed")
+}
+
+func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	rulesFile := filepath.Join(dir, "root-tun-dns.rules")
+	h := rootDnsHijack{
+		rulesFile:     rulesFile,
+		iptablesPath:  filepath.Join(dir, "iptables"),
+		ip6tablesPath: filepath.Join(dir, "ip6tables"),
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"iproute2_rule_index": 50,
+			"address": ["172.19.0.1/30"],
+			"dns_address": ["1.1.1.1"]
+		}],
+		"route": {
+			"default_mark": "0x04000000"
+		}
+	}`)
+	require.NoError(t, h.setup(context.Background(), cfg, 10000))
+	require.Equal(t, 49, h.rulePrio)
+	require.Len(t, h.addedRules, 2)
+	require.Equal(t, 49, h.addedRules[0].Priority)
+	require.Equal(t, "1.1.1.1/32", h.addedRules[0].Dst.String())
+	require.Equal(t, 48, h.addedRules[1].Priority)
+	require.Equal(t, 50, h.addedRules[1].Goto)
+	require.Equal(t, uint32(0x04000000), h.addedRules[1].Mark)
+	require.Equal(t, "1.1.1.1/32", h.addedRules[1].Dst.String())
+
+	saved, err := os.ReadFile(rulesFile)
+	require.NoError(t, err)
+	require.Contains(t, string(saved), "inet 49 2022 1.1.1.1/32")
+	require.Contains(t, string(saved), "inet_goto 48 50 0x4000000 1.1.1.1/32")
+}
+
+func TestApplyChainStepsAbortsOnRestoreLockOrFailedCleanup(t *testing.T) {
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	iptPath := filepath.Join(dir, "iptables")
+	restorePath := filepath.Join(dir, "iptables-restore")
+
+	// Case 1: iptables-restore hits xtables lock (exit 4) -> must abort without sequential -I OUTPUT 1.
+	require.NoError(t, os.WriteFile(restorePath, []byte("#!/bin/sh\necho \"xtables lock\" >&2\nexit 4\n"), 0o755))
+	require.NoError(t, os.WriteFile(iptPath, []byte("#!/bin/sh\necho \"$*\" >> "+iptLog+"\nexit 1\n"), 0o755))
+	steps := [][]string{
+		{"-w", "2", "-t", "nat", "-I", "OUTPUT", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsOutChain},
+	}
+	err := applyChainSteps(context.Background(), iptPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
+	require.Error(t, err)
+	logBytes, _ := os.ReadFile(iptLog)
+	require.NotContains(t, string(logBytes), "-I OUTPUT 1")
+
+	// Case 2: iptables-restore fails with generic error, then deleteChainFully hits xtables lock -> must abort.
+	_ = os.Remove(iptLog)
+	require.NoError(t, os.WriteFile(restorePath, []byte("#!/bin/sh\necho \"unsupported flag\" >&2\nexit 2\n"), 0o755))
+	require.NoError(t, os.WriteFile(iptPath, []byte("#!/bin/sh\necho \"$*\" >> "+iptLog+"\necho \"xtables lock\" >&2\nexit 4\n"), 0o755))
+	err = applyChainSteps(context.Background(), iptPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cleanup chain after iptables-restore failure")
+	logBytes, _ = os.ReadFile(iptLog)
+	require.NotContains(t, string(logBytes), "-I OUTPUT 1")
 }

@@ -39,6 +39,8 @@ type rootDnsConfig struct {
 	mark                   uint32
 	tunAddr4               netip.Addr
 	tunAddr6               netip.Addr
+	tunPrefix4             netip.Prefix
+	tunPrefix6             netip.Prefix
 	dns4                   netip.Addr
 	dns6                   netip.Addr
 	excludedUIDRanges      []ranges.Range[uint32]
@@ -188,6 +190,8 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 			mark:                   defaultMark,
 			tunAddr4:               firstPrefixAddr(inet4Prefixes),
 			tunAddr6:               firstPrefixAddr(inet6Prefixes),
+			tunPrefix4:             firstPrefix(inet4Prefixes),
+			tunPrefix6:             firstPrefix(inet6Prefixes),
 			dns4:                   dns4,
 			dns6:                   dns6,
 			excludedUIDRanges:      excludedRanges,
@@ -202,6 +206,13 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 		result.hijackTunCount = hijackTunCount
 	}
 	return result, nil
+}
+
+func firstPrefix(prefixes []netip.Prefix) netip.Prefix {
+	if len(prefixes) == 0 {
+		return netip.Prefix{}
+	}
+	return prefixes[0]
 }
 
 func firstPrefixAddr(prefixes []netip.Prefix) netip.Addr {
