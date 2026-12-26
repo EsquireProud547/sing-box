@@ -2,6 +2,46 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-27 — 第十四轮全面自主审计实证 Bug 修复、单测扩充与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **清理健壮性与零 mark 语义修复**（`dns_hijack.go`、`dns_config.go`、`run.go`）：
+  - `deleteChainFullyContext()` 对 `-F`/`-X` 返回的非缺失链错误（如 `Too many links`、`Device or resource busy`）置 `cleanOK = false`，避免误删 `root-tun-dns.dirty`；
+  - `setupIPv6Block()` 在非超时/取消错误（如 xtables 锁冲突或顺序回退中途失败）时新增 `cleanupIPv6BlockOnSetupFailure()`，清理失败时置 `v6BlockDirty = true`、`initialCleanDone = false` 并写 `root-tun-dns.dirty`；
+  - `parseRootDnsConfigForOS()` 在未配置 `route.default_mark` 时不再臆测回退 `0x04000000`（移除未用常量 `defaultRootTunMark`），当 `mark == 0` 时跳过 `-m mark --mark 0x0/0x0 -j RETURN`（避免误放行全部 DNS 流量）并打 Warn 仅依赖 `uid 0` 豁免。
+- **单测扩展至 64 例**（`hardening_test.go`）：新增 `TestDeleteChainFullyFailsOnTooManyLinks`、`TestSetupIPv6BlockLockErrorMarksDirty`、`TestUnsetDefaultMarkOmitsZeroMarkRule`。
+
+**Android 客户端（`clients/android`）**
+- **FD 泄漏、Root 清理上限、生命周期竞态与网络监控修复**（`Files.kt`、`RootDaemonController.kt`、`RootTunService.kt`、`BoxService.kt`、`DefaultNetworkMonitor.kt`、`Application.kt`、`LibsuConfig.kt`、`RootClient.kt`、`RootPackageResolver.kt`、`VpnPackagePolicy.kt`、`UpdateProfileWork.kt`）：
+  - `File.writeTextAtomically(..., ownerOnly = true)` 在 `finally` 中显式 `Os.close(ownerFd)`，修复 `FileOutputStream(FileDescriptor)` 不关闭原生 FD 导致的永久文件描述符泄漏；
+  - `RootDaemonController.buildResidualCleanupScript()` 将 `ip rule del` 清理循环上限由 `32` 提高至 `1024`（覆盖多应用 UID 排除规则挂在同一 priority 的场景），并同步在 `clean_chain` 对 `-F`/`-X` 非缺失链错误置 `clean_rc=1`；
+  - `RootDaemonController.start()` 新增 `onGenerationAssigned` 回调尽早同步 `activeLaunchGeneration`，`RootTunService.onDestroy()` 兜底回退当前非零代际，消除启动期 `onDestroy` 以 `expectedGeneration = null` 误杀新守护进程的竞态；
+  - `BoxService` 补齐 `stopInProgress` 守卫防止 `onDestroy()` 提前把 `activeServiceStatus` 翻回 `Stopped`，并在 `serviceStop()` 中经 `synchronized(commandServerLock)` 读取 `commandServer`；
+  - `DefaultNetworkMonitor` 增加 `deliveryLock` 串行化缓存更新与 `listener.use { updateDefaultInterface(...) }` 派发，消除并发切网乱序覆盖并污染去重缓存的问题；
+  - `Application.setupLibbox()` 将 `syncCommandSocketPathFromState()` 移入 `setupAccess.withLock` 内、`setupCompleted = true` 之前，消除冷启动并发拨错 socket 竞态；
+  - `LibsuConfig.ensure()` 改为 `synchronized(this)` 互斥初始化，消除并发创建未配置 `FLAG_MOUNT_MASTER` 主 Shell 的竞态；
+  - `RootClient.bindService()` 所有 `resume`/`resumeWithException` 增加 `continuation.isActive` 守卫，防止远程服务重连二次 resume 崩溃；
+  - `RootPackageResolver.parsePackageListOutput()` 过滤负 UID（如 `uid:-1`），并增加单调 `cacheGeneration` 防止 `invalidateCache()` 后被在途旧查询覆盖缓存；
+  - `VpnPackagePolicy.normalize()`（及 `BoxService`/`RuntimeTunInjector` VPN 分支）忽略非 0 用户的 `#userId` 条目，避免双开/工作空间选择在 VPN 模式下错配至主用户；
+  - `UpdateProfileWork.doWork()` 入口先调用 `Application.application.setupLibbox()`，写盘与更新前重查 `ProfileManager.get(profile.id)` 避免重建已删配置或覆盖并发编辑。
+- **1.15 Schema 合并、覆写补丁与 TUN 注入修复**（`ProfileMerger.kt`、`DeclarativePatcher.kt`、`RuntimeTunInjector.kt`、`YamlJsonCodec.kt`、`OverrideManager.kt`、`ProfileManager.kt`）：
+  - `ProfileMerger` 仅对 `services` 中 `type == "usbip-client"` 重映射顶层 `detour`（保护 `api`/`derp`/`ssm-api`/`usbip-server`/`hysteria-realm` 的 `ListenOptions.detour` 入站引用）；在 `profileIdx == 0` 结束后立即重映射 `baseBuiltInOutbounds`，使副配置内置出站去重基于最终 `detour` 比较；
+  - `DeclarativePatcher` 将 `+key`/`key-start`/`key+`/`key-end` 统一改为 `asJsonArray(patchValue)` 避免 YAML 空块注入 `JsonNull`；`mergeTagKeyedArray()` 匹配并处理全部相交的多 tag 条目，消除 1.15 数组 tag `_delete`/`_replace` 残留重复项；
+  - `RuntimeTunInjector` 从 `NON_BYPASSABLE_DIRECT_KEYS` 移除 `routing_mark`（`auto_redirect` 必定剥离 `routing_mark`，使带 `routing_mark` 的纯 `direct` 可正常升级为 `action: "bypass"`）；`dnsMode == "disabled"` 时不注入 `dns_address`（同步更新 `hasNonDefaultTuning()`）；在 `VPN`/`ROOT_TUN` 两种模式下强制 `stack == "system"` 均剥离 `multi_queue`；网卡过滤校验 `isValidInterfaceName()`；`default_mark` 仅对 `0x` 前缀做十六进制解析；`parsePrefixLength()` 拒绝前导零；修复 `::ffff:0.0.0.0/128` 路由前缀上限；
+  - `YamlJsonCodec.jsonElementToAny()` 优先尝试 `toBigIntegerOrNull()` 保留超过 `Long.MAX_VALUE` 的整数精度；
+  - `OverrideManager` 在 `readContent()` 捕获 `FileNotFoundException`，`delete()`/`update()` 以 DB 最新 `existing.path` 为准清理旧文件；`ProfileManager.callbacks` 增加 `synchronized(callbacks)` 保护。
+- **Compose UI 与 ViewModel 健壮性修复**（`MainActivity.kt`、`ServiceSettingsScreen.kt`、`DashboardViewModel.kt`、`OverrideListScreen.kt`、`ScriptOptionsSheet.kt`、`ProfileOverrideScreen.kt`、`PerAppProxyScreen.kt`、`EditOverrideScreen.kt`、`EditProfileViewModel.kt`、`values*/strings.xml`）：
+  - `MainActivity.startService0()` 增加 `ServiceTransitions.isSwitchingMode.value` 守卫并捕获 `RootClient.checkRootAvailable()` 异常；
+  - `ServiceSettingsScreen` 切往 VPN 统一走 `GlobalEventBus.tryEmit(UiEvent.RequestStartService)` 避免 `VpnService.prepare()` 主线程未捕获异常；同步开机脚本期间禁用模式切换并在完成后复核 `Settings.runMode == ServiceMode.ROOT_TUN`；网卡过滤弹窗增加 `isValidInterfaceName()` 校验；本地化 `tun_mtu_invalid`（中英双语）；
+  - `DashboardViewModel.applySelectedProfile()` 仅在确认停服完成（`ROOT_TUN` 走 `ServiceTransitions.stopEverything()`）后再发 `RequestStartService`；
+  - `OverrideListScreen.reloadList()` 取消前序在途加载；`ScriptOptionsSheet` 将互斥锁与版本号提升至文件级按 `overrideId` 隔离并在失败时弹 Toast；`ProfileOverrideScreen` 串行化设置写入与扫描/重载；`PerAppProxyScreen` 为 `Settings.perAppProxyList` 写入增加互斥与最新版本守卫；`EditOverrideScreen` 在 ViewModel 记录 `savedOverrideId`/`savedSuccessfully` 防止保存中途旋转重复创建；`EditProfileViewModel` 同步 trim 后的 `customUserAgent` 至 UI 状态。
+- **单测扩展至 15 类 147 例**：扩充 `RootPackageResolverTest.kt`、`VpnPackagePolicyTest.kt`、`RootDaemonControllerScriptTest.kt`、`DeclarativePatcherTest.kt`、`ProfileMergerTest.kt`、`RuntimeTunInjectorTest.kt`、`YamlJsonCodecTest.kt`。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/` 通过（64 例，20.537s）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认 tags / `android/arm64` 全部编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` `26,105,399` bytes / 25M、`libbox-legacy.aar` `21,433,756` bytes / 21M、`libboxcore.so` `5,872` bytes / 5.8K，`narabox_run_root` 导出校验通过）。
+- Android：`./gradlew :app:spotlessCheck :app:compileOtherDebugKotlin :app:compileOtherLegacyDebugKotlin :app:compilePlayDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug :app:assembleOtherRelease` 全部通过（15 类 147 例 0 失败 0 跳过）；Debug APK（`112,344,958` bytes / 107M）与 Release APK（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,521,712` bytes / 34M，R8 + `lintVital` + 签名）全部构建成功。
+
 ## 2026-12-27 — 第十三轮 TUN 性能/资源优化与同类问题深度修复、单测扩充及全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**

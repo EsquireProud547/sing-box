@@ -74,7 +74,7 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
 - **触发条件**：解析 JSON 中第一个 `type == "tun"` 的 inbound，要求其 `auto_route` 或 `auto_redirect` 为真（或者显式指定了 `dns_mode`），且计算出的 `dns_mode` 为 `hijack`（`auto_route: true` 时 `dns_mode` 默认为 `hijack`）。不满足条件则不装 iptables 规则；存在多个 `dns_mode: hijack` 的 tun inbound 时只为第一个安装并打 Warn。
 - **地址与标记对齐上游 sing-tun**：
   - TUN DNS 地址优先取 `dns_address`（严格过滤并 `.Unmap()`，与 sing-tun 行为一致），未指定时取 `address`（同步兼容已废弃的 `inet4_address`/`inet6_address`）对应网段的 `.Next()`（仅当该地址族有 TUN 前缀时）；策略路由规则优先级为 `max(iproute2_rule_index - 1, 1)`，若 `dns_address` 位于 TUN 网段之外，还会在 `rulePrio - 1` 安装 `fwmark <mark>/<mark> to <dns> goto <target>` 豁免规则防止出站 DNS 流量回环（`auto_route: true` 时跳转到 `sing-tun` 的 `nopPriority = ruleIndex + 10` 以绕开整个 TUN 路由规则块；`auto_route: false` 时在 `ruleIndex` 安装显式 `FR_ACT_NOP` 锚点规则确保 `FR_ACT_GOTO` 目标可解析）。
-  - `fwmark`：默认 `0x04000000`（`defaultRootTunMark`），Android 保留掩码 `0xE31FFFFF` 用于避让系统标记。
+  - `fwmark`：读取配置中的 `route.default_mark`（Android `RuntimeTunInjector` 在 `auto_redirect: false` 时默认注入 `0x04000000`）；未设置（`0`）时跳过 `--mark` 规则并打 Warn，仅依赖 `uid 0` 豁免；Android 保留掩码 `0xE31FFFFF` 用于避让系统标记。
   - 自动排除 `exclude_uid` / `exclude_uid_range` 与自身 App UID，避免代理循环；UID range 解析支持十进制与 `0x` 前缀，`start > end` 视为非法并拒绝该配置（比上游严格，避免 `ranges.Revert` 异常把全部 UID 纳入排除）。
 - **iptables 链**：
   - `narabox-dns-out`：IPv4/通用 DNS 输出重定向链。`OUTPUT` 钩子仅匹配 `-p udp --dport 53` 与 `-p tcp --dport 53` 才跳入该链（非 DNS 连接彻底跳过链内 mark/CIDR/owner 检查），链首 `-o lo -j RETURN` 短路本机流量，owner UID 豁免经 `ranges.Merge` 合并为最少连续区间；与上游本地绕过语义对齐：RETURN `127.0.0.0/8`、`169.254.0.0/16`、`224.0.0.0/4`、`255.255.255.255`（IPv6 为 `::1/128`、`fe80::/10`、`ff00::/8`），且 DNAT 规则带 `! -o lo`，不劫持发往本机/局域网服务的 DNS。
