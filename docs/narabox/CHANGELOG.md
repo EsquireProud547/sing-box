@@ -2,6 +2,26 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-26 — 服务设置 P0 可配置项补全、候选自动发现与生效配置预览
+
+**Android 客户端（`clients/android`）**
+- **补全“仅代理模式（No TUN / `ServiceMode.NORMAL`）”**（`ServiceSettingsScreen.kt`、`RuntimeTunInjector.kt`、`BoxService.kt`、`ProfileOverrideScreen.kt`、`NetworkTuningScreen.kt`）：
+  - 在「服务 → 运行模式」新增第三单选项「仅代理模式（无 TUN）」，并在 `NORMAL` 模式下自动隐藏不相关的 TUN / VPN / 分应用选项；
+  - `RuntimeTunInjector` 在 `ServiceMode.NORMAL` 下自动剥离配置中的 `tun` 入站（避免 `ProxyService` 调 `openTun()` 报错）；若剥离后已无本地代理入站，则自动补充 `127.0.0.1:2080` `mixed` 入站，对原本无 `tun` 入站的配置保持原样不侵入；`BoxService` 快路径同步检测 `rawHasTun`。
+- **补全 TUN DNS 模式、自定义 DNS 地址与自定义路由网段**（`SettingsKey.kt`、`Settings.kt`、`RuntimeTunInjector.kt`、`ServiceSettingsScreen.kt`）：
+  - 在「TUN 与网络」新增 `tun.dns_mode`（跟随配置 / 劫持 / 原生 / 关闭）、自定义 `tun.dns_address`（带 IP 合法性校验与 IPv6 开关联动过滤）、自定义绕过网段 `tun.route_exclude_address` 与自定义接管网段 `tun.route_address`（带 CIDR 合法性校验与 loopback/IPv6 过滤）。
+- **Root 进程独立策略（UID 0）、空白名单防呆与网卡/规则集候选自动发现**（`RuntimeTunInjector.kt`、`RuntimeConfigHelper.kt`、`ServiceSettingsScreen.kt`）：
+  - 新增 `tunRootProcessPolicy`（`include` 接管 Root [默认] / `default` 跟随应用与配置 / `exclude` 绕过 Root），彻底解耦此前白名单硬编码强加 UID `0` 的限制，并为“空白名单”场景注入 `exclude_uid_range: ["0:4294967294"]` 防止误退化为全量代理；
+  - 升级「热点接口」为三态「网络接口筛选」（跟随配置 / 包含 `include_interface` / 排除 `exclude_interface`，向后兼容历史 `tunSharedInterfaces`），弹窗内自动列出设备真实网卡供勾选；
+  - 升级「绕过规则集（`route_exclude_address_set`）」并新增「仅接管规则集（`route_address_set`）」，弹窗内自动解析当前配置（含覆写与 1.15 多 tag 数组）的 `rule_set` 标签供复选。
+- **统一配置构建助手与只读生效配置预览**（`RuntimeConfigHelper.kt`、`BoxService.kt`、`RootTunService.kt`、`EditOverrideScreen.kt`、`ServiceSettingsScreen.kt`）：
+  - 新增 `RuntimeConfigHelper` 统一构造 `RuntimeTunParams`，消除三处调用方字段漂移；
+  - 在「服务」页顶栏与列表增加「查看生效配置」入口，一键编译并校验当前配置叠加覆写与服务设置后的最终格式化 JSON（支持选中与复制）。
+- **单测扩展至 15 类 129 例**（`RuntimeTunInjectorTest.kt`）：新增 4 组覆盖 `NORMAL` 剥离 TUN / 回退 `mixed`、`dns_mode`/`dns_address`/CIDR 注入与校验、Root UID 0 策略与空白名单防呆、以及 `exclude_interface`/`route_address_set`/多 tag `rule_set` 提取的单测。
+
+**本地验证与重编结果**
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest` 通过（15 类 129 例 0 失败）；`./gradlew :app:assembleOtherDebug`（`144,497,528` bytes，138M）与 `./gradlew :app:assembleOtherRelease`（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,491,072` bytes，34M，R8 混淆与签名 + `lintVital`）全部成功。
+
 ## 2026-12-26 — 第十一轮深度审计实证 bug 全量修复、单测扩充与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**
