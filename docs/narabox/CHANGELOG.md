@@ -2,6 +2,43 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-26 — 第十轮深度审计实证 bug 全量修复、单测扩充与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **启动前先按持久化文件清理残留内核路由规则**（`dns_hijack.go`）：新增 `cleanupPersistedRulesFile()`，首次 `cleanup()` 删除 `root-tun-dns.rules` 之前以 `O_NOFOLLOW` + 普通文件校验读取残留条目（支持 `inet`/`inet6`/`inet_goto`/`inet6_goto`），通过 `netlinkRuleDel` 清除上次异常崩溃遗留的自定义 `priority`/`table` 路由规则并同步清理 `.tmp`，消除直接 unlink 导致的内核规则永久残留。
+- **修复自定义外部 `dns_address` 路由环路与低 `iproute2_rule_index` 优先级倒挂**（`dns_config.go`、`dns_hijack.go`）：
+  - `rootDnsConfig` 新增 `tunPrefix4`/`tunPrefix6` 记录 TUN 网段前缀；
+  - 将 `r.rulePrio` 由硬编码 `100` 改为 `max(cfg.ruleIndex-1, 1)`，避免 `iproute2_rule_index <= 100` 时 DNS 策略规则落到 `sing-tun` 路由规则之后失效；
+  - 当 `dns4`/`dns6` 位于 TUN 网段之外（外部 DNS 服务器）时，新增 `addExternalDnsMarkGuard()` 在 `rulePrio - 1` 安装 `fwmark <mark>/<mark> to <dns> goto <ruleIndex>` 豁免规则（并持久化为 `inet_goto`/`inet6_goto`），防止 sing-box 发往外部 DNS 的已标记出站流量被 `to <dns>/32 lookup <table>` 拖回 TUN 形成路由环路。
+- **修复 `iptables-restore` 失败回退叠加重复跳转与关闭竞态发布 `command.sock`**（`dns_hijack.go`、`run.go`）：
+  - `applyChainSteps()` 在 `iptables-restore` 因 `ctx.Err() != nil` 或 xtables 锁争用（`isIptablesLockError`）失败时立即中止，且回退逐条执行前先校验 `deleteChainFully()` 返回 `true`，防止在脏链/锁争用状态下重复插入 `-I OUTPUT 1` 跳转；
+  - `run.go` 在 `os.Rename(stagingSockPath, sockPath)` 前检查 `ctx.Err() != nil`，若退出信号恰好在发布窗口到达则先停 gRPC 并中断启动，避免临终进程对外发布 `command.sock`。
+- **单测扩展至 56 例**（`hardening_test.go`）：修正 `TestApplyChainStepsUsesIptablesRestoreAtomicallyAndFallsBack` 假脚本 `-D` 退出码，新增 `TestCleanupRemovesPersistedRulesFileEntriesBeforeUnlink`、`TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex`、`TestApplyChainStepsAbortsOnRestoreLockOrFailedCleanup`。
+
+**Android 客户端（`clients/android`）**
+- **Root 残留清理脚本去除 `awk` 依赖并传播真实退出码**（`RootDaemonController.kt`）：
+  - 重写 `buildResidualCleanupScript()`，用纯 POSIX `sh` 辅助函数（`extract_singtun_del_rules`、`extract_singtun_chains`）替代 `awk`（覆盖裁剪 ROM/精简 toybox 环境）；
+  - 全链路跟踪 `clean_rc=0`（覆盖 `clean_chain`、含删后校验与 exit 4 锁识别的 `clean_singtun_iptables`、`tableLoops`、`pref 1` 清理），`cleanup_rules_file` 同步支持 `inet_goto`/`inet6_goto` 规则删除，脚本尾在 `ndc ... || true` 后显式 `exit "$clean_rc"`，避免残留清理失败被误判成功而提前删除 `root-tun.shared-dirty`。
+- **阻塞 JNI gRPC 调用支持协程取消/超时中断与开机脚本互斥**（`RootDaemonController.kt`、`ServiceTransitions.kt`、`ServiceSettingsScreen.kt`）：
+  - `RootDaemonController` 新增 `callCancellableReload()`（`suspendCancellableCoroutine` + `rpcExecutor` + `invokeOnCancellation { client.disconnect() }`）使 `withTimeout(45_000L)` 真正中断挂死的 `serviceReload()` JNI 调用，并新增 `bootScriptMutex` 串行化 `syncBootScript()`；`ServiceSettingsScreen` 为开机脚本开关增加 `isSyncingBootScript` 防重入保护；
+  - `ServiceTransitions` 新增 `probeCommandServerAlive()`，在 `withTimeoutOrNull(1_000L)` 取消时调用 `client.disconnect()` 解除挂起的 `getStartedAt()` JNI 阻塞。
+- **sing-box 1.15 Schema 覆盖、TUN 注入合并与安全旁路加固**（`RuntimeTunInjector.kt`、`ProfileMerger.kt`）：
+  - `RuntimeTunInjector` 补齐 `DIALER_OUTBOUND_TYPES`（新增 `shadowsocksr`/`openvpn`/`openconnect`/`ikev2`/`sstp`/`masque`/`tailcat`）；IPv6 关闭时过滤 `loopback_address` 中的 IPv6 条目；`sharedInterfaces` 与 `bypassRuleSetTags` 改为与现有 `include_interface` / `route_exclude_address_set` 合并去重而非整字段覆写；`applyRootBypassDirect()` 通过 `NON_BYPASSABLE_DIRECT_KEYS` 仅转换纯 `direct` 出站，避免带 `detour`/`bind_interface`/`tls_fragment` 等属性的自定义 `direct` 被误改为内核 `action: "bypass"`；抽出 `stripInboundTlsRoutingMarks()` 同时覆盖 `inbounds[].tls` 与 `services[].tls` 的 `acme(.http_client)`、内联 1.15 `certificate_provider(.http_client)` 与 `reality.handshake`；
+  - `ProfileMerger` 抽出 `remapInboundTlsDetours()` 同样覆盖 `inbounds[].tls` 与 `services[].tls` 的 `acme`/`certificate_provider`/`reality.handshake`；副配置节点内联 `http_client.detour` 改在分配置循环内按 `profileTagMap` 重映射（悬空则剥离），修复此前错误使用 `baseTagRenameMap` 的 bug；空分组回退优先避开 `block` 出站并在映射回自身 `selfTag` 时剥离 `detour` 防自环。
+- **覆写补丁、JSONC 词法、JS 引擎与网络/文件/数据库持久化加固**（`DeclarativePatcher.kt`、`YamlJsonCodec.kt`、`JsOverrideEngine.kt`、`HTTPClient.kt`、`Files.kt`、`OverrideManager.kt`、`ProfileManager.kt`、`EditOverrideScreen.kt`、`PerAppProxyScreen.kt`、`ProfilesCard.kt`）：
+  - `DeclarativePatcher` 新增 `normalizeValue()` 清洗 `key!`/`key-force` 及非 tag 数组内的嵌套修饰符与 `_delete`/`_replace`，并扩展 `shouldMergeByTag()` / `mergeTagKeyedArray()` 支持混合数组及 sing-box 1.15 多 tag 数组（`"tag": [...]`）的 `rule_set` 按 tag 合并；
+  - `YamlJsonCodec.stripJsonComments()` 移除 `/* ... */` 时输出空格保留词法边界，遇到未闭合块注释抛出明确 `IllegalArgumentException`；
+  - `JsOverrideEngine` 在 `Object.keys(__nb_userOpts).length > 0` 时才执行 `Object.assign`，避免空用户选项撞上脚本冻结的 `NARABOX_OPTIONS`/`ruleOptionsEnable` 抛 `TypeError`；
+  - `HTTPClient` 为 `useProxy = true` 路径补齐 `validateInitialUrl()`，为 `useProxy = false` 路径补齐 `maxBytes` UTF-8 字节上限校验；`File.writeTextAtomically()` 改用 `FileOutputStream` + `flush()` + `fd.sync()` 再 `renameTo`；
+  - `OverrideManager` 将 `create()`/`update(item, content)`/`update(items)` 全部纳入 `mutationMutex` 并在写文件前复核记录仍存在，新增 `deleteByScopeProfileIds()` 由 `ProfileManager.delete()` 级联清理已删除配置的局部覆写与磁盘文件；
+  - `EditOverrideScreen.saveOverride()` 保存前重载最新数据库行再拷贝编辑字段，并为 `runDebugTest()` 增加 `isTesting` 防重入锁；`PerAppProxyScreen.buildPackageList()` 保留同 UID 全部包名且 `onExport` 合并 `missingSelectedSpecs`；`ProfilesCard` 合并配置文件名对齐 `"$nextId.json"`。
+- **单测扩展至 15 类 118 例**：扩充 `RootDaemonControllerScriptTest.kt`（含真实 `/bin/sh` 沙箱执行校验 `clean_rc` 0/1 退出码）、`RuntimeTunInjectorTest.kt`、`ProfileMergerTest.kt`、`DeclarativePatcherTest.kt`、`YamlJsonCodecTest.kt`、`JsOverrideEngineTest.kt`、`HTTPClientTest.kt`。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...`（`naraboxroot` 56 例全通过）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认全 tags / `GOOS=android GOARCH=arm64` 交叉编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（NDK `30.0.16248370`，`libbox.aar` 25M / `26,122,031` bytes、`libbox-legacy.aar` 21M / `21,373,049` bytes、`libboxcore.so` 5.8K / `5,872` bytes，`nm -D` 校验 `narabox_run_root` 导出通过）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:testOtherDebugUnitTest` 通过（15 类 118 例 0 失败）；`./gradlew :app:assembleOtherDebug`（`144,499,620` bytes，138M）与 `./gradlew :app:assembleOtherRelease`（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,452,036` bytes，34M，R8 混淆与签名）全部成功。
+
 ## 2026-12-26 — 第九轮全量深度审计实证 bug 修复、单测扩充与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**
