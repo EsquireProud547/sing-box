@@ -39,7 +39,6 @@ import (
 const (
 	naraboxDnsOutChain      = "narabox-dns-out"
 	naraboxDnsV6BlockChain  = "narabox-dns-v6blk"
-	defaultRootTunMark      = uint32(0x04000000)
 	androidReservedMarkMask = uint32(0xE31FFFFF)
 	maxChainDeletePasses    = 32
 	iptablesCommandTimeout  = 15 * time.Second

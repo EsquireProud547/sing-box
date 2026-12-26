@@ -179,7 +179,7 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 		}
 		excludedRanges := uidTunOpts.ExcludedRanges()
 
-		defaultMark := parseOptionalMark(raw.Route.DefaultMark, defaultRootTunMark)
+		defaultMark := parseOptionalMark(raw.Route.DefaultMark, 0)
 		result = &rootDnsConfig{
 			ifaceName:              inb.InterfaceName,
 			autoRoute:              inb.AutoRoute,

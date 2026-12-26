@@ -1415,3 +1415,95 @@ func TestApplyChainStepsAbortsOnFallbackNewChainLockError(t *testing.T) {
 	require.Len(t, lines, 1)
 	require.Contains(t, lines[0], "-N "+naraboxDnsOutChain)
 }
+
+func TestDeleteChainFullyFailsOnTooManyLinks(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "iptables")
+	body := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "-D" ]; then
+    echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
+    exit 1
+  fi
+  if [ "$a" = "-X" ]; then
+    echo "iptables: Too many links." >&2
+    exit 1
+  fi
+done
+exit 0
+`
+	require.NoError(t, os.WriteFile(script, []byte(body), 0o755))
+	require.False(t, deleteChainFully(script, "nat", "OUTPUT", naraboxDnsOutChain))
+}
+
+func TestSetupIPv6BlockLockErrorMarksDirty(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	ip6Path := filepath.Join(dir, "ip6tables")
+	require.NoError(t, os.WriteFile(ip6Path, []byte(
+		"#!/bin/sh\necho \"Another app is currently holding the xtables lock.\" >&2\nexit 4\n",
+	), 0o755))
+	t.Setenv("PATH", dir)
+
+	rulesFile := filepath.Join(dir, "root-tun-dns.rules")
+	dirtyFile := filepath.Join(dir, "root-tun-dns.dirty")
+	h := rootDnsHijack{
+		rulesFile:        rulesFile,
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"address": ["172.19.0.1/30"],
+			"auto_redirect": true
+		}]
+	}`)
+	require.NoError(t, h.setup(context.Background(), cfg, 10000))
+	require.False(t, h.v6BlockActive)
+	require.True(t, h.v6BlockDirty)
+	require.False(t, h.initialCleanDone)
+	require.FileExists(t, dirtyFile)
+}
+
+func TestUnsetDefaultMarkOmitsZeroMarkRule(t *testing.T) {
+	cfgBytes := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"address": ["172.19.0.1/30"],
+			"auto_route": true
+		}]
+	}`)
+	cfg, err := parseRootDnsConfigForOS(cfgBytes, true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Equal(t, uint32(0), cfg.mark)
+
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	iptPath := filepath.Join(dir, "iptables")
+	require.NoError(t, os.WriteFile(iptPath, []byte("#!/bin/sh\necho \"$*\" >> "+iptLog+"\nexit 0\n"), 0o755))
+
+	origRouteReplace := netlinkRouteReplace
+	origRuleAdd := netlinkRuleAdd
+	t.Cleanup(func() {
+		netlinkRouteReplace = origRouteReplace
+		netlinkRuleAdd = origRuleAdd
+	})
+	netlinkRouteReplace = func(route *netlink.Route) error { return nil }
+	netlinkRuleAdd = func(rule *netlink.Rule) error { return nil }
+
+	h := rootDnsHijack{
+		iptablesPath: iptPath,
+		tableIndex:   2022,
+		rulePrio:     8999,
+	}
+	dummyLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 5, Name: "tun0"}}
+	err = h.setupIPv4(context.Background(), dummyLink, cfg.dns4, cfg.mark, false, true, 9000, 10000, nil)
+	require.NoError(t, err)
+	logBytes, readErr := os.ReadFile(iptLog)
+	require.NoError(t, readErr)
+	require.NotContains(t, string(logBytes), "--mark 0x0/0x0")
+	require.Contains(t, string(logBytes), "--uid-owner 0 -j RETURN")
+}
