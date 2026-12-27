@@ -366,7 +366,9 @@ func TestRootDnsHijackSetupAndCleanupExactTracking(t *testing.T) {
 	require.Contains(t, logStr, "--uid-owner 10000 -j RETURN")
 	require.Contains(t, logStr, "--uid-owner 10123-10124 -j RETURN")
 	require.Contains(t, logStr, "--uid-owner 20000-20010 -j RETURN")
-	require.Contains(t, logStr, "--uid-owner 0 -j RETURN")
+	// With safe route.default_mark set and UID 0 not in exclude_uid, UID 0 follows tunRootProcessPolicy
+	// instead of being unconditionally exempted (sing-box itself is exempted by default_mark).
+	require.NotContains(t, logStr, "--uid-owner 0 -j RETURN")
 	require.Contains(t, logStr, "nat -A narabox-dns-out -d 169.254.0.0/16 -j RETURN")
 	require.Contains(t, logStr, "nat -A narabox-dns-out -d 224.0.0.0/4 -j RETURN")
 	require.Contains(t, logStr, "nat -A narabox-dns-out ! -o lo -p udp --dport 53 -j DNAT --to-destination 172.19.0.2:53")

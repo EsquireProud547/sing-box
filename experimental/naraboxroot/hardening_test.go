@@ -757,7 +757,7 @@ func TestServiceReloadCancelsWhenDaemonContextCanceled(t *testing.T) {
 		stopLink := context.AfterFunc(handler.ctx, cancel)
 		defer stopLink()
 		defer handler.reloadMu.Unlock()
-		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, nil)
+		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil)
 	}()
 
 	// Wait briefly for fake ip6tables to launch, then cancel daemonCtx (simulating SIGTERM).
@@ -894,7 +894,7 @@ func TestDnsHijackScopesOutputJumpsToPort53AndMergesOwnerUIDRanges(t *testing.T)
 	rec.install(t)
 
 	// Adjacent/duplicate UIDs including 0 and appUID must merge into minimal contiguous --uid-owner rules.
-	steps := appendOwnerExcludeSteps(nil, "nat", naraboxDnsOutChain, 10001, []ranges.Range[uint32]{
+	steps := appendOwnerExcludeSteps(nil, "nat", naraboxDnsOutChain, 10001, true, []ranges.Range[uint32]{
 		ranges.NewSingle(uint32(0)),
 		ranges.NewSingle(uint32(1)),
 		ranges.NewSingle(uint32(10000)),
@@ -1146,6 +1146,7 @@ func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing
 	rec.install(t)
 
 	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "iptables.log")
 	writeFakeBinary(t, dir, "iptables")
 	writeFakeBinary(t, dir, "ip6tables")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1156,6 +1157,8 @@ func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing
 		iptablesPath:  filepath.Join(dir, "iptables"),
 		ip6tablesPath: filepath.Join(dir, "ip6tables"),
 	}
+	// When mangle is available, external dns_address is scoped via a dedicated fwmark bit in
+	// mangle OUTPUT (so excluded apps and non-DNS traffic to 1.1.1.1 are never hijacked).
 	cfg := []byte(`{
 		"inbounds": [{
 			"type": "tun",
@@ -1169,8 +1172,33 @@ func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing
 			"default_mark": "0x04000000"
 		}
 	}`)
-	require.NoError(t, h.setup(context.Background(), cfg, 10000))
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10000, true))
 	require.Equal(t, 49, h.rulePrio)
+	require.True(t, h.v4MangleActive)
+	require.Len(t, h.addedRules, 1)
+	require.Equal(t, 49, h.addedRules[0].Priority)
+	require.Equal(t, "1.1.1.1/32", h.addedRules[0].Dst.String())
+	require.True(t, h.addedRules[0].MarkSet)
+	require.Equal(t, uint32(0x00200000), h.addedRules[0].Mark)
+
+	saved, err := os.ReadFile(rulesFile)
+	require.NoError(t, err)
+	require.Contains(t, string(saved), "inet_mark 49 2022 0x200000 1.1.1.1/32")
+	iptData, err := os.ReadFile(iptLog)
+	require.NoError(t, err)
+	require.Contains(t, string(iptData), "-t mangle -A narabox-dns-mark ! -o lo -p udp --dport 53 -j MARK --set-xmark 0x200000/0x200000")
+
+	// When mangle is unavailable, fall back to the fwmark goto guard when default_mark != 0.
+	noMangleIpt := filepath.Join(dir, "iptables")
+	require.NoError(t, os.WriteFile(noMangleIpt, []byte(`#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "mangle" ]; then echo "table does not exist" >&2; exit 1; fi
+  if [ "$a" = "-D" ]; then exit 1; fi
+done
+exit 0
+`), 0o755))
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10000, true))
+	require.False(t, h.v4MangleActive)
 	require.Len(t, h.addedRules, 2)
 	require.Equal(t, 49, h.addedRules[0].Priority)
 	require.Equal(t, "1.1.1.1/32", h.addedRules[0].Dst.String())
@@ -1179,14 +1207,12 @@ func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing
 	require.Equal(t, uint32(0x04000000), h.addedRules[1].Mark)
 	require.Equal(t, "1.1.1.1/32", h.addedRules[1].Dst.String())
 
-	saved, err := os.ReadFile(rulesFile)
+	savedFallback, err := os.ReadFile(rulesFile)
 	require.NoError(t, err)
-	require.Contains(t, string(saved), "inet 49 2022 1.1.1.1/32")
-	require.Contains(t, string(saved), "inet_goto 48 60 0x4000000 1.1.1.1/32")
+	require.Contains(t, string(savedFallback), "inet 49 2022 1.1.1.1/32")
+	require.Contains(t, string(savedFallback), "inet_goto 48 60 0x4000000 1.1.1.1/32")
 
-	// When auto_route is false with explicit dns_mode=hijack, sing-tun installs no policy rule
-	// at ruleIndex; addExternalDnsMarkGuard must install an explicit FR_ACT_NOP anchor at ruleIndex
-	// so FR_ACT_GOTO resolves instead of falling through to rulePrio.
+	// When auto_route is false with mangle unavailable, install FR_ACT_NOP anchor at ruleIndex.
 	noAutoRouteCfg := []byte(`{
 		"inbounds": [{
 			"type": "tun",
@@ -1201,7 +1227,7 @@ func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing
 			"default_mark": "0x04000000"
 		}
 	}`)
-	require.NoError(t, h.setup(context.Background(), noAutoRouteCfg, 10000))
+	require.NoError(t, h.setupForOS(context.Background(), noAutoRouteCfg, 10000, true))
 	require.Len(t, h.addedRules, 3)
 	require.Equal(t, 49, h.addedRules[0].Priority)
 	require.Equal(t, 50, h.addedRules[1].Priority)
@@ -1213,6 +1239,20 @@ func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing
 	require.NoError(t, err)
 	require.Contains(t, string(savedNoAutoRoute), "inet_nop 50")
 	require.Contains(t, string(savedNoAutoRoute), "inet_goto 48 50 0x4000000 1.1.1.1/32")
+
+	// When mangle is unavailable AND default_mark == 0, refuse unguarded external IP hijack to prevent loop.
+	noMarkExternalCfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"address": ["172.19.0.1/30"],
+			"dns_address": ["1.1.1.1"]
+		}]
+	}`)
+	err = h.setupForOS(context.Background(), noMarkExternalCfg, 10000, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "avoid routing loop")
 }
 
 func TestCleanupPreservesRulesFileAndWritesDirtyMarkerOnLockFailure(t *testing.T) {
@@ -1500,10 +1540,140 @@ func TestUnsetDefaultMarkOmitsZeroMarkRule(t *testing.T) {
 		rulePrio:     8999,
 	}
 	dummyLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 5, Name: "tun0"}}
-	err = h.setupIPv4(context.Background(), dummyLink, cfg.dns4, cfg.mark, false, true, 9000, 10000, nil)
+	err = h.setupIPv4(context.Background(), dummyLink, cfg.dns4, cfg.mark, false, true, 9000, 10000, true, true, nil)
 	require.NoError(t, err)
 	logBytes, readErr := os.ReadFile(iptLog)
 	require.NoError(t, readErr)
 	require.NotContains(t, string(logBytes), "--mark 0x0/0x0")
 	require.Contains(t, string(logBytes), "--uid-owner 0 -j RETURN")
+}
+
+func TestIncludeAndroidUserAndAndroidSecureVPNMaskAndUID0Policy(t *testing.T) {
+	cfgBytes := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"address": ["172.19.0.1/30"],
+			"auto_route": true,
+			"auto_redirect": true,
+			"include_android_user": [0, 10]
+		}]
+	}`)
+	cfg, err := parseRootDnsConfigForOS(cfgBytes, true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.False(t, cfg.unsupportedFilters, "include_android_user must be expanded arithmetically without flagging unsupportedFilters")
+	require.Equal(t, []ranges.Range[uint32]{
+		ranges.New(uint32(100000), uint32(999999)),
+		ranges.New(uint32(1100000), androidUIDEnd),
+	}, cfg.excludedUIDRanges)
+
+	dir := t.TempDir()
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	require.NoError(t, h.setupForOS(context.Background(), cfgBytes, 10000, true))
+	logBytes, readErr := os.ReadFile(ip6Log)
+	require.NoError(t, readErr)
+	logStr := string(logBytes)
+	require.Contains(t, logStr, "-m mark --mark 0x20000/0x20000 -j RETURN")
+	require.Contains(t, logStr, "--uid-owner 100000-999999 -j RETURN")
+	require.Contains(t, logStr, fmt.Sprintf("--uid-owner 1100000-%d -j RETURN", androidUIDEnd))
+	require.NotContains(t, logStr, "--uid-owner 0 -j RETURN", "auto_redirect mode must honor excludedUIDRanges rather than unconditionally exempting UID 0")
+}
+
+func TestLegacyIptablesAndRestoreFallbackFromWaitSeconds(t *testing.T) {
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	iptPath := filepath.Join(dir, "iptables")
+	restoreLog := filepath.Join(dir, "restore.log")
+	restorePath := filepath.Join(dir, "iptables-restore")
+
+	// Simulate Android 6/7 iptables 1.4.20 rejecting "-w 2" with "Bad argument '2'" but accepting "-w".
+	require.NoError(t, os.WriteFile(iptPath, []byte(`#!/bin/sh
+echo "$*" >> `+iptLog+`
+if [ "$1" = "-w" ] && [ "$2" = "2" ]; then
+  echo "Bad argument '2'" >&2
+  exit 2
+fi
+exit 0
+`), 0o755))
+	require.NoError(t, runIptablesContext(context.Background(), time.Second, iptPath, "-w", "2", "-t", "nat", "-S", naraboxDnsOutChain))
+	iptData, err := os.ReadFile(iptLog)
+	require.NoError(t, err)
+	require.Contains(t, string(iptData), "-w -t nat -S "+naraboxDnsOutChain)
+
+	// Simulate Android 8 iptables-restore 1.6.1 rejecting "--noflush -w 2" with "Can't open 2" but accepting "--noflush -w".
+	require.NoError(t, os.WriteFile(restorePath, []byte(`#!/bin/sh
+echo "$*" >> `+restoreLog+`
+if [ "$2" = "-w" ] && [ "$3" = "2" ]; then
+  echo "Can't open 2: No such file or directory" >&2
+  exit 1
+fi
+cat >/dev/null
+exit 0
+`), 0o755))
+	require.NoError(t, runIptablesRestoreContext(context.Background(), time.Second, restorePath, "*nat\nCOMMIT\n"))
+	restoreData, err := os.ReadFile(restoreLog)
+	require.NoError(t, err)
+	require.Contains(t, string(restoreData), "--noflush -w")
+}
+
+func TestSaveRulesFilePreservesUncleanedPersistedRulesAndCleanupIPv6NatWritesDirty(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	rulesFile := filepath.Join(dir, "root-tun-dns.rules")
+	dirtyFile := filepath.Join(dir, "root-tun-dns.dirty")
+	staleLine := "inet_mark 8999 2022 0x200000 8.8.8.8/32"
+	require.NoError(t, os.WriteFile(rulesFile, []byte(staleLine+"\n"), 0o644))
+
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	// Simulate stale rule failing netlink deletion during initial cleanup.
+	origRuleDel := netlinkRuleDel
+	t.Cleanup(func() { netlinkRuleDel = origRuleDel })
+	netlinkRuleDel = func(rule *netlink.Rule) error {
+		if rule.Dst == netip.MustParsePrefix("8.8.8.8/32") && rule.Mark == 0x200000 {
+			return unix.EPERM
+		}
+		return unix.ENOENT
+	}
+
+	h := rootDnsHijack{
+		rulesFile:     rulesFile,
+		iptablesPath:  filepath.Join(dir, "iptables"),
+		ip6tablesPath: filepath.Join(dir, "ip6tables"),
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"address": ["172.19.0.1/30"]
+		}],
+		"route": {"default_mark": "0x04000000"}
+	}`)
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10000, true))
+	saved, err := os.ReadFile(rulesFile)
+	require.NoError(t, err)
+	require.Contains(t, string(saved), staleLine, "saveRulesFile must preserve uncleaned persisted rules instead of clobbering them")
+	require.Contains(t, string(saved), "inet 8999 2022 172.19.0.2/32")
+
+	// Also verify cleanupIPv6Nat() writes dirtyFile immediately when ip6tables fails.
+	_ = os.Remove(dirtyFile)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ip6tables"), []byte("#!/bin/sh\necho \"xtables lock\" >&2\nexit 4\n"), 0o755))
+	h.cleanupIPv6Nat()
+	require.True(t, h.v6NatDirty)
+	require.FileExists(t, dirtyFile)
 }

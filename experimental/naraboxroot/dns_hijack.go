@@ -34,28 +34,40 @@ type rootDnsHijack struct {
 	iptablesPath             string
 	ip6tablesPath            string
 	v4Active                 bool
+	v4MangleActive           bool
 	v6NatActive              bool
+	v6MangleActive           bool
 	v6BlockActive            bool
 	autoRedirectHijackActive bool
 	v4Touched                bool
+	v4MangleTouched          bool
 	v6NatTouched             bool
+	v6MangleTouched          bool
 	v6BlockTouched           bool
 	v4Dirty                  bool
+	v4MangleDirty            bool
 	v6NatDirty               bool
+	v6MangleDirty            bool
 	v6BlockDirty             bool
 	addedRules               []*netlink.Rule
 	addedRoutes              []*netlink.Route
+	uncleanedPersistedRules  []string
+	persistedRulesUnreadable bool
 	attempted                bool
 	cleaned                  bool
 	initialCleanDone         bool
 }
 
 func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID int) error {
+	return r.setupForOS(parent, configBytes, appUID, runtime.GOOS == "android")
+}
+
+func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, appUID int, isAndroid bool) error {
 	if !r.cleaned {
 		r.cleanup()
 	}
 
-	cfg, err := parseRootDnsConfig(configBytes)
+	cfg, err := parseRootDnsConfigForOS(configBytes, isAndroid)
 	if err != nil {
 		return E.Cause(err, "parse config")
 	}
@@ -67,7 +79,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 		log.StdLogger().Warn("root dns hijack: multiple tun inbounds use dns_mode hijack (", cfg.hijackTunCount, "), only the first one is configured")
 	}
 	if cfg.unsupportedFilters {
-		log.StdLogger().Warn("root dns hijack: include/exclude package, android user, mac or interface filters are not applied to dns hijack owner rules; only uid rules are exempted")
+		log.StdLogger().Warn("root dns hijack: include/exclude package, mac or interface filters are not applied to dns hijack owner rules; only uid and android user rules are exempted")
 	}
 	if cfg.reservedDefaultMark {
 		log.StdLogger().Warn("root dns hijack: route.default_mark (", fmt.Sprintf("0x%x", cfg.mark), ") overlaps Android netd reserved bits (0xE31FFFFF) and may bypass DNS hijack")
@@ -86,6 +98,10 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 		log.StdLogger().Warn("root dns hijack: ip6tables not found, ipv6 dns handling skipped")
 	}
 
+	// Only fall back to unconditional UID 0 exemption when sing-box itself has no valid fwmark
+	// protecting its own outbound traffic; otherwise honor excludedUIDRanges (matching tunRootProcessPolicy).
+	exemptUID0 := !cfg.autoRedirect && (cfg.mark == 0 || cfg.reservedDefaultMark)
+
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
 		if !cfg.dns6.IsValid() && r.ip6tablesPath != "" {
@@ -94,9 +110,12 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 			} else {
 				// sing-tun sets enableIPv6 = len(Inet6Address) > 0 and enables TPROXY on Android whenever
 				// enableIPv6 is true (even if dns_address is IPv4-only or the IPv6 prefix has no Next()).
-				exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, runtime.GOOS == "android", cfg.tunAddr6.IsValid())
+				exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, cfg.tunAddr6.IsValid())
+				if isAndroid {
+					exemptions = append(exemptions, markExemption{value: androidSecureVPNMask, mask: androidSecureVPNMask})
+				}
 				r.v6BlockTouched = true
-				if err := r.setupIPv6Block(ctx, exemptions, appUID, cfg.excludedUIDRanges); err != nil {
+				if err := r.setupIPv6Block(ctx, exemptions, appUID, false, cfg.excludedUIDRanges); err != nil {
 					log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
 					if ctx.Err() != nil {
 						r.cleanup()
@@ -125,10 +144,13 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 
 	var fallbackBlockExemptions []markExemption
 	if cfg.mark != 0 {
-		fallbackBlockExemptions = []markExemption{{value: cfg.mark, mask: cfg.mark}}
+		fallbackBlockExemptions = append(fallbackBlockExemptions, markExemption{value: cfg.mark, mask: cfg.mark})
+	}
+	if isAndroid {
+		fallbackBlockExemptions = append(fallbackBlockExemptions, markExemption{value: androidSecureVPNMask, mask: androidSecureVPNMask})
 	}
 	if cfg.dns4.IsValid() {
-		if r.v4Dirty {
+		if r.v4Dirty || r.v4MangleDirty {
 			r.cleanup()
 			return E.New("previous ipv4 dns hijack cleanup did not complete")
 		}
@@ -137,8 +159,8 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 			return E.New("iptables binary not found for ipv4 dns hijack")
 		}
 		r.v4Touched = true
-		bypassExternalMark4 := cfg.mark != 0 && (!cfg.tunPrefix4.IsValid() || !cfg.tunPrefix4.Contains(cfg.dns4))
-		if err := r.setupIPv4(ctx, tunLink, cfg.dns4, cfg.mark, bypassExternalMark4, cfg.autoRoute, cfg.ruleIndex, appUID, cfg.excludedUIDRanges); err != nil {
+		externalDns4 := !cfg.tunPrefix4.IsValid() || !cfg.tunPrefix4.Contains(cfg.dns4)
+		if err := r.setupIPv4(ctx, tunLink, cfg.dns4, cfg.mark, externalDns4, cfg.autoRoute, cfg.ruleIndex, appUID, exemptUID0, isAndroid, cfg.excludedUIDRanges); err != nil {
 			r.cleanup()
 			return E.Cause(err, "ipv4 dns hijack")
 		}
@@ -149,11 +171,11 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 		if cfg.dns6.IsValid() {
 			r.v6NatTouched = true
 			var v6NatErr error
-			if r.v6NatDirty {
+			if r.v6NatDirty || r.v6MangleDirty {
 				v6NatErr = E.New("previous ipv6 nat dns hijack cleanup did not complete")
 			} else {
-				bypassExternalMark6 := cfg.mark != 0 && (!cfg.tunPrefix6.IsValid() || !cfg.tunPrefix6.Contains(cfg.dns6))
-				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, bypassExternalMark6, cfg.autoRoute, cfg.ruleIndex, appUID, cfg.excludedUIDRanges)
+				externalDns6 := !cfg.tunPrefix6.IsValid() || !cfg.tunPrefix6.Contains(cfg.dns6)
+				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, externalDns6, cfg.autoRoute, cfg.ruleIndex, appUID, exemptUID0, isAndroid, cfg.excludedUIDRanges)
 			}
 			if v6NatErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable: ", v6NatErr)
@@ -169,7 +191,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 					} else {
 						log.StdLogger().Warn("blocking ipv6 dns to force ipv4 fallback")
 						r.v6BlockTouched = true
-						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
+						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges); blockErr != nil {
 							log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 							if ctx.Err() != nil {
 								r.cleanup()
@@ -190,7 +212,7 @@ func (r *rootDnsHijack) setup(parent context.Context, configBytes []byte, appUID
 			log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 		} else {
 			r.v6BlockTouched = true
-			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, cfg.excludedUIDRanges); blockErr != nil {
+			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges); blockErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 				if ctx.Err() != nil {
 					r.cleanup()
@@ -269,7 +291,44 @@ func (r *rootDnsHijack) addExternalDnsMarkGuard(family int, dst netip.Prefix, ma
 	return nil
 }
 
-func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns4 netip.Addr, mark uint32, bypassExternalMark bool, autoRoute bool, ruleIndex int, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupExternalDnsMangle(ctx context.Context, bin string, ipv6 bool, mark uint32, dnsMark uint32, appUID int, exemptUID0 bool, isAndroid bool, excludedRanges []ranges.Range[uint32]) error {
+	steps := [][]string{
+		{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-o", "lo", "-j", "RETURN"},
+	}
+	if mark != 0 {
+		markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
+		steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
+	}
+	if isAndroid {
+		vpnMarkExpr := fmt.Sprintf("0x%x/0x%x", androidSecureVPNMask, androidSecureVPNMask)
+		steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-m", "mark", "--mark", vpnMarkExpr, "-j", "RETURN"})
+	}
+	if ipv6 {
+		steps = append(steps,
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "::1/128", "-j", "RETURN"},
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "fe80::/10", "-j", "RETURN"},
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "ff00::/8", "-j", "RETURN"},
+		)
+	} else {
+		steps = append(steps,
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "127.0.0.0/8", "-j", "RETURN"},
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "169.254.0.0/16", "-j", "RETURN"},
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "224.0.0.0/4", "-j", "RETURN"},
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "255.255.255.255", "-j", "RETURN"},
+		)
+	}
+	steps = appendOwnerExcludeSteps(steps, "mangle", naraboxDnsMarkChain, appUID, exemptUID0, excludedRanges)
+	setMarkExpr := fmt.Sprintf("0x%x/0x%x", dnsMark, dnsMark)
+	steps = append(steps,
+		[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "MARK", "--set-xmark", setMarkExpr},
+		[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "MARK", "--set-xmark", setMarkExpr},
+		[]string{"-w", "2", "-t", "mangle", "-I", "OUTPUT", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsMarkChain},
+		[]string{"-w", "2", "-t", "mangle", "-I", "OUTPUT", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsMarkChain},
+	)
+	return applyChainSteps(ctx, bin, "mangle", "OUTPUT", naraboxDnsMarkChain, steps)
+}
+
+func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns4 netip.Addr, mark uint32, externalDns bool, autoRoute bool, ruleIndex int, appUID int, exemptUID0 bool, isAndroid bool, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns4.AsSlice(), Mask: net.CIDRMask(32, 32)},
@@ -281,10 +340,38 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 	rule.Priority = r.rulePrio
 	rule.Dst = dnsPrefix
 	rule.Table = r.tableIndex
+
+	needLegacyMarkGuard := false
+	if externalDns {
+		dnsMark := allocateExternalDnsMarkForOS(mark, isAndroid)
+		if dnsMark != 0 {
+			r.v4MangleTouched = true
+			if err := r.setupExternalDnsMangle(ctx, r.iptablesPath, false, mark, dnsMark, appUID, exemptUID0, isAndroid, excludedRanges); err != nil {
+				if ctx.Err() != nil || isIptablesLockError(err) {
+					return E.Cause(err, "setup ipv4 external dns mangle")
+				}
+				if mark == 0 {
+					return E.Cause(err, "external ipv4 dns_address requires route.default_mark or iptable_mangle to avoid routing loop")
+				}
+				log.StdLogger().Warn("root dns hijack: ipv4 mangle unavailable for external dns_address, falling back to fwmark guard: ", err)
+				needLegacyMarkGuard = true
+			} else {
+				r.v4MangleActive = true
+				rule.Mark = dnsMark
+				rule.MarkSet = true
+				rule.Mask = int(int32(dnsMark))
+			}
+		} else {
+			if mark == 0 {
+				return E.New("external ipv4 dns_address requires route.default_mark to avoid routing loop")
+			}
+			needLegacyMarkGuard = true
+		}
+	}
 	if err := r.addRouteAndRule(route, rule); err != nil {
 		return E.Cause(err, "add ipv4 dns route/rule")
 	}
-	if bypassExternalMark {
+	if needLegacyMarkGuard {
 		if err := r.addExternalDnsMarkGuard(unix.AF_INET, dnsPrefix, mark, autoRoute, ruleIndex); err != nil {
 			return E.Cause(err, "add ipv4 dns fwmark guard rule")
 		}
@@ -297,13 +384,17 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 		markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
+	if isAndroid {
+		vpnMarkExpr := fmt.Sprintf("0x%x/0x%x", androidSecureVPNMask, androidSecureVPNMask)
+		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", vpnMarkExpr, "-j", "RETURN"})
+	}
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "127.0.0.0/8", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "169.254.0.0/16", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "224.0.0.0/4", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "255.255.255.255", "-j", "RETURN"},
 	)
-	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, excludedRanges)
+	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, exemptUID0, excludedRanges)
 	target := net.JoinHostPort(dns4.String(), "53")
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
@@ -315,7 +406,7 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 	return applyChainSteps(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
-func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, bypassExternalMark bool, autoRoute bool, ruleIndex int, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, externalDns bool, autoRoute bool, ruleIndex int, appUID int, exemptUID0 bool, isAndroid bool, excludedRanges []ranges.Range[uint32]) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns6.AsSlice(), Mask: net.CIDRMask(128, 128)},
@@ -327,10 +418,38 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 	rule.Priority = r.rulePrio
 	rule.Dst = dnsPrefix
 	rule.Table = r.tableIndex
+
+	needLegacyMarkGuard := false
+	if externalDns {
+		dnsMark := allocateExternalDnsMarkForOS(mark, isAndroid)
+		if dnsMark != 0 {
+			r.v6MangleTouched = true
+			if err := r.setupExternalDnsMangle(ctx, r.ip6tablesPath, true, mark, dnsMark, appUID, exemptUID0, isAndroid, excludedRanges); err != nil {
+				if ctx.Err() != nil || isIptablesLockError(err) {
+					return E.Cause(err, "setup ipv6 external dns mangle")
+				}
+				if mark == 0 {
+					return E.Cause(err, "external ipv6 dns_address requires route.default_mark or ip6table_mangle to avoid routing loop")
+				}
+				log.StdLogger().Warn("root dns hijack: ipv6 mangle unavailable for external dns_address, falling back to fwmark guard: ", err)
+				needLegacyMarkGuard = true
+			} else {
+				r.v6MangleActive = true
+				rule.Mark = dnsMark
+				rule.MarkSet = true
+				rule.Mask = int(int32(dnsMark))
+			}
+		} else {
+			if mark == 0 {
+				return E.New("external ipv6 dns_address requires route.default_mark to avoid routing loop")
+			}
+			needLegacyMarkGuard = true
+		}
+	}
 	if err := r.addRouteAndRule(route, rule); err != nil {
 		return E.Cause(err, "add ipv6 dns route/rule")
 	}
-	if bypassExternalMark {
+	if needLegacyMarkGuard {
 		if err := r.addExternalDnsMarkGuard(unix.AF_INET6, dnsPrefix, mark, autoRoute, ruleIndex); err != nil {
 			return E.Cause(err, "add ipv6 dns fwmark guard rule")
 		}
@@ -343,12 +462,16 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 		markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
+	if isAndroid {
+		vpnMarkExpr := fmt.Sprintf("0x%x/0x%x", androidSecureVPNMask, androidSecureVPNMask)
+		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", vpnMarkExpr, "-j", "RETURN"})
+	}
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "::1/128", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "fe80::/10", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "ff00::/8", "-j", "RETURN"},
 	)
-	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, excludedRanges)
+	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, exemptUID0, excludedRanges)
 	target := net.JoinHostPort(dns6.String(), "53")
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", target},
@@ -359,7 +482,7 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 	return applyChainSteps(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
-func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32]) error {
 	steps := [][]string{
 		{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-o", "lo", "-j", "RETURN"},
 	}
@@ -372,7 +495,7 @@ func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExe
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "fe80::/10", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "ff00::/8", "-j", "RETURN"},
 	)
-	steps = appendOwnerExcludeSteps(steps, "filter", naraboxDnsV6BlockChain, appUID, excludedRanges)
+	steps = appendOwnerExcludeSteps(steps, "filter", naraboxDnsV6BlockChain, appUID, exemptUID0, excludedRanges)
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "REJECT"},
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
@@ -461,10 +584,10 @@ func applyChainSteps(ctx context.Context, bin, table, hook, chain string, steps 
 	return nil
 }
 
-func runIptablesRestoreContext(parent context.Context, timeout time.Duration, restoreBin, payload string) error {
+func execIptablesRestoreContext(parent context.Context, timeout time.Duration, restoreBin, payload string, extraArgs ...string) error {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, restoreBin, "--noflush", "-w", "2")
+	cmd := exec.CommandContext(ctx, restoreBin, extraArgs...)
 	cmd.Stdin = strings.NewReader(payload)
 	cmd.WaitDelay = time.Second
 	out, err := cmd.CombinedOutput()
@@ -472,9 +595,22 @@ func runIptablesRestoreContext(parent context.Context, timeout time.Duration, re
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return E.Cause(ctxErr, restoreBin, " command timed out or canceled: ", strings.TrimSpace(string(out)))
 		}
-		return E.Cause(err, restoreBin, " --noflush: ", strings.TrimSpace(string(out)))
+		return E.Cause(err, restoreBin, " ", strings.Join(extraArgs, " "), ": ", strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func runIptablesRestoreContext(parent context.Context, timeout time.Duration, restoreBin, payload string) error {
+	err := execIptablesRestoreContext(parent, timeout, restoreBin, payload, "--noflush", "-w", "2")
+	if err == nil || parent.Err() != nil || !isIptablesWaitArgUnsupportedError(err) {
+		return err
+	}
+	// Android 6-8 shipped iptables-restore 1.4.20-1.6.1 which reject "-w 2" ("Can't open 2" / "unknown option").
+	err = execIptablesRestoreContext(parent, timeout, restoreBin, payload, "--noflush", "-w")
+	if err == nil || parent.Err() != nil || !isIptablesWaitArgUnsupportedError(err) {
+		return err
+	}
+	return execIptablesRestoreContext(parent, timeout, restoreBin, payload, "--noflush")
 }
 
 // iptablesSetupBudget bounds the total time spent installing one DNS hijack configuration.
@@ -496,6 +632,18 @@ func isIptablesLockError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "xtables lock") || strings.Contains(msg, "exit status 4")
+}
+
+func isIptablesWaitArgUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "bad argument") ||
+		strings.Contains(msg, "unknown option") ||
+		strings.Contains(msg, "unrecognized option") ||
+		strings.Contains(msg, "invalid option") ||
+		strings.Contains(msg, "can't open 2")
 }
 
 func isIptablesMissingChainError(err error) bool {
@@ -592,6 +740,17 @@ func (r *rootDnsHijack) cleanupIPv6Nat() {
 		r.v6NatDirty = true
 		r.initialCleanDone = false
 	}
+	if r.v6MangleActive || r.v6MangleTouched || r.v6MangleDirty {
+		if deleteChainFully(r.ip6tablesPath, "mangle", "OUTPUT", naraboxDnsMarkChain) {
+			r.v6MangleTouched = false
+			r.v6MangleDirty = false
+		} else {
+			r.v6MangleTouched = true
+			r.v6MangleDirty = true
+			r.initialCleanDone = false
+		}
+		r.v6MangleActive = false
+	}
 
 	// Only remove the exact IPv6 rules/routes we installed (never scan-delete by priority).
 	v6NetlinkClean := true
@@ -626,6 +785,12 @@ func (r *rootDnsHijack) cleanupIPv6Nat() {
 		r.v6NatTouched = true
 		r.v6NatDirty = true
 		r.initialCleanDone = false
+		if len(r.addedRules) > 0 {
+			r.saveRulesFile()
+		}
+	}
+	if r.v6NatDirty || r.v6MangleDirty {
+		r.writeDirtyFile()
 	}
 	r.v6NatActive = false
 }
@@ -639,9 +804,9 @@ func (r *rootDnsHijack) cleanup() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), iptablesCleanupBudget)
 	defer cancel()
-	// First cleanup (or recovery after a timed-out/locked cleanup) sweeps all 3 chains to clear any
+	// First cleanup (or recovery after a timed-out/locked cleanup) sweeps all chains to clear any
 	// crash leftovers from a prior daemon. Subsequent reloads/exits only tear down chains that
-	// this instance activated or attempted to install, saving 6-9 iptables forks in dual-stack
+	// this instance activated or attempted to install, saving iptables forks in dual-stack
 	// auto_redirect mode while never leaking partially-installed chains.
 	fullSweep := !r.initialCleanDone
 	cleanOK := true
@@ -653,11 +818,27 @@ func (r *rootDnsHijack) cleanup() {
 			cleanOK = false
 		}
 	}
+	if fullSweep || r.v4MangleActive || r.v4MangleTouched || r.v4MangleDirty {
+		if deleteChainFullyContext(ctx, r.iptablesPath, "mangle", "OUTPUT", naraboxDnsMarkChain) {
+			r.v4MangleDirty = false
+		} else {
+			r.v4MangleDirty = true
+			cleanOK = false
+		}
+	}
 	if fullSweep || r.v6NatActive || r.v6NatTouched || r.v6NatDirty {
 		if deleteChainFullyContext(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain) {
 			r.v6NatDirty = false
 		} else {
 			r.v6NatDirty = true
+			cleanOK = false
+		}
+	}
+	if fullSweep || r.v6MangleActive || r.v6MangleTouched || r.v6MangleDirty {
+		if deleteChainFullyContext(ctx, r.ip6tablesPath, "mangle", "OUTPUT", naraboxDnsMarkChain) {
+			r.v6MangleDirty = false
+		} else {
+			r.v6MangleDirty = true
 			cleanOK = false
 		}
 	}
@@ -670,9 +851,10 @@ func (r *rootDnsHijack) cleanup() {
 		}
 	}
 
-	// On initial cleanup, also remove any stale kernel rules persisted by a previously crashed
-	// daemon before removing root-tun-dns.rules so old policy rules never leak permanently.
-	if fullSweep && !r.cleanupPersistedRulesFile() {
+	// On initial cleanup (or retry of previously failed persisted rules), remove any stale kernel
+	// rules persisted by a previously crashed daemon before removing root-tun-dns.rules so old
+	// policy rules never leak permanently.
+	if (fullSweep || len(r.uncleanedPersistedRules) > 0 || r.persistedRulesUnreadable) && !r.cleanupPersistedRulesFile() {
 		cleanOK = false
 	}
 	// Delete only the exact netlink rules/routes added by this instance.
@@ -704,12 +886,16 @@ func (r *rootDnsHijack) cleanup() {
 		r.removeRulesFile()
 		r.removeDirtyFile()
 		r.v4Touched = false
+		r.v4MangleTouched = false
 		r.v6NatTouched = false
+		r.v6MangleTouched = false
 		r.v6BlockTouched = false
+		r.uncleanedPersistedRules = nil
+		r.persistedRulesUnreadable = false
 	} else {
 		// Ensure any live unremoved rules added during a failed setup (before saveRulesFile
 		// ran at the end of setup) are persisted for Android's residual cleanup script.
-		if len(r.addedRules) > 0 {
+		if len(r.addedRules) > 0 || len(r.uncleanedPersistedRules) > 0 {
 			r.saveRulesFile()
 		}
 		r.writeDirtyFile()
@@ -719,7 +905,9 @@ func (r *rootDnsHijack) cleanup() {
 	r.dns4 = netip.Addr{}
 	r.dns6 = netip.Addr{}
 	r.v4Active = false
+	r.v4MangleActive = false
 	r.v6NatActive = false
+	r.v6MangleActive = false
 	r.v6BlockActive = false
 	r.autoRedirectHijackActive = false
 	r.cleaned = cleanOK
@@ -767,17 +955,33 @@ func (r *rootDnsHijack) removeDirtyFile() {
 }
 
 func (r *rootDnsHijack) saveRulesFile() {
-	if r.rulesFile == "" {
+	if r.rulesFile == "" || r.persistedRulesUnreadable {
 		return
 	}
+	seen := make(map[string]struct{}, len(r.uncleanedPersistedRules)+len(r.addedRules))
 	var sb strings.Builder
+	writeLine := func(line string) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			return
+		}
+		if _, dup := seen[line]; dup {
+			return
+		}
+		seen[line] = struct{}{}
+		sb.WriteString(line)
+		sb.WriteByte('\n')
+	}
+	for _, line := range r.uncleanedPersistedRules {
+		writeLine(line)
+	}
 	for _, rule := range r.addedRules {
 		if rule.Type == unix.FR_ACT_NOP && rule.Priority > 0 {
 			family := "inet_nop"
 			if rule.Family == unix.AF_INET6 {
 				family = "inet6_nop"
 			}
-			fmt.Fprintf(&sb, "%s %d\n", family, rule.Priority)
+			writeLine(fmt.Sprintf("%s %d", family, rule.Priority))
 			continue
 		}
 		if rule.Dst == (netip.Prefix{}) {
@@ -788,14 +992,22 @@ func (r *rootDnsHijack) saveRulesFile() {
 			if rule.Family == unix.AF_INET6 {
 				family = "inet6_goto"
 			}
-			fmt.Fprintf(&sb, "%s %d %d 0x%x %s\n", family, rule.Priority, rule.Goto, rule.Mark, rule.Dst.String())
+			writeLine(fmt.Sprintf("%s %d %d 0x%x %s", family, rule.Priority, rule.Goto, rule.Mark, rule.Dst.String()))
+			continue
+		}
+		if rule.MarkSet && rule.Mark != 0 {
+			family := "inet_mark"
+			if rule.Family == unix.AF_INET6 {
+				family = "inet6_mark"
+			}
+			writeLine(fmt.Sprintf("%s %d %d 0x%x %s", family, rule.Priority, rule.Table, rule.Mark, rule.Dst.String()))
 			continue
 		}
 		family := "inet"
 		if rule.Family == unix.AF_INET6 {
 			family = "inet6"
 		}
-		fmt.Fprintf(&sb, "%s %d %d %s\n", family, rule.Priority, rule.Table, rule.Dst.String())
+		writeLine(fmt.Sprintf("%s %d %d %s", family, rule.Priority, rule.Table, rule.Dst.String()))
 	}
 	if sb.Len() == 0 {
 		return
@@ -837,7 +1049,13 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() bool {
 	}
 	f, err := os.OpenFile(r.rulesFile, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return errors.Is(err, os.ErrNotExist)
+		if errors.Is(err, os.ErrNotExist) {
+			r.uncleanedPersistedRules = nil
+			r.persistedRulesUnreadable = false
+			return true
+		}
+		r.persistedRulesUnreadable = true
+		return false
 	}
 	defer f.Close()
 	info, statErr := f.Stat()
@@ -847,6 +1065,7 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() bool {
 		} else {
 			log.StdLogger().Warn("root dns hijack: rules file is not a regular file")
 		}
+		r.persistedRulesUnreadable = true
 		return false
 	}
 	deleteRuleLoop := func(rule *netlink.Rule) bool {
@@ -864,9 +1083,11 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() bool {
 		return false
 	}
 	cleanOK := true
+	var remainingLines []string
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+		rawLine := strings.TrimSpace(scanner.Text())
+		fields := strings.Fields(rawLine)
 		switch len(fields) {
 		case 2:
 			family := 0
@@ -888,6 +1109,7 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() bool {
 			rule.Type = unix.FR_ACT_NOP
 			if !deleteRuleLoop(rule) {
 				cleanOK = false
+				remainingLines = append(remainingLines, rawLine)
 			}
 		case 4:
 			family := 0
@@ -912,41 +1134,68 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() bool {
 			rule.Dst = dst
 			if !deleteRuleLoop(rule) {
 				cleanOK = false
+				remainingLines = append(remainingLines, rawLine)
 			}
 		case 5:
-			family := 0
 			switch fields[0] {
-			case "inet_goto":
-				family = unix.AF_INET
-			case "inet6_goto":
-				family = unix.AF_INET6
-			default:
-				continue
-			}
-			prio, err1 := strconv.Atoi(fields[1])
-			gotoPrio, err2 := strconv.Atoi(fields[2])
-			markVal, err3 := strconv.ParseUint(fields[3], 0, 32)
-			dst, err4 := netip.ParsePrefix(fields[4])
-			if err1 != nil || err2 != nil || err3 != nil || err4 != nil || prio <= 0 || gotoPrio <= 0 {
-				continue
-			}
-			rule := netlink.NewRule()
-			rule.Family = family
-			rule.Priority = prio
-			rule.Goto = gotoPrio
-			rule.Mark = uint32(markVal)
-			rule.MarkSet = true
-			rule.Mask = int(int32(uint32(markVal)))
-			rule.Dst = dst
-			if !deleteRuleLoop(rule) {
-				cleanOK = false
+			case "inet_goto", "inet6_goto":
+				family := unix.AF_INET
+				if fields[0] == "inet6_goto" {
+					family = unix.AF_INET6
+				}
+				prio, err1 := strconv.Atoi(fields[1])
+				gotoPrio, err2 := strconv.Atoi(fields[2])
+				markVal, err3 := strconv.ParseUint(fields[3], 0, 32)
+				dst, err4 := netip.ParsePrefix(fields[4])
+				if err1 != nil || err2 != nil || err3 != nil || err4 != nil || prio <= 0 || gotoPrio <= 0 {
+					continue
+				}
+				rule := netlink.NewRule()
+				rule.Family = family
+				rule.Priority = prio
+				rule.Goto = gotoPrio
+				rule.Mark = uint32(markVal)
+				rule.MarkSet = true
+				rule.Mask = int(int32(uint32(markVal)))
+				rule.Dst = dst
+				if !deleteRuleLoop(rule) {
+					cleanOK = false
+					remainingLines = append(remainingLines, rawLine)
+				}
+			case "inet_mark", "inet6_mark":
+				family := unix.AF_INET
+				if fields[0] == "inet6_mark" {
+					family = unix.AF_INET6
+				}
+				prio, err1 := strconv.Atoi(fields[1])
+				table, err2 := strconv.Atoi(fields[2])
+				markVal, err3 := strconv.ParseUint(fields[3], 0, 32)
+				dst, err4 := netip.ParsePrefix(fields[4])
+				if err1 != nil || err2 != nil || err3 != nil || err4 != nil || prio <= 0 || table <= 0 || markVal == 0 {
+					continue
+				}
+				rule := netlink.NewRule()
+				rule.Family = family
+				rule.Priority = prio
+				rule.Table = table
+				rule.Mark = uint32(markVal)
+				rule.MarkSet = true
+				rule.Mask = int(int32(uint32(markVal)))
+				rule.Dst = dst
+				if !deleteRuleLoop(rule) {
+					cleanOK = false
+					remainingLines = append(remainingLines, rawLine)
+				}
 			}
 		}
 	}
 	if scanErr := scanner.Err(); scanErr != nil {
 		log.StdLogger().Warn("root dns hijack: read rules file failed: ", scanErr)
+		r.persistedRulesUnreadable = true
 		return false
 	}
+	r.persistedRulesUnreadable = false
+	r.uncleanedPersistedRules = remainingLines
 	return cleanOK
 }
 
@@ -967,9 +1216,7 @@ func resolveBinary(preferred, fallbackName string) string {
 	return ""
 }
 
-// runIptablesContext bounds external iptables execution with a deadline so a hung
-// binary (e.g. stuck xtables lock or wrapper script) cannot block reloadMu or cleanup forever.
-func runIptablesContext(parent context.Context, timeout time.Duration, bin string, args ...string) error {
+func execIptablesContext(parent context.Context, timeout time.Duration, bin string, args ...string) error {
 	if bin == "" {
 		return E.New("iptables binary path is empty")
 	}
@@ -986,6 +1233,24 @@ func runIptablesContext(parent context.Context, timeout time.Duration, bin strin
 		return E.Cause(err, bin, " ", strings.Join(args, " "), ": ", strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// runIptablesContext bounds external iptables execution with a deadline so a hung
+// binary (e.g. stuck xtables lock or wrapper script) cannot block reloadMu or cleanup forever.
+// Automatically falls back from "-w 2" to "-w" / no wait flag for Android 6-7 iptables 1.4.20.
+func runIptablesContext(parent context.Context, timeout time.Duration, bin string, args ...string) error {
+	err := execIptablesContext(parent, timeout, bin, args...)
+	if err == nil || parent.Err() != nil || len(args) < 2 || args[0] != "-w" || args[1] != "2" || !isIptablesWaitArgUnsupportedError(err) {
+		return err
+	}
+	retryWait := make([]string, 0, len(args)-1)
+	retryWait = append(retryWait, "-w")
+	retryWait = append(retryWait, args[2:]...)
+	err = execIptablesContext(parent, timeout, bin, retryWait...)
+	if err == nil || parent.Err() != nil || !isIptablesWaitArgUnsupportedError(err) {
+		return err
+	}
+	return execIptablesContext(parent, timeout, bin, args[2:]...)
 }
 
 func flushAndroidDnsCache() {

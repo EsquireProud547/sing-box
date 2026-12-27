@@ -38,8 +38,10 @@ import (
 
 const (
 	naraboxDnsOutChain      = "narabox-dns-out"
+	naraboxDnsMarkChain     = "narabox-dns-mark"
 	naraboxDnsV6BlockChain  = "narabox-dns-v6blk"
 	androidReservedMarkMask = uint32(0xE31FFFFF)
+	androidSecureVPNMask    = uint32(0x20000)
 	maxChainDeletePasses    = 32
 	iptablesCommandTimeout  = 15 * time.Second
 )
@@ -347,7 +349,11 @@ func Run(opts Options) error {
 		effectiveOOMDisabled = opts.OOMKillerDisabled
 		effectiveOOMLimit = opts.OOMMemoryLimit
 		if effectiveOOMLimit > 0 {
-			runtimeDebug.SetMemoryLimit(int64(oomkiller.RuntimeMemoryLimit(effectiveOOMLimit)))
+			runtimeLimit := oomkiller.RuntimeMemoryLimit(effectiveOOMLimit)
+			if runtimeLimit > math.MaxInt64 {
+				runtimeLimit = math.MaxInt64
+			}
+			runtimeDebug.SetMemoryLimit(int64(runtimeLimit))
 			defer runtimeDebug.SetMemoryLimit(math.MaxInt64)
 		}
 	}

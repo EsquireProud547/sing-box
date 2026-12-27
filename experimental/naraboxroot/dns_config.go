@@ -6,15 +6,22 @@ import (
 	"fmt"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/ranges"
+)
+
+const (
+	androidUserRange        = 100000
+	androidUIDEnd    uint32 = 0xFFFFFFFF - 1
 )
 
 // Indirections for unit tests so they never touch host netlink state.
@@ -173,6 +180,9 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 		if err != nil {
 			return nil, E.Cause(err, "parse exclude_uid")
 		}
+		if len(inb.IncludeAndroidUser) > 0 {
+			excludeUID = append(excludeUID, expandIncludeAndroidUserExcludes(inb.IncludeAndroidUser)...)
+		}
 		uidTunOpts := tun.Options{
 			IncludeUID: includeUID,
 			ExcludeUID: excludeUID,
@@ -197,8 +207,7 @@ func parseRootDnsConfigForOS(configBytes []byte, isAndroid bool) (*rootDnsConfig
 			dns4:                   dns4,
 			dns6:                   dns6,
 			excludedUIDRanges:      excludedRanges,
-			unsupportedFilters: len(inb.IncludeAndroidUser) > 0 ||
-				len(inb.IncludePackage) > 0 || len(inb.ExcludePackage) > 0 ||
+			unsupportedFilters: len(inb.IncludePackage) > 0 || len(inb.ExcludePackage) > 0 ||
 				len(inb.IncludeMACAddress) > 0 || len(inb.ExcludeMACAddress) > 0 ||
 				len(inb.IncludeInterface) > 0 || len(inb.ExcludeInterface) > 0,
 			reservedDefaultMark: isAndroid && !inb.AutoRedirect && defaultMark&androidReservedMarkMask != 0,
@@ -429,6 +438,50 @@ func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableT
 	return exemptions, tproxyMark
 }
 
+func expandIncludeAndroidUserExcludes(users []int) []ranges.Range[uint32] {
+	validUsers := make([]int, 0, len(users))
+	maxUser := int(uint64(androidUIDEnd) / androidUserRange)
+	for _, androidUser := range common.Uniq(users) {
+		if androidUser < 0 || androidUser > maxUser {
+			continue
+		}
+		validUsers = append(validUsers, androidUser)
+	}
+	if len(validUsers) == 0 {
+		return nil
+	}
+	slices.Sort(validUsers)
+	userIncludeRanges := make([]ranges.Range[uint32], 0, len(validUsers))
+	for _, androidUser := range validUsers {
+		start := uint64(androidUser) * androidUserRange
+		end := start + androidUserRange - 1
+		if end > uint64(androidUIDEnd) {
+			end = uint64(androidUIDEnd)
+		}
+		userIncludeRanges = append(userIncludeRanges, ranges.New(uint32(start), uint32(end)))
+	}
+	return ranges.Revert(0, androidUIDEnd, userIncludeRanges)
+}
+
+// allocateExternalDnsMarkForOS picks a single non-overlapping fwmark bit for scoping
+// external dns_address policy rules so excluded apps and non-DNS traffic are never hijacked.
+func allocateExternalDnsMarkForOS(defaultMark uint32, isAndroid bool) uint32 {
+	freeBits := ^androidReservedMarkMask
+	for bit := uint32(1); bit != 0; bit <<= 1 {
+		if freeBits&bit != 0 && defaultMark&bit == 0 {
+			return bit
+		}
+	}
+	if !isAndroid {
+		for bit := uint32(1); bit != 0; bit <<= 1 {
+			if defaultMark&bit == 0 {
+				return bit
+			}
+		}
+	}
+	return 0
+}
+
 func uidRangeString(r ranges.Range[uint32]) string {
 	if r.Start == r.End {
 		return strconv.FormatUint(uint64(r.Start), 10)
@@ -436,9 +489,11 @@ func uidRangeString(r ranges.Range[uint32]) string {
 	return fmt.Sprintf("%d-%d", r.Start, r.End)
 }
 
-func appendOwnerExcludeSteps(steps [][]string, table string, chain string, appUID int, excludedRanges []ranges.Range[uint32]) [][]string {
+func appendOwnerExcludeSteps(steps [][]string, table string, chain string, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32]) [][]string {
 	mergedInput := make([]ranges.Range[uint32], 0, len(excludedRanges)+2)
-	mergedInput = append(mergedInput, ranges.NewSingle(uint32(0)))
+	if exemptUID0 {
+		mergedInput = append(mergedInput, ranges.NewSingle(uint32(0)))
+	}
 	if appUID > 0 {
 		mergedInput = append(mergedInput, ranges.NewSingle(uint32(appUID)))
 	}
