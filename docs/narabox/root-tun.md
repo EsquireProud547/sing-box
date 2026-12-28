@@ -92,7 +92,7 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
 仅在 **`runtime.GOOS == "android"` 且 `--uid >= 0`** 时启用：
 
 - 活跃期每 10 秒巡检一次 App 存活状态，进入 Android Doze 休眠期自动退避至每 60 秒一次（减少 83% 待机唤醒，唤醒信号到达时立即恢复 10 秒间隔）：优先缓存上次命中的 PID 做单次 `syscall.Stat("/proc/<pid>")`（0 堆分配），仅在首次或缓存 PID 退出时用无排序 `Readdirnames(-1)` 回退扫描 `/proc`。
-- 同节拍内复用了 `idleHeapTrimmer`（零额外 goroutine/定时器）：通过无 STW 的 `runtime/metrics` 读取 `/memory/classes/heap/free:bytes`，当活跃连接归零或较峰值骤降、可归还空闲堆 `>= 16 MiB` 且距上次回收已过 60 秒时触发 `FreeOSMemory()`，在大内存 Android 设备上及时释放突发流量后的峰值 RSS。
+- 同节拍内复用了 `idleHeapTrimmer`（零额外 goroutine/定时器，复用 `[1]metrics.Sample` 零切片分配）：通过无 STW 的 `runtime/metrics` 读取 `/memory/classes/heap/free:bytes`，当活跃连接归零或较峰值骤降、可归还空闲堆 `>= 16 MiB` 且距上次回收已过 60 秒，或在稳态低连接（`<= 8` 条常驻推送连接）下空闲堆持续 `>= 32 MiB` 且冷却满 180 秒时触发 `FreeOSMemory()`，在大内存 Android 设备上及时释放突发流量后的峰值 RSS。
 - 连续 **3 次**（约 30 秒）都查不到该 UID 的任何进程时，认为 App 已被强制停止或卸载，主动触发 `ServiceStop()` 清理退出，避免 root TUN 在后台变成“孤儿进程”永久接管网络。
 - 如果 `/proc` 目录读取失败，视为“进程仍存在”，不会误杀守护进程。
 

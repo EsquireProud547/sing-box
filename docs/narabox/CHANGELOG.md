@@ -2,6 +2,31 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-28 — 第十七轮 TUN 资源/性能优化、同类问题排查修复与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **TUN 重载/停止原子批量拆链与稳态高水位空闲堆回收**（`dns_hijack.go`、`sys.go`）：
+  - `deleteChainFullyContext()` 在 `-S <chain>` 确认链存在且同目录具备 `*-restore` 时，新增 `buildIptablesDeleteChainScript()` 通过单次原子 `iptables-restore --noflush` 事务同时移除 `udp/53` + `tcp/53` 钩子跳转并执行 `-F` / `-X`，将活跃链拆链开销从 **8 次 subprocess fork 降至 2 次（降低 75%）**；遇 `ctx` 取消或 xtables 锁冲突立即返回 `false`，遇重复/历史无条件跳转则原子回滚并无缝回退至逐条删除循环；
+  - `idleHeapTrimmer` 复用单元素 `[1]metrics.Sample` 消除每 10s 周期切片分配，并新增稳态低连接高水位回收阈值（`activeConnections <= 8`、`>= 32 MiB` 未归还空闲堆、`180s` 稳态冷却），在 Android 常驻推送长连接导致活跃连接数不归零时仍能及时向内核归还冗余堆页，降低 `lmkd` 杀后台风险，同时高吞吐突发期（`> 8` 连接）零额外 GC 开销。
+- **单测扩展至 71 例**（`hardening_test.go`）：新增 `TestDeleteChainFullyUsesRestoreBatchAndFallsBackOnLegacyJump`、`TestIdleHeapTrimmerSteadyHighWaterReclaimsWithLongerCooldown`。
+
+**Android 客户端（`clients/android`）**
+- **TUN 启动/重载/清理热路径减负与线程池内存回收**（`ConfigCompiler.kt`、`RuntimeConfigHelper.kt`、`BoxService.kt`、`RootDaemonController.kt`、`ServiceTransitions.kt`）：
+  - `CompileResult` 新增 `compiledObject: JsonObject?`，`RuntimeConfigHelper` 提供 `extractLocalProxyEndpoint(config: JsonObject)` 重载且字符串入口改为轻量关键字预检 + 单次 DOM 解析；`BoxService.compileForVpnOrNormal()` 与 `RuntimeConfigHelper.discoverActiveProfileRuleSetTags()` 直接复用 `compiledObject`，将大配置启动/重载时的全量 DOM 解析次数从 **3 次降至 1 次**；
+  - `RootDaemonController` 将 `extractConfiguredRouteTables()` 与 `extractConfiguredRuleIndexes()` 合并为单次读盘 + 单次解析的 `extractConfiguredTunRouting()`，消除 `probeRunning()`/`stopInternal()` 对 `runtime-root.json` 的双倍读盘与解析开销；
+  - `RootDaemonController.rpcExecutor` 与 `ServiceTransitions.probeExecutor` 改为命名守护有界 `ThreadPoolExecutor(0, 4, 15s, SynchronousQueue, CallerRunsPolicy)`，15 秒即释放空闲线程栈且不阻塞进程退出。
+- **同类问题排查修复**（`ApplyServiceChangeNotifier.kt`、`BoxService.kt`、`RootTunService.kt`、`ServiceTransitions.kt`、`UpdateProfileWork.kt`、`OverrideImportHelper.kt`、`OverrideListScreen.kt`、`EditOverrideScreen.kt`、`ProfilesCard.kt`、`NewProfileViewModel.kt`、`ProfileImportHandler.kt`、`HTTPClient.kt`）：
+  - `rememberApplyServiceChangeNotifier()` 改为 `rememberUpdatedState(serviceStatus)` + `ServiceTransitions.isAnyServiceStarted()`，修复所有异步 `ServiceTransitions.scope.launch` 回调在 `Starting -> Started` 窗口捕获过期 `serviceStatus` 静默丢弃重载通知的同类问题；
+  - `UpdateProfileWork.computeNextScheduleTime()` 对 `lastUpdated <= 0L` 与历史过期时间钳制至 `>= now + 1m`，修复新建远程覆写开启自动更新向 WorkManager 传入 1970 年时间戳并立刻重复拉取的问题；URL 导入覆写通过 `OverrideDraft.fetchedAtMs` 初始化 `lastUpdated`；
+  - `ProfilesCard`（多配置合并）、`NewProfileViewModel`（新建本地/远程配置）与 `ProfileImportHandler`（导入配置）同步替换原始 `checkConfig()` 为 `RuntimeConfigHelper.validateRemoteProfileContent()` 并统一改用 `writeTextAtomically()`，消除 YAML/JSONC/旧版 `stack: "gvisor"`/`"mixed"` 在新建/导入/合并路径被拒收的同类问题；
+  - `HTTPClient.resolveLocalProxyEndpoint()` 在 `ROOT_TUN` 缺失本地代理入站时给出明确引导提示（开启“本地回环代理入站”或保存并重载服务）。
+- **单测扩展至 16 类 160 例**：新增 `UpdateProfileWorkScheduleTest.kt`，扩充 `ConfigCompilerTest.kt`。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...` 通过（`naraboxroot` 71 例，26.961s）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认 tags / `android/arm64` / `darwin/arm64` / `windows/amd64` 全部编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` `26,144,393` bytes / 25M、`libbox-legacy.aar` `21,445,297` bytes / 21M、`libboxcore.so` `5,872` bytes / 5.8K，`narabox_run_root` 导出校验通过）。
+- Android：`./gradlew :app:spotlessCheck :app:compileOtherDebugKotlin :app:compilePlayDebugKotlin :app:compileOtherLegacyDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug :app:assembleOtherRelease` 全部通过（16 类 160 例 0 失败 0 跳过）；Debug APK（`144,516,471` bytes / 138M）与 Release APK（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,550,408` bytes / 34M，R8 + `lintVital` + 签名）全部构建成功。
+
 ## 2026-12-28 — 第十六轮全量自主审计实证 Bug 修复、按需本地回环代理、远程覆写自动更新与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**
