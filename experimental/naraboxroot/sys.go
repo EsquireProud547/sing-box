@@ -18,35 +18,43 @@ import (
 )
 
 var (
-	watchdogInterval         = 10 * time.Second
-	watchdogDozeInterval     = 60 * time.Second
-	hasProcessWithUID        = hasProcessWithUIDProc
-	idleHeapTrimMinBytes     = uint64(16 * 1024 * 1024)
-	idleHeapTrimCooldown     = 60 * time.Second
-	readReclaimableHeapBytes = readReclaimableHeapBytesRuntime
-	freeOSMemory             = runtimeDebug.FreeOSMemory
+	watchdogInterval           = 10 * time.Second
+	watchdogDozeInterval       = 60 * time.Second
+	hasProcessWithUID          = hasProcessWithUIDProc
+	idleHeapTrimMinBytes       = uint64(16 * 1024 * 1024)
+	idleHeapTrimHighWaterBytes = uint64(32 * 1024 * 1024)
+	idleHeapTrimSteadyMaxConns = 8
+	idleHeapTrimCooldown       = 60 * time.Second
+	idleHeapTrimSteadyCooldown = 180 * time.Second
+	readReclaimableHeapBytes   = readReclaimableHeapBytesRuntime
+	freeOSMemory               = runtimeDebug.FreeOSMemory
 )
 
 var (
 	watchdogPIDMu     sync.Mutex
 	cachedWatchdogUID = -1
 	cachedWatchdogPID string
+	heapFreeSampleMu  sync.Mutex
+	heapFreeSample    = [1]metrics.Sample{{Name: "/memory/classes/heap/free:bytes"}}
 )
 
 func readReclaimableHeapBytesRuntime() uint64 {
-	samples := []metrics.Sample{{Name: "/memory/classes/heap/free:bytes"}}
-	metrics.Read(samples)
-	if samples[0].Value.Kind() != metrics.KindUint64 {
+	heapFreeSampleMu.Lock()
+	metrics.Read(heapFreeSample[:])
+	val := heapFreeSample[0].Value
+	heapFreeSampleMu.Unlock()
+	if val.Kind() != metrics.KindUint64 {
 		return 0
 	}
-	return samples[0].Value.Uint64()
+	return val.Uint64()
 }
 
 // idleHeapTrimmer returns idle Go heap spans to the kernel after traffic bursts subside,
 // complementing upstream oomkiller (whose available-memory policy only triggers when device-wide
 // MemAvailable falls below 128-512 MB). Uses lock-free runtime/metrics and triggers FreeOSMemory
-// only when active connections are idle or dropped sharply, reclaimable free spans exceed the
-// threshold, and the cooldown has elapsed.
+// either when active connections are idle/dropped sharply (>= 16 MiB free, 60s cooldown) or when
+// steady background push sockets hold activeConnections > 0 while reclaimable free spans stay
+// above the high-water mark (>= 32 MiB free, 180s cooldown).
 type idleHeapTrimmer struct {
 	peakConnections int
 	lastTrim        time.Time
@@ -60,10 +68,17 @@ func (t *idleHeapTrimmer) maybeTrim(now time.Time, activeConnections int) bool {
 		return false
 	}
 	shrank := t.peakConnections > 0 && (t.peakConnections-activeConnections) >= max(16, t.peakConnections/4)
-	if activeConnections > 0 && !shrank {
+	steadyLowConn := activeConnections <= idleHeapTrimSteadyMaxConns &&
+		(t.lastTrim.IsZero() || now.Sub(t.lastTrim) >= idleHeapTrimSteadyCooldown)
+	if activeConnections > 0 && !shrank && !steadyLowConn {
 		return false
 	}
-	if readReclaimableHeapBytes() < idleHeapTrimMinBytes {
+	freeBytes := readReclaimableHeapBytes()
+	requiredBytes := idleHeapTrimMinBytes
+	if activeConnections > 0 && !shrank {
+		requiredBytes = idleHeapTrimHighWaterBytes
+	}
+	if freeBytes < requiredBytes {
 		if activeConnections == 0 {
 			t.peakConnections = 0
 		}

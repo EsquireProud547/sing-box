@@ -1746,3 +1746,104 @@ exit 0
 	require.Empty(t, h.addedRules, "failed setup must roll back added netlink rules")
 	require.Empty(t, h.addedRoutes, "failed setup must roll back added netlink routes")
 }
+
+func TestDeleteChainFullyUsesRestoreBatchAndFallsBackOnLegacyJump(t *testing.T) {
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	restoreLog := filepath.Join(dir, "restore.log")
+	iptPath := filepath.Join(dir, "iptables")
+	restorePath := filepath.Join(dir, "iptables-restore")
+
+	// 1) Fast-path: -S confirms chain exists, single iptables-restore --noflush deletes udp/tcp jumps + -F + -X.
+	require.NoError(t, os.WriteFile(iptPath, []byte(`#!/bin/sh
+echo "$*" >> `+iptLog+`
+exit 0
+`), 0o755))
+	require.NoError(t, os.WriteFile(restorePath, []byte(`#!/bin/sh
+echo "$*" >> `+restoreLog+`
+cat >> `+restoreLog+`
+exit 0
+`), 0o755))
+
+	ok := deleteChainFullyContext(context.Background(), iptPath, "nat", "OUTPUT", naraboxDnsOutChain)
+	require.True(t, ok)
+	iptLines := strings.Split(strings.TrimSpace(string(mustReadFile(t, iptLog))), "\n")
+	require.Len(t, iptLines, 1, "active chain batch delete must only invoke iptables once for -S probe")
+	require.Contains(t, iptLines[0], "-S "+naraboxDnsOutChain)
+	restoreOut := string(mustReadFile(t, restoreLog))
+	require.Contains(t, restoreOut, "-D OUTPUT -p udp --dport 53 -j "+naraboxDnsOutChain)
+	require.Contains(t, restoreOut, "-D OUTPUT -p tcp --dport 53 -j "+naraboxDnsOutChain)
+	require.Contains(t, restoreOut, "-F "+naraboxDnsOutChain)
+	require.Contains(t, restoreOut, "-X "+naraboxDnsOutChain)
+
+	// 2) Fallback: if iptables-restore rejects (e.g. legacy unscoped jump), fall back to sequential loop.
+	_ = os.Remove(iptLog)
+	require.NoError(t, os.WriteFile(restorePath, []byte("#!/bin/sh\ncat >/dev/null\necho 'Bad rule' >&2\nexit 1\n"), 0o755))
+	require.NoError(t, os.WriteFile(iptPath, []byte(`#!/bin/sh
+echo "$*" >> `+iptLog+`
+case "$*" in
+  *"-D "*) exit 1 ;;
+esac
+exit 0
+`), 0o755))
+	okFallback := deleteChainFullyContext(context.Background(), iptPath, "nat", "OUTPUT", naraboxDnsOutChain)
+	require.True(t, okFallback)
+	fallbackOut := string(mustReadFile(t, iptLog))
+	require.Contains(t, fallbackOut, "-D OUTPUT -j "+naraboxDnsOutChain)
+	require.Contains(t, fallbackOut, "-X "+naraboxDnsOutChain)
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return b
+}
+
+func TestIdleHeapTrimmerSteadyHighWaterReclaimsWithLongerCooldown(t *testing.T) {
+	origRead := readReclaimableHeapBytes
+	origFree := freeOSMemory
+	origMin := idleHeapTrimMinBytes
+	origHigh := idleHeapTrimHighWaterBytes
+	origCooldown := idleHeapTrimCooldown
+	origSteady := idleHeapTrimSteadyCooldown
+	t.Cleanup(func() {
+		readReclaimableHeapBytes = origRead
+		freeOSMemory = origFree
+		idleHeapTrimMinBytes = origMin
+		idleHeapTrimHighWaterBytes = origHigh
+		idleHeapTrimCooldown = origCooldown
+		idleHeapTrimSteadyCooldown = origSteady
+	})
+
+	idleHeapTrimMinBytes = 16 << 20
+	idleHeapTrimHighWaterBytes = 32 << 20
+	idleHeapTrimCooldown = 60 * time.Second
+	idleHeapTrimSteadyCooldown = 180 * time.Second
+
+	var freeBytes uint64
+	trims := 0
+	readReclaimableHeapBytes = func() uint64 { return freeBytes }
+	freeOSMemory = func() { trims++ }
+
+	var trimmer idleHeapTrimmer
+	t0 := time.Unix(1_700_000_000, 0)
+
+	// 20 MiB free with steady 3 connections (below 32 MiB high-water mark): should NOT trim.
+	freeBytes = 20 << 20
+	require.False(t, trimmer.maybeTrim(t0, 3))
+	require.Equal(t, 0, trims)
+
+	// 40 MiB free with steady 3 connections (above 32 MiB high-water mark): SHOULD trim.
+	freeBytes = 40 << 20
+	require.True(t, trimmer.maybeTrim(t0.Add(10*time.Second), 3))
+	require.Equal(t, 1, trims)
+
+	// 90s later (< 180s steady cooldown) with steady 3 connections: should NOT trim again yet.
+	require.False(t, trimmer.maybeTrim(t0.Add(100*time.Second), 3))
+	require.Equal(t, 1, trims)
+
+	// 190s after trim (>= 180s steady cooldown) with steady 3 connections and 40 MiB free: SHOULD trim.
+	require.True(t, trimmer.maybeTrim(t0.Add(200*time.Second), 3))
+	require.Equal(t, 2, trims)
+}

@@ -654,6 +654,30 @@ func isIptablesMissingChainError(err error) bool {
 		strings.Contains(msg, "does not exist")
 }
 
+func buildIptablesDeleteChainScript(table, hook, chain string) string {
+	var sb strings.Builder
+	sb.WriteByte('*')
+	sb.WriteString(table)
+	sb.WriteByte('\n')
+	sb.WriteString("-D ")
+	sb.WriteString(hook)
+	sb.WriteString(" -p udp --dport 53 -j ")
+	sb.WriteString(chain)
+	sb.WriteByte('\n')
+	sb.WriteString("-D ")
+	sb.WriteString(hook)
+	sb.WriteString(" -p tcp --dport 53 -j ")
+	sb.WriteString(chain)
+	sb.WriteByte('\n')
+	sb.WriteString("-F ")
+	sb.WriteString(chain)
+	sb.WriteByte('\n')
+	sb.WriteString("-X ")
+	sb.WriteString(chain)
+	sb.WriteString("\nCOMMIT\n")
+	return sb.String()
+}
+
 func deleteChainFullyContext(ctx context.Context, bin, table, hook, chain string) bool {
 	if bin == "" {
 		return true
@@ -667,6 +691,19 @@ func deleteChainFullyContext(ctx context.Context, bin, table, hook, chain string
 		}
 		if isIptablesMissingChainError(err) {
 			return true
+		}
+	}
+	// Fast-path for active chains installed by narabox-root: tear down the standard udp/53 +
+	// tcp/53 jumps, flush, and delete in one atomic iptables-restore --noflush transaction
+	// (2 forks instead of 8 per active chain on reload/shutdown). If duplicate/legacy jumps or
+	// ROM quirks cause restore to fail, iptables-restore rolls back atomically and we fall
+	// through to the bounded sequential deletion loop below.
+	if restoreBin := resolveRestoreBinary(bin); restoreBin != "" {
+		payload := buildIptablesDeleteChainScript(table, hook, chain)
+		if err := runIptablesRestoreContext(ctx, iptablesCommandTimeout, restoreBin, payload); err == nil {
+			return ctx.Err() == nil
+		} else if ctx.Err() != nil || isIptablesLockError(err) {
+			return false
 		}
 	}
 	cleanOK := true
