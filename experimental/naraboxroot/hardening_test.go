@@ -1895,4 +1895,86 @@ func TestExtractAndroidNetIDsFromRules(t *testing.T) {
 		mkRule(0x10068, 0x1ffff, false), // MarkSet false -> skip
 	}
 	require.Equal(t, []uint32{100, 102}, extractAndroidNetIDsFromRules(rules))
+
+	// Dual-stack + IPv6-only network: netId 108 only present in AF_INET6 rules must be included and deduplicated.
+	rules6 := []netlink.Rule{
+		mkRule(0x10064, 0x1ffff, true), // duplicate 100 from IPv4
+		mkRule(0x1006c, 0x1ffff, true), // IPv6-only netId 108
+	}
+	require.Equal(t, []uint32{100, 102, 108}, extractAndroidNetIDsFromRuleSets(rules, rules6))
+}
+
+func TestIPv6NatFailureCleansLinkLocalBlockBeforeFullBlock(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ndc")
+
+	// Fake ip6tables that fails nat table operations (simulating kernels without ip6table_nat)
+	// while succeeding on filter table operations and logging every invocation.
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	ip6Script := filepath.Join(dir, "ip6tables")
+	script := "#!/bin/sh\n" +
+		"echo \"$*\" >> \"" + ip6Log + "\"\n" +
+		"case \" $* \" in\n" +
+		"  *\" -t nat \"*) echo \"ip6tables: Table does not exist\" >&2; exit 1 ;;\n" +
+		"  *\" -D OUTPUT \"*) exit 1 ;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(ip6Script, []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origLinkByName := netlinkLinkByName
+	origRouteReplace := netlinkRouteReplace
+	origRouteDel := netlinkRouteDel
+	origRuleAdd := netlinkRuleAdd
+	origRuleDel := netlinkRuleDel
+	t.Cleanup(func() {
+		netlinkLinkByName = origLinkByName
+		netlinkRouteReplace = origRouteReplace
+		netlinkRouteDel = origRouteDel
+		netlinkRuleAdd = origRuleAdd
+		netlinkRuleDel = origRuleDel
+	})
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Index: 11}}, nil
+	}
+	netlinkRouteReplace = func(*netlink.Route) error { return nil }
+	netlinkRouteDel = func(*netlink.Route) error { return nil }
+	netlinkRuleAdd = func(*netlink.Rule) error { return nil }
+	netlinkRuleDel = func(*netlink.Rule) error { return nil }
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"auto_redirect": false,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}],
+		"route": {
+			"default_mark": "0x04000000"
+		}
+	}`)
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
+	require.True(t, h.v4Active)
+	require.False(t, h.v6NatActive)
+	require.True(t, h.v6BlockActive)
+
+	logStr := string(mustReadFile(t, ip6Log))
+	// Must tear down the initial link-local narabox-dns-v6blk chain before installing the full block.
+	firstInsert := strings.Index(logStr, "-t filter -I OUTPUT 1 -p udp --dport 53 -j narabox-dns-v6blk")
+	secondInsert := strings.LastIndex(logStr, "-t filter -I OUTPUT 1 -p udp --dport 53 -j narabox-dns-v6blk")
+	require.Greater(t, firstInsert, -1)
+	require.Greater(t, secondInsert, firstInsert)
+	between := logStr[firstInsert:secondInsert]
+	require.Contains(t, between, "-t filter -X narabox-dns-v6blk")
+	// Final installation must be full block (not link-local-only).
+	afterSecond := logStr[firstInsert:]
+	require.Contains(t, afterSecond, "narabox-dns-v6blk ! -o lo -p udp --dport 53 -j REJECT")
+	h.cleanup()
 }

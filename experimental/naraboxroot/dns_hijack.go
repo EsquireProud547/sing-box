@@ -224,6 +224,11 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 				}
 				// Blocking ipv6 DNS only makes sense when an ipv4 DNS fallback exists.
 				if cfg.dns4.IsValid() {
+					// Tear down any link-local-only narabox-dns-v6blk installed above before
+					// installing the full-block chain so OUTPUT never accumulates duplicate jumps.
+					if r.v6BlockActive || r.v6BlockTouched {
+						r.cleanupIPv6BlockOnSetupFailure()
+					}
 					if r.v6BlockDirty {
 						log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 					} else {
@@ -1352,28 +1357,34 @@ func runIptablesContext(parent context.Context, timeout time.Duration, bin strin
 // extractAndroidNetIDsFromRules discovers active Android network IDs (>= 100) from netd's
 // ip rules (e.g. fwmark 0x10064/0x1ffff or 0x0064/0xffff) without spawning dumpsys.
 func extractAndroidNetIDsFromRules(rules []netlink.Rule) []uint32 {
-	seen := make(map[uint32]struct{}, 8)
-	out := make([]uint32, 0, 8)
-	for _, rule := range rules {
-		if !rule.MarkSet {
-			continue
-		}
-		mask := uint32(rule.Mask)
-		if mask&0xffff != 0xffff {
-			continue
-		}
-		netID := rule.Mark & 0xffff
-		// Android assigns physical/VPN networks netIDs starting at 100 (99 is local_network).
-		if netID < 100 || netID >= 0xffff {
-			continue
-		}
-		if _, exists := seen[netID]; exists {
-			continue
-		}
-		seen[netID] = struct{}{}
-		out = append(out, netID)
-		if len(out) >= 8 {
-			break
+	return extractAndroidNetIDsFromRuleSets(rules)
+}
+
+func extractAndroidNetIDsFromRuleSets(ruleSets ...[]netlink.Rule) []uint32 {
+	seen := make(map[uint32]struct{}, 16)
+	out := make([]uint32, 0, 16)
+	for _, rules := range ruleSets {
+		for _, rule := range rules {
+			if !rule.MarkSet {
+				continue
+			}
+			mask := uint32(rule.Mask)
+			if mask&0xffff != 0xffff {
+				continue
+			}
+			netID := rule.Mark & 0xffff
+			// Android assigns physical/VPN networks netIDs starting at 100 (99 is local_network).
+			if netID < 100 || netID >= 0xffff {
+				continue
+			}
+			if _, exists := seen[netID]; exists {
+				continue
+			}
+			seen[netID] = struct{}{}
+			out = append(out, netID)
+			if len(out) >= 16 {
+				return out
+			}
 		}
 	}
 	return out
@@ -1388,15 +1399,9 @@ func flushAndroidDnsCache() {
 	defer cancel()
 	// Android 6-9 supports flushdefaultif; Android 10+ requires flushnet <netId>.
 	_ = exec.CommandContext(ctx, ndc, "resolver", "flushdefaultif").Run()
-	var netIDs []uint32
-	if rules4, err := netlink.RuleList(unix.AF_INET); err == nil {
-		netIDs = append(netIDs, extractAndroidNetIDsFromRules(rules4)...)
-	}
-	if len(netIDs) == 0 {
-		if rules6, err := netlink.RuleList(unix.AF_INET6); err == nil {
-			netIDs = append(netIDs, extractAndroidNetIDsFromRules(rules6)...)
-		}
-	}
+	rules4, _ := netlink.RuleList(unix.AF_INET)
+	rules6, _ := netlink.RuleList(unix.AF_INET6)
+	netIDs := extractAndroidNetIDsFromRuleSets(rules4, rules6)
 	for _, netID := range netIDs {
 		if ctx.Err() != nil {
 			break

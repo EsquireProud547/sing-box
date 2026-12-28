@@ -2,6 +2,31 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-28 — 第二十二轮 全量深度审计、同类隐患根治、规范整改与真机实测
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **非 `auto_redirect` 双栈 IPv6 NAT 失败回退防重复跳转与多网卡 `netId` 缓存刷新**（`dns_hijack.go`、`hardening_test.go`）：
+  - 非 `auto_redirect` 双栈下 `setupIPv6Nat()` 失败回退至全量 `setupIPv6Block(..., linkLocalOnly=false)` 前先调用 `cleanupIPv6BlockOnSetupFailure()` 拆除先前安装的 `linkLocalOnly` `narabox-dns-v6blk`，消除 `ip6tables -t filter OUTPUT` 重复叠加跳转及原子拆链 `Too many links`；
+  - `flushAndroidDnsCache()` 合并去重 `AF_INET` 与 `AF_INET6` 两张规则表的活跃 `netId`（`extractAndroidNetIDsFromRuleSets`，上限 16），覆盖 IPv6-only 网络；
+  - 新增 `TestIPv6NatFailureCleansLinkLocalBlockBeforeFullBlock` 并扩充 `TestExtractAndroidNetIDsFromRules`（Go 单测扩展至 75 例）。
+
+**Android 客户端（`clients/android`，commit `b92c15b`）**
+- **Root TUN / VPN 服务生命周期、FD/资源泄漏与 Android 10+ 缓存刷新修复**（`RootDaemonController.kt`、`RootTunService.kt`、`BoxService.kt`、`VPNService.kt`、`DefaultNetworkMonitor.kt`、`RootClient.kt`、`RootPackageResolver.kt`、`StreamingRootProcess.kt`、`DebugInfoExporter.kt`）：
+  - `RootDaemonController.buildResidualCleanupScript()` 补齐纯 POSIX `sh`（零 `awk`）的 Android 10+ `ndc resolver flushnet <netId>` 刷新，对齐 Go 侧 `ba39fa801` 并透传 `clean_rc`；
+  - `RootTunService` 在冷恢复守护进程（`launchGeneration == 0L`）时保留 `expectedGeneration = 0L` 传给 `stop()`，不再折为 `null` 绕过代际守卫；
+  - `BoxService` 将 `closeCommandServer()` 包入 `NonCancellable` 修复启动取消泄漏 `CommandServer`/`command.sock`，以 `AtomicReference` + `replaceFileDescriptor()` 根治 VPN 重载 TUN `ParcelFileDescriptor` 泄漏，修复 `serviceStop()` 状态卡死 `Status.Starting` 及 `onDestroy()` 资源泄漏；`VPNService.systemProxyAvailable`/`systemProxyEnabled` 补 `@Volatile`；
+  - `DefaultNetworkMonitor` 增加 `defaultNetwork == newNetwork` 守卫防止旧接口覆盖；`RootClient` 确保 `RootService.unbind()` 始终主线程执行并同步 `@Volatile` 字段；`StreamingRootProcess` 补齐预取消关闭独立 `su` shell；`DebugInfoExporter` 修复无权文件空 ZIP 条目、命令 15s 超时（兼容 API 24/25 `lintVital`）与日志/LSPosed 日志脱敏；移除 `RootPackageResolver.resolveUidsStrict()` 等死代码与内联 FQCN。
+- **1.15 Schema、覆写/合并管线、订阅重启与 UI/DB 并发规范整改**（`SubscriptionUpdateCoordinator.kt`、`UpdateProfileWork.kt`、`DeclarativePatcher.kt`、`ProfileMerger.kt`、`JsOverrideEngine.kt`、`RuntimeConfigHelper.kt`、`YamlJsonCodec.kt`、`HTTPClient.kt`、`ExitInfoClient.kt`、`ProfileManager.kt`、`BaseViewModel.kt`、`DashboardViewModel.kt`、`EditProfileViewModel.kt`、`NewProfileViewModel.kt`、`ProfileImportHandler.kt`、`MainActivity.kt`、`AppSettingsScreen.kt`、`ServiceSettingsScreen.kt`、`ProfileOverrideScreen.kt`、`PerAppProxyScreen.kt`、`NetworkTuningScreen.kt`、`OverrideListScreen.kt`、`OverrideImportHelper.kt`、`EditOverrideScreen.kt`、`ScriptOptionsSheet.kt`、`ProfilesCard.kt`、`scripts/narabox_launcher.c`、`scripts/build_core.sh`）：
+  - `SubscriptionUpdateCoordinator.applyReloadInternal()` 在 `stopEverything()` 前捕获 `wasStartedByUser` 修复合并重启永不拉起并在取消时保留 `restartRequired`；
+  - `DeclarativePatcher` 修复 `selector`/`urltest` 含 1.15 对象形式 `OutboundReference` 时误触发 tag 合并；`ProfileMerger` 改用后序 DFS 拓扑序处理副配置传递式内置出站并支持单对象 `services[].mesh_with`；`JsOverrideEngine` 改用 `withTimeoutOrNull` 不再吞外层 `TimeoutCancellationException`；`RuntimeConfigHelper` 在 `profileId == null` 时纳入全局覆写校验；`YamlJsonCodec` 支持 `{` 开头 YAML flow mapping；`HTTPClient`/`OverrideImportHelper` 统一 BOM 与 HTML 错误页拦截；
+  - `BaseViewModel.updateState()` 改为原子 `_uiState.update`；`ProfileManager` 增加 `mutationMutex`、删库同步删文件并重置失效 `selectedProfile`；`DashboardViewModel.moveProfile()` / `EditProfileViewModel.saveChanges()` / `UpdateProfileWork` 均加锁回读防并发覆盖；全量清理吞 `CancellationException`、非主线程改 Compose 状态、页级 `rememberCoroutineScope` 持久化与未脱敏错误提示；`narabox_launcher.c` 增 `readlink` 截断检查，`build_core.sh` 适配 `set -u` 与 `llvm-nm`；
+  - 统一第 18 轮 4 个单测文件为反引号命名与 `runTest`，Android 单测扩展至 **20 类 187 例**（0 失败 0 跳过）。
+
+**本地验证、重编与真机实测结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/` 通过（`26.877s`）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认 tags / `android/arm64` / `darwin/arm64` / `windows/amd64` 全部编译通过。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 25M、`libbox-legacy.aar` 21M、`libboxcore.so` 5.9K，`narabox_run_root` 导出校验通过）；`spotlessCheck`、`compileOtherDebugKotlin`、`compilePlayDebugKotlin`、`compileOtherLegacyDebugKotlin`、`testOtherDebugUnitTest`（20 类 187 例全过）及 `assembleOtherDebug`（138M）/ `assembleOtherRelease`（34M，R8 + `lintVital` + 签名）全部构建通过。
+- 真机 ADB 实测（`adb install -r` 覆盖安装 Release APK，设备 `c7d79587`）：`narabox-root`（PID `32479`）、`narabox` TUN（`172.19.0.1/30`、`fdfe:dcba:9876::1/126`）与 `root-tun/command.sock` 正常发布；`www.baidu.com` 经 `dns_cn_doh` 返回国内真实 IP `111.45.11.5` 并命中 `reverse_mapping`；`api.x.com` 返回 FakeIP `198.18.0.9`、`found fakeip domain: api.x.com` 并经代理节点按域名直拨 `api.x.com:443` 收到 HTTP 响应；`narabox-dns-v6blk` 拦截 `fe80::/10` UDP/53 计数由 `34` 增至 `47`（`RETURN` 为 `0`）；`logcat` 零崩溃。
+
 ## 2026-12-28 — 第二十一轮 同类 DNS / Netfilter / 路由注入隐患全量排查修复与开发规范沉淀
 
 **Go 核心（`experimental/naraboxroot/`）**
