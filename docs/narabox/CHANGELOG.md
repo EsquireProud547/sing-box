@@ -2,6 +2,26 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-28 — 第二十轮 真机 ADB 实测根治 Android `netd` 绕过 `narabox-dns-*` 劫持与 `fe80::/10` 阻断失效
+
+**根因定位（Android 17 / API 37 真机 `adb shell` 实测）**
+- 通过真机 `ip6tables -t filter -nvL narabox-dns-v6blk` 与 `/proc/net/nf_conntrack` 抓到两条同时导致 Android `netd` 系统 DNS 逃逸的叠加缺陷：
+  1. **`mangle OUTPUT` 先于 `filter OUTPUT` 执行，导致 `inputMark` / `tproxyMark` 豁免直接放行重路由失败的 `fe80::1%wlan0:53`**：`sing-tun` 在 `ip6tables -t mangle OUTPUT` 先给 `netd` 发往 `fe80::1%wlan0:53` 的包打上 `inputMark`（`0x400000`）或 `tproxyMark`（`0x800000`），随后内核因 `sin6_scope_id = wlan0` 拒绝改路由至 `narabox`/`lo`、保持 `-o wlan0` 进入 `filter OUTPUT`；原 `narabox-dns-v6blk` 盲目豁免 `0x400000/0xe00000` 与 `0x800000/0xe00000`，导致 149/149 个逃逸包全部命中 `RETURN`，`REJECT` 命中为 0；
+  2. **Android `netd` 所有系统 DNS 套接字均携带 `protectedFromVpn` 位（`0x20000`，实测 conntrack 标记 `0x0F0068` / `0x4F0068`）**：原 `narabox-dns-v6blk`、`narabox-dns-out`、`narabox-dns-mark` 无条件放行 `-m mark --mark 0x20000/0x20000 -j RETURN`，致使 `auto_redirect: true` 与 `auto_redirect: false` 下的 `netd` 系统解析都会被错误豁免（上游 `sing-tun` 在 Root TUN 模式同样不豁免 `0x20000`）。
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **重设计 `narabox-dns-v6blk` 放行与拦截逻辑**（`dns_config.go`、`dns_hijack.go`、`run.go`）：
+  - `autoRedirectIPv6BlockMarksForOS` 保持与 `sing-tun` 一致的掩码计算（含 `tproxyMark`），但 mark 豁免仅保留 `outputMark`（`0x200000`）与 `resetMark`（`0x600000`），不再豁免 `inputMark`（`0x400000`）与 `tproxyMark`（`0x800000`）；
+  - 双栈 `auto_redirect: true` 下新增 `-o <tunIface> -j RETURN`（紧随 `-o lo -j RETURN`）放行真正成功进入 TUN 或 TPROXY 到 `lo` 的 DNS 包；随后对 `-d fe80::/10` 以及仍停留在非 TUN 口的 `inputMark` 53 端口包统一执行 `REJECT`（UDP 返回 `icmp6-port-unreachable`，TCP 返回 `tcp-reset`）；
+  - 全量移除 `narabox-dns-v6blk`、`narabox-dns-out`、`narabox-dns-mark` 中误伤 `netd` 的 `0x20000/0x20000` 豁免及无用常量 `androidSecureVPNMask`；
+  - 非 `auto_redirect` 双栈模式（`dns4` 与 `dns6` 均有效）同步先安装 `linkLocalOnly` 的 `narabox-dns-v6blk` 并在 `setupIPv6Nat`/`setupExternalDnsMangle` 放行 `fe80::/10` 交由 `filter OUTPUT` 秒级 `REJECT`，避免 `fe80::1%wlan0` DNAT 后因 `oif=wlan0` 黑洞等待 5 秒超时。
+- **单测扩展至 74 例**（`narabox_root_test.go`、`hardening_test.go`）：新增 `TestDualStackAutoRedirectRejectsLinkLocalAndFailedInputMarkWithoutNetdExemption`，并更新相关 mark 断言。
+
+**本地验证与真机实测结果**
+- Go：`gofmt` clean、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/` 全部通过（74 例，25.491s）。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 与 `:app:assembleOtherDebug :app:assembleOtherRelease` 构建成功（Release APK 34M，Debug APK 108M）。
+- 真机验证（`adb install -r` 覆盖安装 Release APK，Android 17 / API 37）：`narabox-dns-v6blk` 规则立即生效并拦截 `fe80::1%wlan0:53`，`netd` 自动回退至 `192.168.1.1:53` 并被 `sing-box` 劫持；实测 `api.x.com` 返回 FakeIP `198.18.0.9` / `2001:2::a` 并经代理节点按域名直拨 `api.x.com:443` 成功建连，`www.baidu.com` 经 `dns_cn_doh` 返回国内真实 IP 与反向映射。
+
 ## 2026-12-28 — 第十九轮 Root TUN IPv6 `fe80::/10` DNS 逃逸、Android 10+ 缓存刷新与 `auto_redirect` 私有网段绕过修复
 
 **Go 核心（`experimental/naraboxroot/`）**

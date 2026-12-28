@@ -352,9 +352,13 @@ func autoRedirectTunFlowMark(inputMark, outputMark uint32) uint32 {
 }
 
 // autoRedirectIPv6BlockMarksForOS mirrors sing-tun's configureMarks + packetMarkMask so the
-// filter OUTPUT chain exempts every mark sing-tun's redirect layer can set on outbound packets
-// (input/output/reset/tproxy) and only catches unmarked packets that escaped NFQUEUE.
-func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableTProxy bool) ([]markExemption, uint32) {
+// filter OUTPUT chain exempts only sing-box's own non-hijack outbound marks (output/reset).
+// Do NOT exempt inputMark or tproxyMark here: mangle OUTPUT runs before filter OUTPUT, so
+// packets that sing-tun marked for TUN/TPROXY hijack (such as Android netd's oif-bound
+// fe80::1%wlan0:53 queries) arrive in filter OUTPUT already carrying inputMark/tproxyMark
+// even when kernel rerouting failed to move them onto the TUN or loopback interface.
+// Packets that succeeded in rerouting are exempted by "-o <tunIface>" and "-o lo" instead.
+func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableTProxy bool) ([]markExemption, markExemption, uint32) {
 	inputMark := cfg.autoRedirectInputMark
 	outputMark := cfg.autoRedirectOutputMark
 	resetMark := cfg.autoRedirectResetMark
@@ -382,14 +386,11 @@ func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableT
 			androidMarkMask |= tproxyMark
 		}
 		exemptions := []markExemption{
-			{value: inputMark, mask: androidMarkMask},
 			{value: outputMark, mask: androidMarkMask},
 			{value: resetMark, mask: androidMarkMask},
 		}
-		if tproxyMark != 0 {
-			exemptions = append(exemptions, markExemption{value: tproxyMark, mask: androidMarkMask})
-		}
-		return exemptions, tproxyMark
+		inputExemption := markExemption{value: inputMark, mask: androidMarkMask}
+		return exemptions, inputExemption, tproxyMark
 	}
 	outputMarkMask := autoRedirectOutputMarkMask(inputMark, outputMark, resetMark)
 	if enableTProxy {
@@ -428,14 +429,11 @@ func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableT
 		return ^uint32(0)
 	}
 	exemptions := []markExemption{
-		{value: inputMark, mask: packetMarkMask(inputMark)},
 		{value: outputMark, mask: packetMarkMask(outputMark)},
 		{value: resetMark, mask: packetMarkMask(resetMark)},
 	}
-	if tproxyMark != 0 {
-		exemptions = append(exemptions, markExemption{value: tproxyMark, mask: packetMarkMask(tproxyMark)})
-	}
-	return exemptions, tproxyMark
+	inputExemption := markExemption{value: inputMark, mask: packetMarkMask(inputMark)}
+	return exemptions, inputExemption, tproxyMark
 }
 
 func expandIncludeAndroidUserExcludes(users []int) []ranges.Range[uint32] {

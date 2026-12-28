@@ -111,16 +111,27 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 				// sing-tun sets enableIPv6 = len(Inet6Address) > 0 and enables TPROXY on Android whenever
 				// enableIPv6 is true (even if dns_address is IPv4-only or the IPv6 prefix has no Next()).
 				// When dns6 is invalid, reject all IPv6 port 53 to force IPv4 DNS hijack.
-				// When both dns6 and dns4 are valid, reject link-local fe80::/10 port 53: Linux refuses to
-				// reroute wlan0-scoped fe80:: OUTPUT sockets onto the TUN device, so routers advertising
-				// fe80::1 via RDNSS would otherwise bypass auto_redirect and leak GFW-poisoned answers.
-				exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, cfg.tunAddr6.IsValid())
-				if isAndroid {
-					exemptions = append(exemptions, markExemption{value: androidSecureVPNMask, mask: androidSecureVPNMask})
-				}
+				// When both dns6 and dns4 are valid, reject link-local fe80::/10 port 53 (and any
+				// inputMark-tagged IPv6 port 53 packet that failed to reroute onto the TUN interface):
+				// Linux refuses to reroute wlan0-scoped fe80:: OUTPUT sockets onto the TUN device, so
+				// routers advertising fe80::1 via RDNSS would otherwise bypass auto_redirect and leak
+				// GFW-poisoned answers. Do NOT exempt Android's protectedFromVpn bit (0x20000): netd
+				// sets 0x20000 on its own system DNS resolver sockets (e.g. fwmark 0x0F0068).
+				exemptions, inputMarkExemption, _ := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, cfg.tunAddr6.IsValid())
 				linkLocalOnly := cfg.dns6.IsValid()
+				tunIface := ""
+				var failedInputMark markExemption
+				if linkLocalOnly {
+					tunIface = cfg.ifaceName
+					if tunLink, linkErr := findTunLink(cfg.ifaceName, cfg.tunAddr4, cfg.tunAddr6); linkErr == nil && tunLink != nil && tunLink.Attrs() != nil && tunLink.Attrs().Name != "" {
+						tunIface = tunLink.Attrs().Name
+					}
+					if tunIface != "" {
+						failedInputMark = inputMarkExemption
+					}
+				}
 				r.v6BlockTouched = true
-				if err := r.setupIPv6Block(ctx, exemptions, appUID, false, cfg.excludedUIDRanges, linkLocalOnly); err != nil {
+				if err := r.setupIPv6Block(ctx, exemptions, appUID, false, cfg.excludedUIDRanges, linkLocalOnly, tunIface, failedInputMark); err != nil {
 					log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
 					if ctx.Err() != nil {
 						r.cleanup()
@@ -147,12 +158,12 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 	r.dns4 = cfg.dns4
 	r.dns6 = cfg.dns6
 
+	// Do NOT exempt Android's protectedFromVpn bit (0x20000) in root TUN mode: netd sets
+	// 0x20000 on every system DNS resolver socket (e.g. fwmark 0x0F0068). sing-box's own
+	// outbound sockets are exempted via route.default_mark and appUID.
 	var fallbackBlockExemptions []markExemption
 	if cfg.mark != 0 {
 		fallbackBlockExemptions = append(fallbackBlockExemptions, markExemption{value: cfg.mark, mask: cfg.mark})
-	}
-	if isAndroid {
-		fallbackBlockExemptions = append(fallbackBlockExemptions, markExemption{value: androidSecureVPNMask, mask: androidSecureVPNMask})
 	}
 	if cfg.dns4.IsValid() {
 		if r.v4Dirty || r.v4MangleDirty {
@@ -174,13 +185,31 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 
 	if r.ip6tablesPath != "" {
 		if cfg.dns6.IsValid() {
+			// When IPv4 DNS fallback exists, reject link-local fe80::/10 port 53 in filter OUTPUT
+			// before IPv6 NAT touches it: Linux refuses to reroute oif-bound fe80::1%wlan0 sockets
+			// onto TUN even after DNAT, which would otherwise blackhole queries until netd times out.
+			skipLinkLocalInV6Nat := false
+			if cfg.dns4.IsValid() && !r.v6BlockDirty {
+				r.v6BlockTouched = true
+				if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, true, tunLink.Attrs().Name, markExemption{}); blockErr != nil {
+					log.StdLogger().Warn("root dns hijack ipv6 link-local block failed: ", blockErr)
+					if ctx.Err() != nil {
+						r.cleanup()
+						return E.Cause(ctx.Err(), "setup ipv6 link-local dns block")
+					}
+					r.cleanupIPv6BlockOnSetupFailure()
+				} else {
+					r.v6BlockActive = true
+					skipLinkLocalInV6Nat = true
+				}
+			}
 			r.v6NatTouched = true
 			var v6NatErr error
 			if r.v6NatDirty || r.v6MangleDirty {
 				v6NatErr = E.New("previous ipv6 nat dns hijack cleanup did not complete")
 			} else {
 				externalDns6 := !cfg.tunPrefix6.IsValid() || !cfg.tunPrefix6.Contains(cfg.dns6)
-				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, externalDns6, cfg.autoRoute, cfg.ruleIndex, appUID, exemptUID0, isAndroid, cfg.excludedUIDRanges)
+				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, externalDns6, cfg.autoRoute, cfg.ruleIndex, appUID, exemptUID0, isAndroid, cfg.excludedUIDRanges, skipLinkLocalInV6Nat)
 			}
 			if v6NatErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 nat unavailable: ", v6NatErr)
@@ -196,7 +225,7 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 					} else {
 						log.StdLogger().Warn("blocking ipv6 dns to force ipv4 fallback")
 						r.v6BlockTouched = true
-						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false); blockErr != nil {
+						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false, "", markExemption{}); blockErr != nil {
 							log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 							if ctx.Err() != nil {
 								r.cleanup()
@@ -217,7 +246,7 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 			log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 		} else {
 			r.v6BlockTouched = true
-			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false); blockErr != nil {
+			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false, "", markExemption{}); blockErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 				if ctx.Err() != nil {
 					r.cleanup()
@@ -295,7 +324,7 @@ func (r *rootDnsHijack) addExternalDnsMarkGuard(family int, dst netip.Prefix, ma
 	return nil
 }
 
-func (r *rootDnsHijack) setupExternalDnsMangle(ctx context.Context, bin string, ipv6 bool, mark uint32, dnsMark uint32, appUID int, exemptUID0 bool, isAndroid bool, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupExternalDnsMangle(ctx context.Context, bin string, ipv6 bool, mark uint32, dnsMark uint32, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32], skipLinkLocal bool) error {
 	steps := [][]string{
 		{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-o", "lo", "-j", "RETURN"},
 	}
@@ -303,17 +332,14 @@ func (r *rootDnsHijack) setupExternalDnsMangle(ctx context.Context, bin string, 
 		markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 		steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
-	if isAndroid {
-		vpnMarkExpr := fmt.Sprintf("0x%x/0x%x", androidSecureVPNMask, androidSecureVPNMask)
-		steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-m", "mark", "--mark", vpnMarkExpr, "-j", "RETURN"})
-	}
 	if ipv6 {
-		// Do not exempt fe80::/10 here: routers advertise link-local fe80::1 via RDNSS as the
-		// primary IPv6 DNS server on Android Wi-Fi, and these chains are already port-53 scoped.
 		steps = append(steps,
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "::1/128", "-j", "RETURN"},
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "ff00::/8", "-j", "RETURN"},
 		)
+		if skipLinkLocal {
+			steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "fe80::/10", "-j", "RETURN"})
+		}
 	} else {
 		steps = append(steps,
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "127.0.0.0/8", "-j", "RETURN"},
@@ -351,7 +377,7 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 		dnsMark := allocateExternalDnsMarkForOS(mark, isAndroid)
 		if dnsMark != 0 {
 			r.v4MangleTouched = true
-			if err := r.setupExternalDnsMangle(ctx, r.iptablesPath, false, mark, dnsMark, appUID, exemptUID0, isAndroid, excludedRanges); err != nil {
+			if err := r.setupExternalDnsMangle(ctx, r.iptablesPath, false, mark, dnsMark, appUID, exemptUID0, excludedRanges, false); err != nil {
 				if ctx.Err() != nil || isIptablesLockError(err) {
 					return E.Cause(err, "setup ipv4 external dns mangle")
 				}
@@ -389,10 +415,6 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 		markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
-	if isAndroid {
-		vpnMarkExpr := fmt.Sprintf("0x%x/0x%x", androidSecureVPNMask, androidSecureVPNMask)
-		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", vpnMarkExpr, "-j", "RETURN"})
-	}
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "127.0.0.0/8", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "169.254.0.0/16", "-j", "RETURN"},
@@ -411,7 +433,7 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 	return applyChainSteps(ctx, r.iptablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
-func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, externalDns bool, autoRoute bool, ruleIndex int, appUID int, exemptUID0 bool, isAndroid bool, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, dns6 netip.Addr, mark uint32, externalDns bool, autoRoute bool, ruleIndex int, appUID int, exemptUID0 bool, isAndroid bool, excludedRanges []ranges.Range[uint32], skipLinkLocal bool) error {
 	route := &netlink.Route{
 		LinkIndex: tunLink.Attrs().Index,
 		Dst:       &net.IPNet{IP: dns6.AsSlice(), Mask: net.CIDRMask(128, 128)},
@@ -429,7 +451,7 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 		dnsMark := allocateExternalDnsMarkForOS(mark, isAndroid)
 		if dnsMark != 0 {
 			r.v6MangleTouched = true
-			if err := r.setupExternalDnsMangle(ctx, r.ip6tablesPath, true, mark, dnsMark, appUID, exemptUID0, isAndroid, excludedRanges); err != nil {
+			if err := r.setupExternalDnsMangle(ctx, r.ip6tablesPath, true, mark, dnsMark, appUID, exemptUID0, excludedRanges, skipLinkLocal); err != nil {
 				if ctx.Err() != nil || isIptablesLockError(err) {
 					return E.Cause(err, "setup ipv6 external dns mangle")
 				}
@@ -467,14 +489,14 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 		markExpr := fmt.Sprintf("0x%x/0x%x", mark, mark)
 		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
-	if isAndroid {
-		vpnMarkExpr := fmt.Sprintf("0x%x/0x%x", androidSecureVPNMask, androidSecureVPNMask)
-		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-m", "mark", "--mark", vpnMarkExpr, "-j", "RETURN"})
-	}
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "::1/128", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "ff00::/8", "-j", "RETURN"},
 	)
+	if skipLinkLocal {
+		// Leave fe80::/10 untouched in nat so filter OUTPUT narabox-dns-v6blk REJECTs it immediately.
+		steps = append(steps, []string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "fe80::/10", "-j", "RETURN"})
+	}
 	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, exemptUID0, excludedRanges)
 	target := net.JoinHostPort(dns6.String(), "53")
 	steps = append(steps,
@@ -486,9 +508,13 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 	return applyChainSteps(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
-func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32], linkLocalOnly bool) error {
+func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32], linkLocalOnly bool, tunIface string, failedInputMark markExemption) error {
 	steps := [][]string{
 		{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-o", "lo", "-j", "RETURN"},
+	}
+	if linkLocalOnly && tunIface != "" {
+		// Packets that succeeded in routing onto the TUN interface are already hijacked by sing-box.
+		steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-o", tunIface, "-j", "RETURN"})
 	}
 	for _, exemption := range exemptions {
 		markExpr := fmt.Sprintf("0x%x/0x%x", exemption.value, exemption.mask)
@@ -504,6 +530,15 @@ func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExe
 			[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-d", "fe80::/10", "-p", "udp", "--dport", "53", "-j", "REJECT"},
 			[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-d", "fe80::/10", "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
 		)
+		if tunIface != "" && failedInputMark.mask != 0 {
+			// Also reject any non-link-local IPv6 DNS packet that sing-tun marked for TUN hijack
+			// (inputMark) yet kernel rerouting refused to move onto tunIface (e.g. oif-bound sockets).
+			markExpr := fmt.Sprintf("0x%x/0x%x", failedInputMark.value, failedInputMark.mask)
+			steps = append(steps,
+				[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-m", "mark", "--mark", markExpr, "-p", "udp", "--dport", "53", "-j", "REJECT"},
+				[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-m", "mark", "--mark", markExpr, "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
+			)
+		}
 	} else {
 		steps = append(steps,
 			[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "REJECT"},

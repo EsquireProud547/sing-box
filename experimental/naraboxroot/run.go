@@ -41,7 +41,6 @@ const (
 	naraboxDnsMarkChain     = "narabox-dns-mark"
 	naraboxDnsV6BlockChain  = "narabox-dns-v6blk"
 	androidReservedMarkMask = uint32(0xE31FFFFF)
-	androidSecureVPNMask    = uint32(0x20000)
 	maxChainDeletePasses    = 32
 	iptablesCommandTimeout  = 15 * time.Second
 )

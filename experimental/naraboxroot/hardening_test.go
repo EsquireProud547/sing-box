@@ -757,7 +757,7 @@ func TestServiceReloadCancelsWhenDaemonContextCanceled(t *testing.T) {
 		stopLink := context.AfterFunc(handler.ctx, cancel)
 		defer stopLink()
 		defer handler.reloadMu.Unlock()
-		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil, false)
+		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil, false, "", markExemption{})
 	}()
 
 	// Wait briefly for fake ip6tables to launch, then cancel daemonCtx (simulating SIGTERM).
@@ -1585,7 +1585,7 @@ func TestIncludeAndroidUserAndAndroidSecureVPNMaskAndUID0Policy(t *testing.T) {
 	logBytes, readErr := os.ReadFile(ip6Log)
 	require.NoError(t, readErr)
 	logStr := string(logBytes)
-	require.Contains(t, logStr, "-m mark --mark 0x20000/0x20000 -j RETURN")
+	require.NotContains(t, logStr, "-m mark --mark 0x20000/0x20000 -j RETURN", "root TUN mode must not exempt 0x20000 because Android netd sets protectedFromVpn on its own DNS resolver sockets")
 	require.Contains(t, logStr, "--uid-owner 100000-999999 -j RETURN")
 	require.Contains(t, logStr, fmt.Sprintf("--uid-owner 1100000-%d -j RETURN", androidUIDEnd))
 	require.NotContains(t, logStr, "--uid-owner 0 -j RETURN", "auto_redirect mode must honor excludedUIDRanges rather than unconditionally exempting UID 0")
