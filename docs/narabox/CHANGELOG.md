@@ -2,6 +2,25 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-28 — 第十八轮 Android 诊断/隐私/订阅加固、路由出口卡片与全量重编
+
+**Android 客户端（`clients/android`，零 Go 核心与 `libbox` 改动）**
+- **日志 / 诊断脱敏与 Root 进程取消 / 失败去重**（`DiagnosticRedaction.kt`、`StreamingRootProcess.kt`、`RootFailureDeduplicator.kt`、`DebugInfoExporter.kt`、`RootDaemonController.kt`、`RootTunService.kt`、`BaseViewModel.kt`、`MainActivity.kt`）：
+  - 新增 `DiagnosticRedaction`：统一对 URL、密码/Token/UUID/Bearer/Basic 凭据、`AGE-SECRET-KEY-*`/`tskey-*`/`ghp_*` 私钥、私有路径（`/data`/`/storage`/`/sdcard`/`/mnt`）、解析器冗长规则体与 SELinux `Loaded file context from:` 噪声脱敏；`logError()` 在 Release 隐藏原始堆栈仅记录脱敏摘要与异常类型，并接入 `DebugInfoExporter`（导出 `logcat.txt`/`dmesg.txt`/`service_logs.txt`/`debug_export.txt` 全量脱敏）、`RootDaemonController`、`RootTunService`、`BaseViewModel`、`MainActivity` 与 `EditProfileViewModel`；
+  - 新增 `StreamingRootProcess`（`StreamingRootCommand` + 无锁 `StreamingProcessLifetime` + `runCancellableRootCommand`）：在独立 libsu shell 中通过 `printf '<marker>%s\n' "$$"; exec sh -c <quoted>` 兼容复合/后台命令并回传确切子 PID，协程取消时通过主 shell 发送 `kill -TERM` 避免同 shell 队列死锁，已接入 `RootDaemonController.start()`；
+  - 新增 `RootFailureDeduplicator` 接入 `RootTunService`，按 `sessionId` 与 5s 脱敏指纹窗口去重失败告警，避免单次启动失败重复弹窗。
+- **订阅更新并发锁、乐观提交与防误判**（`SubscriptionUpdateCoordinator.kt`、`HTTPClient.kt`、`UpdateProfileWork.kt`、`DashboardViewModel.kt`、`EditProfileViewModel.kt`）：
+  - `HTTPClient` 新增按量订阅识别（`expire` 与响应头 `Date` 相差 `<= 30s` 归零为无限期防误判过期）、HTML 错误页快筛拦截（`validateNonHtmlPayload`）、代理路径有界 `gzip`/`deflate` 解压（上限 `64 MiB`）与压缩流异常自动 `Accept-Encoding: identity` 回退重试；
+  - 新增 `SubscriptionUpdateCoordinator` 统一接管仪表盘、编辑页与 `UpdateProfileWork` 的远程更新：单配置 `Mutex` + 升序批量锁（`withProfilesLock`）、下载前后 `ProfileFetchIdentity` 乐观核对、定时任务锁内复核更新间隔（`isAutoUpdateStillDue` 防手动与定时并发双拉）、内容未变跳过写盘重载、带粘性 `restartRequired` 的合并重载及面向 WorkManager 的同步 `executeReloadNow()`（确保释放唤醒锁前完成重载）。
+- **隐藏后台卡片、仪表盘路由面包屑 + ASN 出口卡片与内置轻量诊断**（`SettingsKey.kt`、`Settings.kt`、`AppSettingsScreen.kt`、`MainActivity.kt`、`ExitInfoClient.kt`、`RouteBreadcrumbs.kt`、`RouteExitCard.kt`、`DashboardViewModel.kt`、`DashboardCardRenderer.kt`、`DashboardScreen.kt`、`DashboardSettingsBottomSheet.kt`、`DiagnosticsViewModel.kt`、`DiagnosticsScreen.kt`、`ToolsScreen.kt`、`Navigation.kt`、`values*/strings.xml`）：
+  - 应用设置新增“隐私 → 隐藏后台卡片”（`excludeFromRecents`），在 `MainActivity.onCreate()`、`onResume()` 及切换开关时即时同步 `AppTask.setExcludeFromRecents()`；
+  - 新增仪表盘可排序/可关闭卡片 `CardGroup.RouteExit`（`RouteBreadcrumbs` 防环追踪主策略组至叶子节点，超 4 跳中间省略 `…` 可点击展开，显示 `tnum` 等宽延迟；`ExitInfoClient` 基于纯 Kotlin `kotlinx.serialization` 多源解析 GeoIP/ASN 并共享 60s 缓存与 IPv4/IPv6 隐私掩码，在 `NORMAL`/`ROOT_TUN` 运行态自动复用本地代理入站以观测真实代理出口）；
+  - 工具页新增 `tools/diagnostics`（`DiagnosticsScreen`）：集成出口 IP & ASN 探测、本机 DNS 解析与 FakeIP 段自动识别（`198.18.0.0/15`、`2001:2::/48`、`fc00::/18`）、Google/Cloudflare/GitHub/Apple/Baidu 并行连通性测试与一键跳转 Google Play 服务 `GcmDiagnostics`。
+- **单测扩展至 20 类 177 例**：新增 `DiagnosticRedactionTest.kt`、`StreamingRootProcessAndDedupTest.kt`、`SubscriptionUpdateCoordinatorTest.kt`、`RouteBreadcrumbsAndExitInfoTest.kt`。
+
+**本地验证与重编结果**
+- Android：`./gradlew :app:spotlessCheck :app:compileOtherDebugKotlin :app:compilePlayDebugKotlin :app:compileOtherLegacyDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug :app:assembleOtherRelease` 全部通过（20 类 177 例 0 失败 0 跳过）；Debug APK（`144,516,471` bytes / 138M）与 Release APK（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,594,972` bytes / 34M，R8 + `lintVital` + 签名）全部构建成功。
+
 ## 2026-12-28 — 第十七轮 TUN 资源/性能优化、同类问题排查修复与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**
