@@ -2,6 +2,42 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-28 — 第十六轮全量自主审计实证 Bug 修复、按需本地回环代理、远程覆写自动更新与全量重编
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **`baseDir` 属主同步与低 `iproute2_rule_index` 外部 DNS 成环防护**（`run.go`、`sys.go`、`dns_hijack.go`）：
+  - 新增 `chownDirNoFollow()` 并在 `os.MkdirAll(absBaseDir, 0o755)` 后对非符号链接的 `baseDir` 执行 `lchown`（同步 `--uid`/`--gid`），避免由 Magisk 开机脚本或 CLI 首次建目录导致非 Root App 无法删除 `<filesDir>/root-tun/` 下的残留 socket/dirty 标记；
+  - `addExternalDnsMarkGuard()` 在回退 legacy fwmark 守卫且 `iproute2_rule_index <= 2`（`r.rulePrio < 2 || ruleIndex <= r.rulePrio`）时改为返回明确错误并触发上层 `r.cleanup()` 回滚，杜绝放行无守卫的全局外部 DNS 路由导致自回环。
+- **单测扩展至 69 例**（`hardening_test.go`）：新增 `TestChownDirNoFollowSkipsSymlinksAndAppliesToRealDir`、`TestExternalDnsLegacyGuardRejectsLowRuleIndexAndRollsBack`。
+- **保持 `experimental/libbox/` 零新增改动**。
+
+**Android 客户端（`clients/android`）**
+- **服务生命周期、分应用权限与模式切换修复**（`PackageQueryManager.kt`、`ServiceTransitions.kt`、`ServiceSettingsScreen.kt`、`BoxService.kt`、`RootTunService.kt`、`ServiceConnection.kt`、`VPNService.kt`、`VpnPackagePolicy.kt`、`scripts/build_core.sh`）：
+  - `PackageQueryManager.strategy` 在 `play` 渠道且 `Settings.runMode == ServiceMode.ROOT_TUN` 时自动切换为 `UserSelected(PACKAGE_QUERY_MODE_ROOT)`，修复 `ProfileOverrideScreen` 隐藏包查询方式选择器后 `play` 渠道 Root TUN 用户进入分应用管理页或扫描中国应用触发 `PrivilegedAccessRequiredException` 被锁死的问题；
+  - `ServiceTransitions.isAnyServiceActive()` 直接读取 `RootTunService` / `BoxService` 的实时 `activeServiceStatus` `StateFlow`，`ServiceSettingsScreen.switchRunMode()` 在 12s Root 授权检查后改用该方法采样 `wasRunning`，修复旧逻辑按值捕获过期 Compose `serviceStatus` 参数的问题；
+  - `BoxService.serviceReload0()` 纳入 `lifecycleMutex.withLock` 并在进锁后校验 `status.value == Status.Started`，消除重载与 `stopService()`/`closeCommandServer()` 并发操作 `commandServer` 的 JNI 竞态；
+  - `RootTunService.onBind()` 进程冷恢复路径补齐 `Settings.dataStore.initialize()` 与 `Application.application.setupLibbox()`；
+  - `ServiceConnection.disconnect()`（上游分叉点）在 `unbindService` 前先注销旧 `callback` 并清空 `service` 引用，防止三模式切换窗口残留旧服务回调串线；
+  - `VPNService.openTun()` 在 Android < 13（API 23–32）记录 `usedFallbackInet4`，修复所有 `inet4Address` 非法触发 `172.19.0.1/30` 回退且 `inet4RouteRange` 为空时漏补 `0.0.0.0/0` 路由；
+  - `VpnPackagePolicy.normalize()` 与 `resolve()` 支持传入 `currentUserId`（默认 `0`，运行时传 `Process.myUid() / 100_000`），兼容安装于工作空间/副用户的 VPN 模式；
+  - `scripts/build_core.sh` 优先按用户显式传入的 `NDK_VERSION` 定位 `ANDROID_NDK_HOME`，避免 `libbox.aar` 与 `libboxcore.so` 混用不同版本 NDK。
+- **ROOT_TUN 按需本地回环代理、远程订阅编译校验与远程覆写自动更新**（`RuntimeTunInjector.kt`、`RuntimeConfigHelper.kt`、`Settings.kt`、`SettingsKey.kt`、`OverrideItem.kt`、`ProfileDatabase.kt`、`ProfileManager.kt`、`OverrideManager.kt`、`UpdateProfileWork.kt`、`OverrideImportHelper.kt`、`OverrideListScreen.kt`、`EditOverrideScreen.kt`、`DashboardViewModel.kt`、`EditProfileViewModel.kt`、`ServiceSettingsScreen.kt`、`values*/strings.xml`）：
+  - `RuntimeTunInjector` 在 `ROOT_TUN` 模式新增 `ensureLocalProxyInbound`（无未鉴权/无 TLS 的 `mixed`/`http` 入站时按需注入 `127.0.0.1:2080` `narabox-mixed-in`），并在 `ServiceSettingsScreen` 新增“本地回环代理入站”开关（`tun_root_local_proxy`）；当任意远程配置开启 `updateViaProxy` 或任意远程覆写开启 `updateViaProxy`/`autoUpdate` 时，`RootTunService` 与生效配置预览也会通过 `RuntimeConfigHelper.shouldEnsureRootLocalProxy()` 自动按需启用；同时更新 `update_via_proxy_desc`（中英双语）明确说明直连走 libbox 原生栈不含响应头、流量/到期解析依赖代理更新；
+  - 新增 `RuntimeConfigHelper.validateRemoteProfileContent()` 替换 `DashboardViewModel`、`EditProfileViewModel`、`UpdateProfileWork` 中的原始 `checkConfig(content)`，快路径直检失败时自动经 `ConfigCompiler` 回退编译校验（兼容 YAML/JSONC、旧版 `stack: "gvisor"`/`"mixed"` 迁移与覆写依赖）；`UpdateProfileWork.doWork()` 入口补齐 `Settings.dataStore.initialize()`；
+  - 补齐远程覆写自动更新与代理偏好持久化：`OverrideItem` 新增 `updateViaProxy` 列（`ProfileDatabase` 升级至 v5 + `MIGRATION_4_5` + 导出 `5.json`），`EditOverrideScreen` 开放 `autoUpdate` / `updateViaProxy` 开关，`OverrideListScreen` 展示自动更新徽标并在 `ROOT_TUN` 与 `NORMAL` 运行态均支持代理刷新回退，`OverrideManager` 变更自动触发 `UpdateProfileWork.reconfigureUpdater()` 接入每小时后台定时更新并在生效覆写变更时自动 `BoxService.reload()`。
+- **配置管线与编辑器边界修复**（`RuntimeTunInjector.kt`、`ProfileMerger.kt`、`DeclarativePatcher.kt`、`JsOverrideEngine.kt`、`EditOverrideScreen.kt`、`values*/strings.xml`）：
+  - `RuntimeTunInjector` 在 `ROOT_TUN` 非 `auto_redirect` 模式下将命中 Android 保留位（`0xE31FFFFF`）的 `route.default_mark` 清洗替换为 `0x04000000`；
+  - `ProfileMerger` 修复 `services[].mesh_with` 覆写 `map` 的 bug、补齐 `cleanupDroppedGroupReferences()` 对 `inbounds`/`endpoints`/`http_clients`/`certificate_providers`/`services` 的悬空引用清理，并在副配置去重指纹中忽略会被剥离的副配置分组 `detour`；同时在合并对话框提示基准含节点分组会汇总全部合并节点；
+  - `DeclarativePatcher` 在单 tag 合并 sing-box 1.15 多 tag 数组条目时保留同条目下其他 sibling tag；
+  - `JsOverrideEngine.extractScriptOptions()` 同步注入 `deepMerge` 工具函数，修复顶层使用 `deepMerge` 的脚本在 `ScriptOptionsSheet` 丢失开关；
+  - `EditOverrideScreen` 调试结果弹窗改为 40 行分块 `LazyColumn` 渲染并对复制按钮加入 `262_144` 字符 Binder 大小保护。
+- **单测扩展至 15 类 157 例**：扩充 `RuntimeTunInjectorTest.kt`、`ProfileMergerTest.kt`、`DeclarativePatcherTest.kt`、`JsOverrideEngineTest.kt`、`VpnPackagePolicyTest.kt`、`OverrideImportHelperTest.kt`。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...` 通过（`naraboxroot` 69 例，26.821s）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认 tags / `android/arm64` / `darwin/arm64` / `windows/amd64` 全部编译通过。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` `26,145,584` bytes / 25M、`libbox-legacy.aar` `21,443,326` bytes / 21M、`libboxcore.so` `5,872` bytes / 5.8K，`narabox_run_root` 导出校验通过）。
+- Android：`./gradlew :app:spotlessCheck :app:compileOtherDebugKotlin :app:compilePlayDebugKotlin :app:compileOtherLegacyDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug :app:assembleOtherRelease` 全部通过（15 类 157 例 0 失败 0 跳过，中英文字符串占位符 0 差异）；Debug APK（`112,344,958` bytes / 107M）与 Release APK（`NaraBox-1.15.0-beta.6-arm64-v8a.apk` / `universal.apk` `35,547,492` bytes / 34M，R8 + `lintVital` + 签名）全部构建成功。
+
 ## 2026-12-27 — 第十五轮全量自主审计实证 Bug 修复、单测扩充与全量重编
 
 **Go 核心（`experimental/naraboxroot/`）**

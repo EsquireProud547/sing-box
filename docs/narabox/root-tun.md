@@ -34,7 +34,7 @@ libboxcore.so narabox-root \
 
 守护进程在 `<base-dir>/command.sock` 监听 Unix Domain Socket：
 
-- 单实例保护：在 `<base-dir>/root-tun.lock` 上以 `O_NOFOLLOW` 打开并校验普通文件后持有 `flock(LOCK_EX|LOCK_NB)` 独占锁（进程退出自动释放，锁文件本身保留）。第二个实例启动会直接以 `another narabox-root instance is already running` 失败退出，不会 unlink 已运行实例的 socket、覆盖 PID 文件或争抢同名 iptables 链；PID 文件同样以 `O_NOFOLLOW` 写入，符号链接会报错并记 Warn。
+- 单实例保护：在 `<base-dir>/root-tun.lock` 上以 `O_NOFOLLOW` 打开并校验普通文件后持有 `flock(LOCK_EX|LOCK_NB)` 独占锁（进程退出自动释放，锁文件本身保留）；启动创建 `baseDir` 后即经 `chownDirNoFollow`（不跟随符号链接）将目录归属同步给 `--uid/--gid`，避免开机脚本先建目录导致非 Root App 无法清理残留文件。第二个实例启动会直接以 `another narabox-root instance is already running` 失败退出，不会 unlink 已运行实例的 socket、覆盖 PID 文件或争抢同名 iptables 链；PID 文件同样以 `O_NOFOLLOW` 写入，符号链接会报错并记 Warn。
 - 权限与发布：`StartOrReloadService` 启动并发 goroutine 之前，先在暂存路径 `<base-dir>/command.sock.tmp` 上以 `umask(0o117)` 原子创建 `0660` socket，校验 `Lstat` 为 `ModeSocket` 后用 `Lchown <uid>:<gid>`（`--uid`/`--gid` 任一传入即可，未传的一方保持原属主），避免在并发 I/O 期间修改全局 `umask` 剥离目录执行位，也避免跟随符号链接；待核心启动、DNS 劫持与 `grpcServer.Serve` 就绪并再次确认 `ctx.Err() == nil` 后再原子 `os.Rename` 发布为 `command.sock`（退出窗口到达时直接中止而不发布）。
 - 协议：gRPC，注册了两个上游服务外加标准健康检查：
   - `daemon.StartedService`：查询状态、连接列表、日志流等（与 libbox 客户端同一套接口；不包含重载/停止方法）。
@@ -73,7 +73,7 @@ sing-box 的 `dns_mode: hijack` 在普通 Linux 下由 tun 栈处理，但在 An
 
 - **触发条件**：解析 JSON 中第一个 `type == "tun"` 的 inbound，要求其 `auto_route` 或 `auto_redirect` 为真（或者显式指定了 `dns_mode`），且计算出的 `dns_mode` 为 `hijack`（`auto_route: true` 时 `dns_mode` 默认为 `hijack`）。不满足条件则不装 iptables 规则；存在多个 `dns_mode: hijack` 的 tun inbound 时只为第一个安装并打 Warn。
 - **地址与标记对齐上游 sing-tun**：
-  - TUN DNS 地址优先取 `dns_address`（严格过滤并 `.Unmap()`，与 sing-tun 行为一致），未指定时取 `address`（同步兼容已废弃的 `inet4_address`/`inet6_address`）对应网段的 `.Next()`（仅当该地址族有 TUN 前缀时）；策略路由规则优先级为 `max(iproute2_rule_index - 1, 1)`。当 `dns_address` 位于 TUN 网段之外时，优先分配一个非 Android 保留的独立 fwmark 位（如 `0x00200000`）并在 `mangle OUTPUT` 安装 `narabox-dns-mark` 链仅对命中 DNAT 条件的 53 端口流量打标，使 `rulePrio` 策略规则限定为 `fwmark <dnsMark>/<dnsMark> to <dns>/32 lookup <tableIndex>`（既彻底避免绕过 `sing-tun` 分应用/接口排除或误劫持外部 IP 的 443/非 DNS 流量，又在未设置 `default_mark` 时杜绝自回环）；仅当内核不支持 `mangle` 表时回退至 `rulePrio - 1` 的 `fwmark <mark>/<mark> to <dns> goto <target>` 豁免方案（若此时 `default_mark == 0` 则拒绝安装以防成环）。
+  - TUN DNS 地址优先取 `dns_address`（严格过滤并 `.Unmap()`，与 sing-tun 行为一致），未指定时取 `address`（同步兼容已废弃的 `inet4_address`/`inet6_address`）对应网段的 `.Next()`（仅当该地址族有 TUN 前缀时）；策略路由规则优先级为 `max(iproute2_rule_index - 1, 1)`。当 `dns_address` 位于 TUN 网段之外时，优先分配一个非 Android 保留的独立 fwmark 位（如 `0x00200000`）并在 `mangle OUTPUT` 安装 `narabox-dns-mark` 链仅对命中 DNAT 条件的 53 端口流量打标，使 `rulePrio` 策略规则限定为 `fwmark <dnsMark>/<dnsMark> to <dns>/32 lookup <tableIndex>`（既彻底避免绕过 `sing-tun` 分应用/接口排除或误劫持外部 IP 的 443/非 DNS 流量，又在未设置 `default_mark` 时杜绝自回环）；仅当内核不支持 `mangle` 表时回退至 `rulePrio - 1` 的 `fwmark <mark>/<mark> to <dns> goto <target>` 豁免方案（若此时 `default_mark == 0` 或 `iproute2_rule_index <= 2` 则拒绝安装并回滚以防成环）。
   - `fwmark`：读取配置中的 `route.default_mark`（Android `RuntimeTunInjector` 在 `auto_redirect: false` 时默认注入 `0x04000000`）；未设置（`0`）或命中 Android 保留掩码 `0xE31FFFFF` 时启用 `--uid-owner 0 -j RETURN` 兜底防止自回环，否则严格遵循配置中的 `excludedUIDRanges`（对齐默认 `tunRootProcessPolicy = "include"`）。在 Android 平台同时对 `narabox-dns-out`、`narabox-dns-mark`、`narabox-dns-v6blk` 豁免 `androidSecureVPNMask`（`0x20000/0x20000`），对齐上游 `sing-tun` 不误拦其他受保护 Android VPN 套接字。
   - 自动排除 `exclude_uid` / `exclude_uid_range`、自身 App UID，并镜像上游 `sing-tun/tun_rules.go` 纯算术展开 `include_android_user` 为补集 UID 排除区间；UID range 解析支持十进制与 `0x` 前缀，`start > end` 视为非法并拒绝该配置（比上游严格，避免 `ranges.Revert` 异常把全部 UID 纳入排除）。
 - **iptables 链**：
