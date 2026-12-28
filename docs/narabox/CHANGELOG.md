@@ -6,16 +6,17 @@
 
 **分支与备份**
 - 备份分支：`sing-box` 已建 `backup/pre-beta7-12ffe7c50`，`clients/android` 已建 `backup/pre-beta7-b92c15b`；
-- 新开发分支：`sing-box` 切换至 `feat/android-1.15.0-beta.7`，`clients/android` 切换至 `feat/1.15.0-beta.7`。
+- 新开发分支：`sing-box` 与 `clients/android` 均统一使用 `feat/1.15.0-beta.7`。
 
 **上游合并与定制对齐**
 - **Go 核心（`sing-box`）**：合并上游 tag `v1.15.0-beta.7`（含 NetBird endpoint/DNS 支持、DNS PTR 规则匹配、HTTP/3 与 QUIC BBR 修复、Go 1.27.5 / `sing-tun v0.9.7-0.20261228091243-a487cbded42e` 升级）；`option/`、`route/`、`daemon/`、`protocol/` 保持与上游 `v1.15.0-beta.7` **逐字节零 diff**；`experimental/libbox/ffi.json` 同步上游新增 `"with_netbird"` 等构建标签并仅保留 `"${NDK_VERSION}"` 占位符；`experimental/libbox/command_socket_unix.go` 与 `experimental/naraboxroot/` 定制完好保留。
 - **Android 客户端（`clients/android`）**：合并上游 `39bf570`（`Bump version 1.15.0-beta.7`，含 NetBird 管理界面、`VERSION_NAME=1.15.0-beta.7`、`VERSION_CODE=767`、`GO_VERSION=go1.27.5`）；同步更新 `scripts/build_core.sh` 默认版本 `VERSION="${VERSION:-1.15.0-beta.7}"`；针对 beta.7 新增的 `option/netbird.go` `endpoints[].relay_dialer` 补齐 `RuntimeTunInjector.stripRoutingMarks` 与 `ProfileMerger`（重映射与悬空清理）支持。
 
-**本地验证与重编结果**
+**本地验证、重编与真机实测结果**
 - Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/ ./route/...` 通过（`naraboxroot` 25.564s、`route/rule` 1.034s）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认 tags + LDFLAGS / `android/arm64`（含 `with_netbird`） / `darwin/arm64` / `windows/amd64` 全部编译通过。
 - 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 27M、`libbox-legacy.aar` 22M、`libboxcore.so` 5.9K，`narabox_run_root` 导出校验通过）。
-- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:compilePlayDebugKotlin :app:compileOtherLegacyDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 全部通过（`BUILD SUCCESSFUL in 3m 22s`，**20 类 187 例单测 0 失败 0 跳过**，`NaraBox-1.15.0-beta.7-arm64-v8a-debug.apk` 81M）。
+- Android：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:compilePlayDebugKotlin :app:compileOtherLegacyDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherDebug` 全部通过（`BUILD SUCCESSFUL in 3m 22s`，**20 类 187 例单测 0 失败 0 跳过**，`NaraBox-1.15.0-beta.7-arm64-v8a-debug.apk` 81M）；`:app:assembleOtherRelease` 构建通过（`BUILD SUCCESSFUL in 8m 13s`，R8 + `lintVitalOtherRelease` + 签名，`NaraBox-1.15.0-beta.7-arm64-v8a.apk` 36M / `universal.apk` 36M）。
+- 真机 ADB 实测（`adb install -r` 覆盖安装 Release APK，设备 `c7d79587`，`versionName=1.15.0-beta.7` / `versionCode=767`）：`io.narabox.android` 与 `libboxcore.so narabox-root` 启动正常（`sing-box started (5.05s)`），`root-tun/command.sock`（`0660 u0_a350:u0_a350`）与 `narabox` TUN（`172.19.0.1/30`、`fdfe:dcba:9876::1/126`）正常发布；UID 2000 实测 `www.baidu.com` 解析国内 IP `111.45.11.5`（`42.5ms`）并命中 `reverse_mapping`，`api.x.com` 命中 FakeIP `198.18.0.9`、`found fakeip domain: api.x.com` 并经代理节点按域名直拨 `api.x.com:443` 收到 HTTP 响应；`narabox-dns-v6blk` 拦截 `fe80::/10` UDP/53 计数由 `0` 增至 `3`（`RETURN` 为 `0`），`sing-box-local-11` UDP/53 DNAT 计数由 `0` 增至 `3`；`logcat` 零崩溃。
 
 ## 2026-12-28 — 第二十二轮 全量深度审计、同类隐患根治、规范整改与真机实测
 
