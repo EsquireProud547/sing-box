@@ -104,18 +104,23 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
-		if !cfg.dns6.IsValid() && r.ip6tablesPath != "" {
+		if r.ip6tablesPath != "" {
 			if r.v6BlockDirty {
 				log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
-			} else {
+			} else if !cfg.dns6.IsValid() || cfg.dns4.IsValid() {
 				// sing-tun sets enableIPv6 = len(Inet6Address) > 0 and enables TPROXY on Android whenever
 				// enableIPv6 is true (even if dns_address is IPv4-only or the IPv6 prefix has no Next()).
+				// When dns6 is invalid, reject all IPv6 port 53 to force IPv4 DNS hijack.
+				// When both dns6 and dns4 are valid, reject link-local fe80::/10 port 53: Linux refuses to
+				// reroute wlan0-scoped fe80:: OUTPUT sockets onto the TUN device, so routers advertising
+				// fe80::1 via RDNSS would otherwise bypass auto_redirect and leak GFW-poisoned answers.
 				exemptions, _ := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, cfg.tunAddr6.IsValid())
 				if isAndroid {
 					exemptions = append(exemptions, markExemption{value: androidSecureVPNMask, mask: androidSecureVPNMask})
 				}
+				linkLocalOnly := cfg.dns6.IsValid()
 				r.v6BlockTouched = true
-				if err := r.setupIPv6Block(ctx, exemptions, appUID, false, cfg.excludedUIDRanges); err != nil {
+				if err := r.setupIPv6Block(ctx, exemptions, appUID, false, cfg.excludedUIDRanges, linkLocalOnly); err != nil {
 					log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
 					if ctx.Err() != nil {
 						r.cleanup()
@@ -191,7 +196,7 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 					} else {
 						log.StdLogger().Warn("blocking ipv6 dns to force ipv4 fallback")
 						r.v6BlockTouched = true
-						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges); blockErr != nil {
+						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false); blockErr != nil {
 							log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 							if ctx.Err() != nil {
 								r.cleanup()
@@ -212,7 +217,7 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 			log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 		} else {
 			r.v6BlockTouched = true
-			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges); blockErr != nil {
+			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false); blockErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 				if ctx.Err() != nil {
 					r.cleanup()
@@ -303,9 +308,10 @@ func (r *rootDnsHijack) setupExternalDnsMangle(ctx context.Context, bin string, 
 		steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-m", "mark", "--mark", vpnMarkExpr, "-j", "RETURN"})
 	}
 	if ipv6 {
+		// Do not exempt fe80::/10 here: routers advertise link-local fe80::1 via RDNSS as the
+		// primary IPv6 DNS server on Android Wi-Fi, and these chains are already port-53 scoped.
 		steps = append(steps,
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "::1/128", "-j", "RETURN"},
-			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "fe80::/10", "-j", "RETURN"},
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsMarkChain, "-d", "ff00::/8", "-j", "RETURN"},
 		)
 	} else {
@@ -467,7 +473,6 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 	}
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "::1/128", "-j", "RETURN"},
-		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "fe80::/10", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "nat", "-A", naraboxDnsOutChain, "-d", "ff00::/8", "-j", "RETURN"},
 	)
 	steps = appendOwnerExcludeSteps(steps, "nat", naraboxDnsOutChain, appUID, exemptUID0, excludedRanges)
@@ -481,7 +486,7 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 	return applyChainSteps(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
-func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32]) error {
+func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32], linkLocalOnly bool) error {
 	steps := [][]string{
 		{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-o", "lo", "-j", "RETURN"},
 	}
@@ -491,13 +496,21 @@ func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExe
 	}
 	steps = append(steps,
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "::1/128", "-j", "RETURN"},
-		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "fe80::/10", "-j", "RETURN"},
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-d", "ff00::/8", "-j", "RETURN"},
 	)
 	steps = appendOwnerExcludeSteps(steps, "filter", naraboxDnsV6BlockChain, appUID, exemptUID0, excludedRanges)
+	if linkLocalOnly {
+		steps = append(steps,
+			[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-d", "fe80::/10", "-p", "udp", "--dport", "53", "-j", "REJECT"},
+			[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-d", "fe80::/10", "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
+		)
+	} else {
+		steps = append(steps,
+			[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "REJECT"},
+			[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
+		)
+	}
 	steps = append(steps,
-		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "REJECT"},
-		[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
 		// Scope filter OUTPUT jumps to port 53 so IPv6 data packets skip per-packet mark/owner checks.
 		[]string{"-w", "2", "-t", "filter", "-I", "OUTPUT", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsV6BlockChain},
 		[]string{"-w", "2", "-t", "filter", "-I", "OUTPUT", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsV6BlockChain},
@@ -1289,6 +1302,36 @@ func runIptablesContext(parent context.Context, timeout time.Duration, bin strin
 	return execIptablesContext(parent, timeout, bin, args[2:]...)
 }
 
+// extractAndroidNetIDsFromRules discovers active Android network IDs (>= 100) from netd's
+// ip rules (e.g. fwmark 0x10064/0x1ffff or 0x0064/0xffff) without spawning dumpsys.
+func extractAndroidNetIDsFromRules(rules []netlink.Rule) []uint32 {
+	seen := make(map[uint32]struct{}, 8)
+	out := make([]uint32, 0, 8)
+	for _, rule := range rules {
+		if !rule.MarkSet {
+			continue
+		}
+		mask := uint32(rule.Mask)
+		if mask&0xffff != 0xffff {
+			continue
+		}
+		netID := rule.Mark & 0xffff
+		// Android assigns physical/VPN networks netIDs starting at 100 (99 is local_network).
+		if netID < 100 || netID >= 0xffff {
+			continue
+		}
+		if _, exists := seen[netID]; exists {
+			continue
+		}
+		seen[netID] = struct{}{}
+		out = append(out, netID)
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
+}
+
 func flushAndroidDnsCache() {
 	ndc := resolveBinary("/system/bin/ndc", "ndc")
 	if ndc == "" {
@@ -1296,5 +1339,21 @@ func flushAndroidDnsCache() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	// Android 6-9 supports flushdefaultif; Android 10+ requires flushnet <netId>.
 	_ = exec.CommandContext(ctx, ndc, "resolver", "flushdefaultif").Run()
+	var netIDs []uint32
+	if rules4, err := netlink.RuleList(unix.AF_INET); err == nil {
+		netIDs = append(netIDs, extractAndroidNetIDsFromRules(rules4)...)
+	}
+	if len(netIDs) == 0 {
+		if rules6, err := netlink.RuleList(unix.AF_INET6); err == nil {
+			netIDs = append(netIDs, extractAndroidNetIDsFromRules(rules6)...)
+		}
+	}
+	for _, netID := range netIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		_ = exec.CommandContext(ctx, ndc, "resolver", "flushnet", strconv.FormatUint(uint64(netID), 10)).Run()
+	}
 }

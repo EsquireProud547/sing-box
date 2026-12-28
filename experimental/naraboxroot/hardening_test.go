@@ -757,7 +757,7 @@ func TestServiceReloadCancelsWhenDaemonContextCanceled(t *testing.T) {
 		stopLink := context.AfterFunc(handler.ctx, cancel)
 		defer stopLink()
 		defer handler.reloadMu.Unlock()
-		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil)
+		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil, false)
 	}()
 
 	// Wait briefly for fake ip6tables to launch, then cancel daemonCtx (simulating SIGTERM).
@@ -1016,8 +1016,9 @@ func TestAutoRedirectDualStackDisableHijackFlushesDnsCache(t *testing.T) {
 	defer started.Close()
 	handler.startedService = started
 
-	// Dual-stack auto_redirect with default dns_mode=hijack: sing-tun owns DNS hijack,
-	// so v4/v6Nat/v6Block are all false, yet autoRedirectHijackActive must track active hijack.
+	// Dual-stack auto_redirect with default dns_mode=hijack: sing-tun owns global DNS hijack,
+	// narabox-root installs link-local fe80::/10 port-53 reject (v6BlockActive=true), and
+	// autoRedirectHijackActive tracks active hijack so disabling hijack flushes Android DNS cache.
 	dualStackAutoRedirect := []byte(`{
 		"inbounds": [{
 			"type": "tun",
@@ -1030,7 +1031,8 @@ func TestAutoRedirectDualStackDisableHijackFlushesDnsCache(t *testing.T) {
 	require.NoError(t, handler.setupDnsHijack(ctx, dualStackAutoRedirect))
 	require.False(t, handler.dnsHijack.v4Active)
 	require.False(t, handler.dnsHijack.v6NatActive)
-	require.False(t, handler.dnsHijack.v6BlockActive)
+	require.True(t, handler.dnsHijack.v6BlockActive)
+	require.True(t, handler.dnsHijack.autoRedirectHijackActive)
 	require.True(t, handler.hasActiveDnsHijack())
 
 	// Reloading to a config with DNS hijack disabled must flush Android's DNS cache.
@@ -1846,4 +1848,51 @@ func TestIdleHeapTrimmerSteadyHighWaterReclaimsWithLongerCooldown(t *testing.T) 
 	// 190s after trim (>= 180s steady cooldown) with steady 3 connections and 40 MiB free: SHOULD trim.
 	require.True(t, trimmer.maybeTrim(t0.Add(200*time.Second), 3))
 	require.Equal(t, 2, trims)
+}
+
+func TestAutoRedirectDualStackBlocksLinkLocalIPv6DNSOnly(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	writeFakeBinary(t, dir, "ndc")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns.rules")}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"auto_redirect": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
+	require.True(t, h.autoRedirectHijackActive)
+	require.True(t, h.v6BlockActive)
+
+	logStr := string(mustReadFile(t, filepath.Join(dir, "ip6tables.log")))
+	require.NotContains(t, logStr, "-d fe80::/10 -j RETURN")
+	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -d fe80::/10 -p udp --dport 53 -j REJECT")
+	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -d fe80::/10 -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
+	require.NotContains(t, logStr, "narabox-dns-v6blk ! -o lo -p udp --dport 53 -j REJECT")
+	h.cleanup()
+}
+
+func TestExtractAndroidNetIDsFromRules(t *testing.T) {
+	mkRule := func(mark, mask uint32, markSet bool) netlink.Rule {
+		return netlink.Rule{
+			Mark:    mark,
+			Mask:    int(int32(mask)),
+			MarkSet: markSet,
+		}
+	}
+	rules := []netlink.Rule{
+		mkRule(0x10063, 0x1ffff, true),  // netId 99 (local_network) -> skip
+		mkRule(0x10064, 0x1ffff, true),  // netId 100 -> keep
+		mkRule(0x00064, 0x0ffff, true),  // duplicate 100 -> skip
+		mkRule(0x10066, 0x1ffff, true),  // netId 102 -> keep
+		mkRule(0x20000, 0x20000, true),  // mask doesn't cover 0xffff -> skip
+		mkRule(0x10068, 0x1ffff, false), // MarkSet false -> skip
+	}
+	require.Equal(t, []uint32{100, 102}, extractAndroidNetIDsFromRules(rules))
 }

@@ -2,6 +2,25 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-28 — 第十九轮 Root TUN IPv6 `fe80::/10` DNS 逃逸、Android 10+ 缓存刷新与 `auto_redirect` 私有网段绕过修复
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **堵住路由器 `fe80::/10` 链路本地 IPv6 DNS 逃逸与 Android 10+ 缓存未刷新**（`dns_hijack.go`）：
+  - 移除 `narabox-dns-out`、`narabox-dns-v6blk`、`narabox-dns-mark` 等 53 端口专用链中对 `-d fe80::/10 -j RETURN` 的放行：国内 Wi-Fi 路由器普遍通过 IPv6 RDNSS 广播 `fe80::1` 作为主 DNS，且 Linux 内核不会将绑定 `wlan0` 作用域的 `fe80::` `OUTPUT` 套接字重路由至 `narabox` TUN，导致 `sing-tun` `auto_redirect` 拦不住链路本地 IPv6 DNS、`netd` 直接从路由器拿到 GFW 污染的 A/AAAA 记录而全程跳过 `hijack-dns` 与 FakeIP；
+  - 双栈 `auto_redirect: true` 下自动安装仅针对 `-d fe80::/10` 53 端口的 `narabox-dns-v6blk` `REJECT` 规则（保留 `auto_redirect` 标记、`androidSecureVPNMask`、`appUID` 与排除 UID 豁免），促使 `netd` 立即回退至可被 `sing-tun` 劫持的全局 IPv6 或 IPv4 DNS 进入 `hijack-dns` / FakeIP；
+  - 升级 `flushAndroidDnsCache()`：在保留 Android 6–9 `ndc resolver flushdefaultif` 的同时，通过 `netlink.RuleList` 零子进程提取活跃 Android `netId`（`>= 100`）并执行 `ndc resolver flushnet <netId>`，彻底清掉 Android 10–17 `netd` 启动前残留的污染 DNS 缓存。
+- **单测扩展至 73 例**（`hardening_test.go`、`narabox_root_test.go`）：新增 `TestAutoRedirectDualStackBlocksLinkLocalIPv6DNSOnly`、`TestExtractAndroidNetIDsFromRules`。
+
+**Android 客户端（`clients/android`）**
+- **修复 `ROOT_TUN + auto_redirect` 下“绕过私有网络”注入 `route_exclude_address` 冲突与 `disable_cache` 提示**（`RuntimeTunInjector.kt`、`RuntimeTunInjectorTest.kt`、`values*/strings.xml`）：
+  - `RuntimeTunInjector` 在 `ROOT_TUN` 且 `autoRedirect = true` 时开启 `bypassPrivateNetwork` 不再向 `tun.route_exclude_address` 注入 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`、`fe80::/10`（避免覆盖 TUN 自身网段 `172.19.0.1/30`/`fdfe:dcba:9876::1/126` 及与 `sing-tun` `auto_redirect` 路由表/NFQUEUE DNS 劫持冲突），改为在 `route.rules` 中 `sniff`/`hijack-dns` 之后插入规则级 `{ "ip_is_private": true, "action": "bypass" }`；VPN 模式与非 `auto_redirect` 路径保持原行为不变；
+  - 明确强化 `tuning_dns_disable_cache_desc` 中英文提示，提醒用户仅短期排障使用以免触发节点域名解析风暴。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/` 通过（73 例，26.299s）。
+- 原生核心：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 25M、`libbox-legacy.aar` 21M、`libboxcore.so` 5.8K，`narabox_run_root` 导出校验通过）。
+- Android：`./gradlew :app:spotlessCheck :app:testOtherDebugUnitTest :app:assembleOtherDebug :app:assembleOtherRelease` 全部通过（20 类 177 例 0 失败）；Debug APK（`112,344,958` bytes / 107M）与 Release APK（`35,599,880` bytes / 34M，R8 + `lintVital` + 签名）全部构建成功。
+
 ## 2026-12-28 — 第十八轮 Android 诊断/隐私/订阅加固、路由出口卡片与全量重编
 
 **Android 客户端（`clients/android`，零 Go 核心与 `libbox` 改动）**
