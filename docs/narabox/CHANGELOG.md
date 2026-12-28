@@ -2,6 +2,28 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.6`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-28 — 第二十一轮 同类 DNS / Netfilter / 路由注入隐患全量排查修复与开发规范沉淀
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **补齐双栈 `auto_redirect` 失败 `tproxyMark` TCP-53 兜底拦截**（`dns_config.go`、`dns_hijack.go`、`narabox_root_test.go`、`hardening_test.go`）：`autoRedirectIPv6BlockMarksForOS` 返回完整 `tproxyMark` 掩码结构体；`narabox-dns-v6blk` 在 `linkLocalOnly` 模式下同步对停留在 `! -o lo` 的 `tproxyMark`（`0x800000/0xe00000`）TCP 53 包执行 `REJECT --reject-with tcp-reset`，补齐 `oif`-bound 非 `fe80::` IPv6 TCP 53 逃逸路径。
+
+**Android 客户端（`clients/android`）**
+- **修复 `RuntimeTunInjector` 4 处同类路由/FakeIP/IPv6 注入隐患**（`RuntimeTunInjector.kt`、`RuntimeTunInjectorTest.kt`）：
+  - `ensurePrivateIpBypassRule()` 补全真实 `direct` `outbound`（优先复用纯 `direct` 出站，必要时注入唯一 `narabox-direct`），解决 `sing-box` `route/route.go` 在 `sniff` 后进入用户态 `matchRule()` 时跳过无 `outbound` 的 `action: "bypass"` 规则导致私网流量误走代理的问题；
+  - 改为扫描全规则表并插入到**最后一条** `sniff`/`hijack-dns`/`protocol: dns` 规则之后（避免中间夹有 `port: 853 reject` 等规则时把 `ip_is_private` 插到 `hijack-dns` 之前），并在检测已有规则时排除 `invert: true`；
+  - VPN 与非 `auto_redirect` 模式下开启 `bypassPrivateNetwork` 时，自动检测候选私有 CIDR 是否与 `dns.servers` 中的 `fakeip` 网段（如旧配置常见 `fc00::/18` 落入 `fc00::/7`）或外部 `tun.dns_address` 重叠，跳过冲突 CIDR 并回退规则级 `ip_is_private -> direct`；
+  - 关闭 TUN IPv6（`ipv6Enabled = false`）时同步剥离同时配有 `inet4_range` 的 `fakeip` 服务器的 `inet6_range`，防止 IPv4 DNS 返回不可路由的 FakeIPv6。
+- **补充 UID 0 绕过风险文案**（`values/strings.xml`、`values-zh-rCN/strings.xml`）：明确提示“绕过 Root”会跳过 Android `netd`，导致系统 DNS 劫持与 FakeIP 失效。
+- **单测扩展至 20 类 180 例**：新增 3 条回归用例覆盖 `ensurePrivateIpBypassRule` 插入顺序与 `outbound`/`invert`、VPN 模式下 `fc00::/18` FakeIPv6 与 `fc00::/7` 冲突规避，以及关闭 IPv6 剥离 `fakeip.inet6_range`。
+
+**开发规范沉淀（`docs/narabox/`）**
+- 在 [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) 新增 **§3.6《Root TUN / Netfilter / Android DNS / 配置注入防回归自查清单（实机教训沉淀）》**，系统规定 Netfilter 钩子顺序与重路由核查、Android `netd` `0x20000` 禁区、UID 0 耦合、`matchRule()` `bypass` + `outbound` 语义、跨层 CIDR/FakeIP/IPv6 冲突检查及真机 ADB 实测验证 SOP；同步更新 [root-tun.md](root-tun.md) 与 [android.md](android.md)。
+
+**本地验证与重编结果**
+- Go：`gofmt` clean、`go vet ./cmd/sing-box/ ./experimental/naraboxroot/` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/` 通过（74/74，25.796s）。
+- Android：`./gradlew :app:spotlessCheck :app:compileOtherDebugKotlin :app:compilePlayDebugKotlin :app:compileOtherLegacyDebugKotlin :app:testOtherDebugUnitTest` 全部通过（20 类 180 例 0 失败）。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 与 `:app:assembleOtherDebug :app:assembleOtherRelease` 构建成功（R8 + `lintVital` + 签名）。
+
 ## 2026-12-28 — 第二十轮 真机 ADB 实测根治 Android `netd` 绕过 `narabox-dns-*` 劫持与 `fe80::/10` 阻断失效
 
 **根因定位（Android 17 / API 37 真机 `adb shell` 实测）**

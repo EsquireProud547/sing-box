@@ -117,10 +117,11 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 				// routers advertising fe80::1 via RDNSS would otherwise bypass auto_redirect and leak
 				// GFW-poisoned answers. Do NOT exempt Android's protectedFromVpn bit (0x20000): netd
 				// sets 0x20000 on its own system DNS resolver sockets (e.g. fwmark 0x0F0068).
-				exemptions, inputMarkExemption, _ := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, cfg.tunAddr6.IsValid())
+				exemptions, inputMarkExemption, tproxyMarkExemption := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, cfg.tunAddr6.IsValid())
 				linkLocalOnly := cfg.dns6.IsValid()
 				tunIface := ""
 				var failedInputMark markExemption
+				var failedTProxyMark markExemption
 				if linkLocalOnly {
 					tunIface = cfg.ifaceName
 					if tunLink, linkErr := findTunLink(cfg.ifaceName, cfg.tunAddr4, cfg.tunAddr6); linkErr == nil && tunLink != nil && tunLink.Attrs() != nil && tunLink.Attrs().Name != "" {
@@ -129,9 +130,12 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 					if tunIface != "" {
 						failedInputMark = inputMarkExemption
 					}
+					// Successful TPROXY TCP-53 packets reroute to lo (matched by rule 1: -o lo -j RETURN).
+					// Any packet still carrying tproxyMark on ! -o lo failed rerouting (e.g. oif-bound socket).
+					failedTProxyMark = tproxyMarkExemption
 				}
 				r.v6BlockTouched = true
-				if err := r.setupIPv6Block(ctx, exemptions, appUID, false, cfg.excludedUIDRanges, linkLocalOnly, tunIface, failedInputMark); err != nil {
+				if err := r.setupIPv6Block(ctx, exemptions, appUID, false, cfg.excludedUIDRanges, linkLocalOnly, tunIface, failedInputMark, failedTProxyMark); err != nil {
 					log.StdLogger().Warn("root dns hijack ipv6 block failed: ", err)
 					if ctx.Err() != nil {
 						r.cleanup()
@@ -191,7 +195,7 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 			skipLinkLocalInV6Nat := false
 			if cfg.dns4.IsValid() && !r.v6BlockDirty {
 				r.v6BlockTouched = true
-				if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, true, tunLink.Attrs().Name, markExemption{}); blockErr != nil {
+				if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, true, tunLink.Attrs().Name, markExemption{}, markExemption{}); blockErr != nil {
 					log.StdLogger().Warn("root dns hijack ipv6 link-local block failed: ", blockErr)
 					if ctx.Err() != nil {
 						r.cleanup()
@@ -225,7 +229,7 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 					} else {
 						log.StdLogger().Warn("blocking ipv6 dns to force ipv4 fallback")
 						r.v6BlockTouched = true
-						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false, "", markExemption{}); blockErr != nil {
+						if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false, "", markExemption{}, markExemption{}); blockErr != nil {
 							log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 							if ctx.Err() != nil {
 								r.cleanup()
@@ -246,7 +250,7 @@ func (r *rootDnsHijack) setupForOS(parent context.Context, configBytes []byte, a
 			log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 		} else {
 			r.v6BlockTouched = true
-			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false, "", markExemption{}); blockErr != nil {
+			if blockErr := r.setupIPv6Block(ctx, fallbackBlockExemptions, appUID, exemptUID0, cfg.excludedUIDRanges, false, "", markExemption{}, markExemption{}); blockErr != nil {
 				log.StdLogger().Warn("root dns hijack ipv6 block failed: ", blockErr)
 				if ctx.Err() != nil {
 					r.cleanup()
@@ -508,7 +512,7 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 	return applyChainSteps(ctx, r.ip6tablesPath, "nat", "OUTPUT", naraboxDnsOutChain, steps)
 }
 
-func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32], linkLocalOnly bool, tunIface string, failedInputMark markExemption) error {
+func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32], linkLocalOnly bool, tunIface string, failedInputMark markExemption, failedTProxyMark markExemption) error {
 	steps := [][]string{
 		{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "-o", "lo", "-j", "RETURN"},
 	}
@@ -536,6 +540,14 @@ func (r *rootDnsHijack) setupIPv6Block(ctx context.Context, exemptions []markExe
 			markExpr := fmt.Sprintf("0x%x/0x%x", failedInputMark.value, failedInputMark.mask)
 			steps = append(steps,
 				[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-m", "mark", "--mark", markExpr, "-p", "udp", "--dport", "53", "-j", "REJECT"},
+				[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-m", "mark", "--mark", markExpr, "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
+			)
+		}
+		if failedTProxyMark.mask != 0 {
+			// Reject IPv6 TCP port 53 that sing-tun marked with tproxyMark yet kernel rerouting
+			// failed to move onto lo (matched by -o lo -j RETURN above when rerouting succeeds).
+			markExpr := fmt.Sprintf("0x%x/0x%x", failedTProxyMark.value, failedTProxyMark.mask)
+			steps = append(steps,
 				[]string{"-w", "2", "-t", "filter", "-A", naraboxDnsV6BlockChain, "!", "-o", "lo", "-m", "mark", "--mark", markExpr, "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "tcp-reset"},
 			)
 		}

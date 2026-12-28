@@ -482,15 +482,16 @@ func TestRootDnsHijackAutoRedirectIPv6BlockExemptsInputMark(t *testing.T) {
 		autoRedirectOutputMark: 0x200000,
 		autoRedirectResetMark:  0x600000,
 	}
-	exemptions, inputEx, tproxy := autoRedirectIPv6BlockMarksForOS(cfgDefault, true, true)
-	require.Equal(t, uint32(0x800000), tproxy)
+	exemptions, inputEx, tproxyEx := autoRedirectIPv6BlockMarksForOS(cfgDefault, true, true)
+	require.Equal(t, markExemption{value: 0x800000, mask: 0xe00000}, tproxyEx)
 	require.Equal(t, markExemption{value: 0x400000, mask: 0xe00000}, inputEx)
 	require.Equal(t, []markExemption{
 		{value: 0x200000, mask: 0xe00000},
 		{value: 0x600000, mask: 0xe00000},
 	}, exemptions)
 	exemptionsNoTproxy, inputExNoTproxy, tproxyNo := autoRedirectIPv6BlockMarksForOS(cfgDefault, true, false)
-	require.Zero(t, tproxyNo)
+	require.Zero(t, tproxyNo.value)
+	require.Zero(t, tproxyNo.mask)
 	require.Equal(t, markExemption{value: 0x400000, mask: 0x600000}, inputExNoTproxy)
 	require.Equal(t, []markExemption{
 		{value: 0x200000, mask: 0x600000},
@@ -504,14 +505,14 @@ func TestAutoRedirectIPv6BlockMarksNonAndroidMatchesPacketMarkMask(t *testing.T)
 		autoRedirectOutputMark: tun.DefaultAutoRedirectOutputMark,
 		autoRedirectResetMark:  tun.DefaultAutoRedirectResetMark,
 	}
-	exemptions, inputEx, tproxyMark := autoRedirectIPv6BlockMarksForOS(cfg, false, true)
-	require.NotEqual(t, uint32(0), tproxyMark)
+	exemptions, inputEx, tproxyEx := autoRedirectIPv6BlockMarksForOS(cfg, false, true)
+	require.NotEqual(t, uint32(0), tproxyEx.value)
 	expectedOutputMask := autoRedirectOutputMarkMask(cfg.autoRedirectInputMark, cfg.autoRedirectOutputMark, cfg.autoRedirectResetMark)
 	require.Equal(t, markExemption{value: cfg.autoRedirectInputMark, mask: ^uint32(0)}, inputEx)
 	require.NotContains(t, exemptions, inputEx)
 	require.Contains(t, exemptions, markExemption{value: cfg.autoRedirectOutputMark, mask: expectedOutputMask})
 	require.Contains(t, exemptions, markExemption{value: cfg.autoRedirectResetMark, mask: ^uint32(0)})
-	require.NotContains(t, exemptions, markExemption{value: tproxyMark, mask: ^uint32(0)})
+	require.NotContains(t, exemptions, tproxyEx)
 	require.Equal(t, cfg.autoRedirectOutputMark, cfg.autoRedirectOutputMark&expectedOutputMask)
 }
 
@@ -753,9 +754,9 @@ func TestRootDnsHijackIPv6BlockLocalBypassAndDualStackTProxyMark(t *testing.T) {
 	parsedCfg, err := parseRootDnsConfig(cfg)
 	require.NoError(t, err)
 	require.True(t, parsedCfg.tunAddr6.IsValid())
-	_, inputEx, tproxyMark := autoRedirectIPv6BlockMarksForOS(parsedCfg, false, parsedCfg.tunAddr6.IsValid())
-	require.NotZero(t, tproxyMark)
-	require.NotContains(t, logStr, fmt.Sprintf("narabox-dns-v6blk -m mark --mark 0x%x/", tproxyMark))
+	_, inputEx, tproxyEx := autoRedirectIPv6BlockMarksForOS(parsedCfg, false, parsedCfg.tunAddr6.IsValid())
+	require.NotZero(t, tproxyEx.value)
+	require.NotContains(t, logStr, fmt.Sprintf("narabox-dns-v6blk -m mark --mark 0x%x/", tproxyEx.value))
 	require.NotContains(t, logStr, fmt.Sprintf("narabox-dns-v6blk -m mark --mark 0x%x/", inputEx.value))
 	h.cleanup()
 }
@@ -797,6 +798,7 @@ func TestDualStackAutoRedirectRejectsLinkLocalAndFailedInputMarkWithoutNetdExemp
 	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -d fe80::/10 -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
 	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -m mark --mark 0x400000/0xe00000 -p udp --dport 53 -j REJECT")
 	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -m mark --mark 0x400000/0xe00000 -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
+	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -m mark --mark 0x800000/0xe00000 -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
 	h.cleanup()
 }
 

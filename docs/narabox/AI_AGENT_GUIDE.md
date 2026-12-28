@@ -133,7 +133,7 @@ import (
 
 ### 3.4 系统命令、netlink 与路径安全
 
-- 所有外部 `iptables` / `ip6tables` 调用统一走 `resolveBinary` + `runIptablesContext`（保留 stderr 文本包装进 error，带命令超时、`WaitDelay` 与 Android 6–8 `-w 2` → `-w` → 无 `-w` 自动回退），不要自己另写一套 `exec.Command` 拼装；批量安装优先走同目录 `iptables-restore --noflush -w 2`（同样支持 `-w` 回退；遇 `ctx` 取消或 xtables 锁错即中止，其余失败仅在 `deleteChainFully()` 返回 `true` 后才回退逐条执行）；`narabox-dns-*` 钩子跳转必须限定 `-p udp --dport 53` 与 `-p tcp --dport 53`（清理侧同步删除 `udp/53`、`tcp/53` 与历史无条件跳转），owner UID 规则经 `ranges.Merge` 合并（仅在非 `auto_redirect` 且无有效 `default_mark` 时追加 UID 0 兜底，并算术展开 `include_android_user`；**严禁**豁免 `0x20000/0x20000` 或在 `narabox-dns-v6blk` 豁免 `inputMark`/`tproxyMark`——Android `netd` 系统 DNS 套接字本身携带 `0x20000`，且 `mangle OUTPUT` 打标后重路由失败留在物理口的包已带 `inputMark`/`tproxyMark`，正确做法是在 `filter OUTPUT` 以 `-o lo`/`-o <tunIface>` 放行重路由成功的流量，仅按 mark 豁免 `outputMark`/`resetMark`）；外部 `dns_address` 优先以 `mangle OUTPUT narabox-dns-mark` + 独立 fwmark 位的 `inet_mark`/`inet6_mark` 策略规则作用域化（`mangle` 不可用且 `default_mark != 0` 且 `iproute2_rule_index >= 3` 时回退至 `rulePrio - 1` 的 `fwmark goto` 豁免规则，`default_mark == 0` 或 `iproute2_rule_index <= 2` 时均拒绝安装并回滚以防成环），首次清理须先按 `root-tun-dns.rules`（`O_NOFOLLOW` + 普通文件校验，支持 `inet`/`inet6`/`inet_mark`/`inet6_mark`/`inet_goto`/`inet6_goto`/`inet_nop`/`inet6_nop`）删除内核残留规则并把未删净历史行保留进后续 `saveRulesFile()` 合并写盘；仅在 `cleanOK == true` 时删除 `root-tun-dns.rules` 与 `root-tun-dns.dirty`，清理失败（含 `cleanupIPv6Nat` 失败）必须保留 `root-tun-dns.rules` 并写入 `root-tun-dns.dirty` 通知 Android 侧兜底清扫；首次完整清理完成后，后续清理只对实际激活或触碰过的链发起删除，减少无意义 subprocess fork。
+- 所有外部 `iptables` / `ip6tables` 调用统一走 `resolveBinary` + `runIptablesContext`（保留 stderr 文本包装进 error，带命令超时、`WaitDelay` 与 Android 6–8 `-w 2` → `-w` → 无 `-w` 自动回退），不要自己另写一套 `exec.Command` 拼装；批量安装优先走同目录 `iptables-restore --noflush -w 2`（同样支持 `-w` 回退；遇 `ctx` 取消或 xtables 锁错即中止，其余失败仅在 `deleteChainFully()` 返回 `true` 后才回退逐条执行）；`narabox-dns-*` 钩子跳转必须限定 `-p udp --dport 53` 与 `-p tcp --dport 53`（清理侧同步删除 `udp/53`、`tcp/53` 与历史无条件跳转），owner UID 规则经 `ranges.Merge` 合并（仅在非 `auto_redirect` 且无有效 `default_mark` 时追加 UID 0 兜底，并算术展开 `include_android_user`；**严禁**豁免 `0x20000/0x20000` 或在 `narabox-dns-v6blk` 豁免 `inputMark`/`tproxyMark`——Android `netd` 系统 DNS 套接字本身携带 `0x20000`，且 `mangle OUTPUT` 打标后重路由失败留在物理口的包已带 `inputMark`/`tproxyMark`，正确做法是在 `filter OUTPUT` 以 `-o lo`/`-o <tunIface>` 放行重路由成功的流量，仅按 mark 豁免 `outputMark`/`resetMark`，并对留在非 `lo`/非 TUN 口的 `fe80::/10`、`inputMark` 与 `tproxyMark` TCP 53 执行 `REJECT`）；外部 `dns_address` 优先以 `mangle OUTPUT narabox-dns-mark` + 独立 fwmark 位的 `inet_mark`/`inet6_mark` 策略规则作用域化（`mangle` 不可用且 `default_mark != 0` 且 `iproute2_rule_index >= 3` 时回退至 `rulePrio - 1` 的 `fwmark goto` 豁免规则，`default_mark == 0` 或 `iproute2_rule_index <= 2` 时均拒绝安装并回滚以防成环），首次清理须先按 `root-tun-dns.rules`（`O_NOFOLLOW` + 普通文件校验，支持 `inet`/`inet6`/`inet_mark`/`inet6_mark`/`inet_goto`/`inet6_goto`/`inet_nop`/`inet6_nop`）删除内核残留规则并把未删净历史行保留进后续 `saveRulesFile()` 合并写盘；仅在 `cleanOK == true` 时删除 `root-tun-dns.rules` 与 `root-tun-dns.dirty`，清理失败（含 `cleanupIPv6Nat` 失败）必须保留 `root-tun-dns.rules` 并写入 `root-tun-dns.dirty` 通知 Android 侧兜底清扫；首次完整清理完成后，后续清理只对实际激活或触碰过的链发起删除，减少无意义 subprocess fork。
 - 清理循环必须**有上限**（参考 `maxChainDeletePasses = 32`），严禁 `for { 删链; 如果报错 continue }` 这种可能死循环的逻辑。
 - **路径绝对化全覆盖**：只要启动流程会执行 `os.Chdir(absWorkingDir)`，**所有** CLI 传入的路径参数（`--config-file`、`--base-dir`、`--working-dir`、`--temp-dir`、`--pid-file` 等）必须在 `Chdir` 之前全部通过 `filepath.Abs` 规范化。
 - **App 可控目录防符号链接提权**：`narabox-root` 以 root 运行，而 `baseDir`/`workingDir` 属于 App UID 可写目录：
@@ -147,6 +147,37 @@ import (
 - 上游 `Makefile` 的 `lint` 目标会跨 `GOOS=linux`、`GOOS=android`、`GOOS=windows`、`GOOS=darwin` 四个目标执行检查；本 fork 修改或新增的 Go 代码须保证四平台编译与 build tag 隔离完整无误。
 - **禁止通过修改 `.golangci.yml`（例如禁用规则、加排除项）来让自己写的代码过关**。代码不符合 lint 就改代码。
 - 不要把 `omitempty` 顺手改成 `omitzero`（`.golangci.yml` 明确注释了：两者 JSON 序列化语义不同）。
+
+### 3.6 Root TUN / Netfilter / Android DNS / 配置注入防回归自查清单（实机教训沉淀）
+
+每当改动涉及 **`experimental/naraboxroot/`、`RuntimeTunInjector`、`VPNService`、DNS 劫持、路由规则注入或 UID/fwmark 过滤**时，必须逐条核对以下 6 类高发隐蔽坑，防止“单测全绿、真机悄悄泄漏/回环/黑洞”：
+
+1. **Netfilter 钩子执行顺序与重路由验证（`mangle OUTPUT` → 重路由 → `nat OUTPUT` → 重路由 → `filter OUTPUT`）**：
+   - 在 `filter OUTPUT`（如 `narabox-dns-v6blk`）中，**严禁按 `inputMark`（`0x400000`）或 `tproxyMark`（`0x800000`）做 `RETURN` 豁免**：`mangle OUTPUT` 已提前打标，若内核因 `oif` 绑定（如 `fe80::1%wlan0` 的 `sin6_scope_id` 或 `SO_BINDTODEVICE`）拒绝重路由至 `narabox`/`lo`，该包会带着 `inputMark`/`tproxyMark` 与物理出接口 `-o wlan0` 进入 `filter OUTPUT`；盲目豁免会把所有重路由失败的逃逸包全部放行。
+   - **正确写法**：对真正重路由成功的流量按出接口放行（`-o lo -j RETURN` 覆盖 TPROXY，`-o <tunIface> -j RETURN` 覆盖 TUN），按 mark 只豁免核心自身非劫持标记（`outputMark` / `resetMark`）；并对仍停留在 `! -o lo` / 非 TUN 口的 `fe80::/10`、`inputMark`（UDP/TCP 53）与 `tproxyMark`（TCP 53）显式 `REJECT`。
+   - 修改策略路由或 DNS 规则前，先检查 `oif` 绑定场景的内核路由结果（`ip -6 route get fe80::1 oif wlan0 mark 0x400000` 与 `0x800000`）。
+2. **Android `netd` Fwmark 语义与 `0x20000` 禁区**：
+   - Android `netd` 给**全部系统 DNS 解析套接字**都会打上 `0x0F0068` 类似标记（含 `netId`、`explicitlySelected=0x10000`、**`protectedFromVpn=0x20000`**、`PERMISSION_NETWORK|SYSTEM`）。
+   - `narabox-root` 运行在独立 Root TUN 进程而非 `VpnService` 下，**严禁**在任何 `narabox-dns-*` 链中加 `-m mark --mark 0x20000/0x20000 -j RETURN`（上游 `sing-tun` 在 Root TUN 下同样不豁免 `0x20000`）；核心自身出站统一通过 `outputMark` / `route.default_mark`（避开 `0xE31FFFFF`）与 `appUID` 豁免。
+3. **Android UID 0（`netd`）耦合检查**：
+   - 普通 App 的系统 DNS 均由 `netd`（UID 0）代发。任何把 UID 0 加入 `exclude_uid`（如用户勾选“绕过 Root”）或触发 `exemptUID0`（非 `auto_redirect` 且 `default_mark` 无效/撞保留位）的路径，都会让全机系统 DNS 劫持与 FakeIP 失效。UI 选项必须给出清晰风险说明，代码侧不得在存在有效 `default_mark` 时自动豁免 UID 0。
+4. **`route.rules` 注入与 sing-box 1.15 `matchRule()` 语义核对**：
+   - **无 `outbound` 的 `action: "bypass"` 在用户态 `matchRule()` 会被跳过**：上游 `route/route.go` 在 `action == bypass && outbound == ""` 时执行 `continue match`。凡是排在 `action: "sniff"` 之后的规则，TCP/UDP 流量进 TUN 嗅探后都会走 `matchRule()`，因此注入的 `action: "bypass"`（如 `ip_is_private`）**必须同时携带可用的纯 `direct` `outbound`**。
+   - **插入位置必须在最后一个 `sniff` / `hijack-dns` / `protocol: dns` 之后**：不得只跳过数组开头连续的 `sniff`/`hijack-dns`（中间可能夹有 `port: 853 reject` 等规则），否则会把 `ip_is_private` 插到 `hijack-dns` 前面，误让 `192.168.1.1:53` / `172.19.0.2:53` 绕过劫持。
+   - 检测已有规则时必须同时检查 `"invert": true`，避免把取反规则误判为已存在同类规则。
+5. **跨层配置冲突检查（TUN 路由排除 / FakeIP / IPv6 开关）**：
+   - 凡是自动向 `tun.route_exclude_address` 注入宽泛网段（如 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`、`fe80::/10`），必须核对是否与以下地址重叠：**TUN 自身网段**（`172.19.0.1/30`、`fdfe:dcba:9876::1/126`）、**外部 `dns_address`**、以及 **`dns.servers` 中的 `fakeip` 网段**（如旧配置常见的 `fc00::/18` 落在 `fc00::/7` 内）；`ROOT_TUN + auto_redirect` 改走规则级绕过，VPN / 非 `auto_redirect` 遇网段重叠时跳过冲突 CIDR 并回退规则级 `ip_is_private -> direct`（sing-box 在规则匹配前先完成 FakeIP 反查）。
+   - 关闭 TUN IPv6（`ipv6Enabled == false`）时，必须同步剥离同时配有 `inet4_range` 的 `fakeip` 服务器的 `inet6_range`，防止核心经 IPv4 DNS 吐出不可进入 IPv4-only TUN 的 FakeIPv6 地址。
+6. **真机 ADB 实测验证 SOP（接有测试机时改动 Root TUN / DNS 必做）**：
+   - **查实际生效规则与包计数**（绝不只看规则文本，必须看 `pkts` 是否真的命中预期目标）：
+     ```bash
+     adb shell "su -c 'ip6tables -t filter -nvL narabox-dns-v6blk; iptables -t nat -nvL sing-box-local-11; ip6tables -t mangle -nvL sing-box-local-6'"
+     ```
+   - **查系统解析器与真实 conntrack 标记**（确认 `netd` 实际命中的服务器、fwmark 与是否仍走 `fe80::1%wlan0`）：
+     ```bash
+     adb shell "su -c 'dumpsys dnsresolver | grep -A 30 \"NetId:\"; grep dport=53 /proc/net/nf_conntrack'"
+     ```
+   - **用非排除 UID（`adb shell` 默认 UID 2000）触发端到端系统解析与建连**，并对照 `root-stderr.log` 同时验证三件事：① 境外域名返回 FakeIP（`198.18.x.x` / `2001:2::x`）且日志出现 `inbound DNS packet` + `found fakeip domain` + `outbound connection to <domain>:443`（按域名拨号而非污染 IP）；② 国内域名走国内 DNS 返回真实 IP 且命中 `reverse_mapping`；③ `narabox-dns-v6blk` 中 `fe80::/10 REJECT` 计数增长而非 `RETURN` 计数增长。
 
 ---
 

@@ -757,7 +757,7 @@ func TestServiceReloadCancelsWhenDaemonContextCanceled(t *testing.T) {
 		stopLink := context.AfterFunc(handler.ctx, cancel)
 		defer stopLink()
 		defer handler.reloadMu.Unlock()
-		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil, false, "", markExemption{})
+		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil, false, "", markExemption{}, markExemption{})
 	}()
 
 	// Wait briefly for fake ip6tables to launch, then cancel daemonCtx (simulating SIGTERM).

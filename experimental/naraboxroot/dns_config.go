@@ -358,7 +358,7 @@ func autoRedirectTunFlowMark(inputMark, outputMark uint32) uint32 {
 // fe80::1%wlan0:53 queries) arrive in filter OUTPUT already carrying inputMark/tproxyMark
 // even when kernel rerouting failed to move them onto the TUN or loopback interface.
 // Packets that succeeded in rerouting are exempted by "-o <tunIface>" and "-o lo" instead.
-func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableTProxy bool) ([]markExemption, markExemption, uint32) {
+func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableTProxy bool) ([]markExemption, markExemption, markExemption) {
 	inputMark := cfg.autoRedirectInputMark
 	outputMark := cfg.autoRedirectOutputMark
 	resetMark := cfg.autoRedirectResetMark
@@ -390,7 +390,11 @@ func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableT
 			{value: resetMark, mask: androidMarkMask},
 		}
 		inputExemption := markExemption{value: inputMark, mask: androidMarkMask}
-		return exemptions, inputExemption, tproxyMark
+		var tproxyExemption markExemption
+		if tproxyMark != 0 {
+			tproxyExemption = markExemption{value: tproxyMark, mask: androidMarkMask}
+		}
+		return exemptions, inputExemption, tproxyExemption
 	}
 	outputMarkMask := autoRedirectOutputMarkMask(inputMark, outputMark, resetMark)
 	if enableTProxy {
@@ -433,7 +437,11 @@ func autoRedirectIPv6BlockMarksForOS(cfg *rootDnsConfig, isAndroid bool, enableT
 		{value: resetMark, mask: packetMarkMask(resetMark)},
 	}
 	inputExemption := markExemption{value: inputMark, mask: packetMarkMask(inputMark)}
-	return exemptions, inputExemption, tproxyMark
+	var tproxyExemption markExemption
+	if tproxyMark != 0 {
+		tproxyExemption = markExemption{value: tproxyMark, mask: packetMarkMask(tproxyMark)}
+	}
+	return exemptions, inputExemption, tproxyExemption
 }
 
 func expandIncludeAndroidUserExcludes(users []int) []ranges.Range[uint32] {
