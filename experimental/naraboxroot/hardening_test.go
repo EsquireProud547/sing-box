@@ -1677,3 +1677,72 @@ func TestSaveRulesFilePreservesUncleanedPersistedRulesAndCleanupIPv6NatWritesDir
 	require.True(t, h.v6NatDirty)
 	require.FileExists(t, dirtyFile)
 }
+
+func TestChownDirNoFollowSkipsSymlinksAndAppliesToRealDir(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "root-tun")
+	require.NoError(t, os.MkdirAll(realDir, 0o755))
+	symlinkDir := filepath.Join(dir, "root-tun-link")
+	require.NoError(t, os.Symlink(realDir, symlinkDir))
+	regularFile := filepath.Join(dir, "regular")
+	require.NoError(t, os.WriteFile(regularFile, []byte("x"), 0o644))
+
+	origLchown := lchown
+	t.Cleanup(func() { lchown = origLchown })
+	var chowned []string
+	lchown = func(name string, uid, gid int) error {
+		chowned = append(chowned, fmt.Sprintf("%s:%d:%d", name, uid, gid))
+		return nil
+	}
+
+	chownDirNoFollow(realDir, 10123, 10123)
+	chownDirNoFollow(symlinkDir, 10123, 10123)
+	chownDirNoFollow(regularFile, 10123, 10123)
+	chownDirNoFollow(realDir, -1, -1)
+
+	require.Equal(t, []string{fmt.Sprintf("%s:10123:10123", realDir)}, chowned)
+}
+
+func TestExternalDnsLegacyGuardRejectsLowRuleIndexAndRollsBack(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+
+	dir := t.TempDir()
+	iptPath := filepath.Join(dir, "iptables")
+	// Reject mangle table so setupIPv4 falls back to legacy fwmark guard.
+	require.NoError(t, os.WriteFile(iptPath, []byte(`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "mangle" ]; then
+    echo "iptables: Table does not exist (do you need to insmod?)." >&2
+    exit 1
+  fi
+done
+exit 0
+`), 0o755))
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		iptablesPath:     iptPath,
+		ip6tablesPath:    filepath.Join(dir, "ip6tables"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"auto_route": true,
+			"iproute2_rule_index": 2,
+			"address": ["172.19.0.1/30"],
+			"dns_address": ["8.8.8.8"]
+		}],
+		"route": {"default_mark": "0x04000000"}
+	}`)
+	err := h.setupForOS(context.Background(), cfg, 10000, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "iproute2_rule_index >= 3")
+	require.Empty(t, h.addedRules, "failed setup must roll back added netlink rules")
+	require.Empty(t, h.addedRoutes, "failed setup must roll back added netlink routes")
+}

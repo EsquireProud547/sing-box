@@ -255,8 +255,7 @@ const singTunAutoRouteNopOffset = 10
 
 func (r *rootDnsHijack) addExternalDnsMarkGuard(family int, dst netip.Prefix, mark uint32, autoRoute bool, ruleIndex int) error {
 	if r.rulePrio < 2 || ruleIndex <= r.rulePrio {
-		log.StdLogger().Warn("root dns hijack: custom dns_address ", dst.Addr(), " outside tun prefix with low iproute2_rule_index; cannot insert fwmark guard")
-		return nil
+		return E.New("custom dns_address ", dst.Addr(), " outside tun prefix requires iproute2_rule_index >= 3 when mangle is unavailable")
 	}
 	gotoPrio := ruleIndex
 	if autoRoute {

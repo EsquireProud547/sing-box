@@ -283,6 +283,9 @@ func Run(opts Options) error {
 	if err := os.MkdirAll(absBaseDir, 0o755); err != nil {
 		return E.Cause(err, "create base dir")
 	}
+	// Ensure the app UID owns baseDir even when narabox-root creates it first (e.g. via
+	// boot script), so the non-root app can later delete stale socket/dirty markers inside it.
+	chownDirNoFollow(absBaseDir, opts.UID, opts.GID)
 	if err := os.MkdirAll(absWorkingDir, 0o755); err != nil {
 		return E.Cause(err, "create working dir")
 	}
