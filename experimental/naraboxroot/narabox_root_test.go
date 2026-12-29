@@ -349,7 +349,10 @@ func TestRootDnsHijackSetupAndCleanupExactTracking(t *testing.T) {
 			"exclude_uid": [10123, 10124],
 			"exclude_uid_range": ["20000:20010"]
 		}],
-		"route": {"default_mark": "0x04000000"}
+		"route": {
+			"default_mark": "0x04000000",
+			"rules": [{"port": 53, "action": "hijack-dns"}]
+		}
 	}`)
 	require.NoError(t, h.setup(context.Background(), cfg, 10000))
 	require.True(t, h.v4Active)
@@ -740,7 +743,8 @@ func TestRootDnsHijackIPv6BlockLocalBypassAndDualStackTProxyMark(t *testing.T) {
 			"auto_redirect": true,
 			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
 			"dns_address": ["172.19.0.2"]
-		}]
+		}],
+		"route": {"rules": [{"port": 53, "action": "hijack-dns"}]}
 	}`)
 	require.NoError(t, h.setup(context.Background(), cfg, 10000))
 	require.True(t, h.v6BlockActive)
@@ -761,7 +765,7 @@ func TestRootDnsHijackIPv6BlockLocalBypassAndDualStackTProxyMark(t *testing.T) {
 	h.cleanup()
 }
 
-func TestDualStackAutoRedirectRejectsLinkLocalAndFailedInputMarkWithoutNetdExemption(t *testing.T) {
+func TestDualStackAutoRedirectRejectsLinkLocalAndGuardsFailedRerouteInPostrouting(t *testing.T) {
 	dir := t.TempDir()
 	writeFakeBinary(t, dir, "iptables")
 	writeFakeBinary(t, dir, "ip6tables")
@@ -783,10 +787,13 @@ func TestDualStackAutoRedirectRejectsLinkLocalAndFailedInputMarkWithoutNetdExemp
 	}`)
 	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
 	require.True(t, h.v6BlockActive)
+	require.True(t, h.v6PostGuardActive)
 
 	ip6Log, err := os.ReadFile(filepath.Join(dir, "ip6tables.log"))
 	require.NoError(t, err)
 	logStr := string(ip6Log)
+	// filter OUTPUT narabox-dns-v6blk handles fast-fail link-local fe80::/10 rejection only;
+	// it must NOT reject inputMark/tproxyMark in filter OUTPUT (where -o still reflects pre-reroute wlan0).
 	require.Contains(t, logStr, "narabox-dns-v6blk -o lo -j RETURN")
 	require.Contains(t, logStr, "narabox-dns-v6blk -o narabox -j RETURN")
 	require.Contains(t, logStr, "narabox-dns-v6blk -m mark --mark 0x200000/0xe00000 -j RETURN")
@@ -796,10 +803,30 @@ func TestDualStackAutoRedirectRejectsLinkLocalAndFailedInputMarkWithoutNetdExemp
 	require.NotContains(t, logStr, "narabox-dns-v6blk -m mark --mark 0x20000/0x20000 -j RETURN")
 	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -d fe80::/10 -p udp --dport 53 -j REJECT")
 	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -d fe80::/10 -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
-	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -m mark --mark 0x400000/0xe00000 -p udp --dport 53 -j REJECT")
-	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -m mark --mark 0x400000/0xe00000 -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
-	require.Contains(t, logStr, "narabox-dns-v6blk ! -o lo -m mark --mark 0x800000/0xe00000 -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
+	require.NotContains(t, logStr, "narabox-dns-v6blk ! -o lo -m mark --mark 0x400000/")
+	require.NotContains(t, logStr, "narabox-dns-v6blk ! -o lo -m mark --mark 0x800000/")
+
+	// mangle POSTROUTING narabox-dns-v6guard enforces failed-reroute leak drop after ip6_route_me_harder().
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -o lo -j RETURN")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -o narabox -j RETURN")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -d ff00::/8 -j RETURN")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m mark --mark 0x400000/0xe00000 -p udp --dport 53 -j DROP")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m mark --mark 0x400000/0xe00000 -p tcp --dport 53 -j DROP")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m mark --mark 0x800000/0xe00000 -p tcp --dport 53 -j DROP")
+	require.Contains(t, logStr, "-t mangle -I POSTROUTING 1 -p udp --dport 53 -j narabox-dns-v6guard")
+	require.Contains(t, logStr, "-t mangle -I POSTROUTING 1 -p tcp --dport 53 -j narabox-dns-v6guard")
+
+	delScript := buildIptablesDeleteChainScript("mangle", "POSTROUTING", naraboxDnsV6GuardChain)
+	require.Contains(t, delScript, "-D POSTROUTING -p udp --dport 53 -j narabox-dns-v6guard")
+	require.Contains(t, delScript, "-D POSTROUTING -p tcp --dport 53 -j narabox-dns-v6guard")
+
 	h.cleanup()
+	require.False(t, h.v6PostGuardActive)
+	ip6LogAfter, err := os.ReadFile(filepath.Join(dir, "ip6tables.log"))
+	require.NoError(t, err)
+	require.Contains(t, string(ip6LogAfter), "-t mangle -S narabox-dns-v6guard")
+	require.Contains(t, string(ip6LogAfter), "-t mangle -F narabox-dns-v6guard")
+	require.Contains(t, string(ip6LogAfter), "-t mangle -X narabox-dns-v6guard")
 }
 
 func TestRootDnsHijackIPv6TimeoutCleansUpIPv4(t *testing.T) {

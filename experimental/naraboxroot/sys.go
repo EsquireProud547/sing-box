@@ -3,10 +3,14 @@
 package naraboxroot
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	runtimeDebug "runtime/debug"
 	"runtime/metrics"
 	"strconv"
@@ -21,13 +25,17 @@ var (
 	watchdogInterval           = 10 * time.Second
 	watchdogDozeInterval       = 60 * time.Second
 	hasProcessWithUID          = hasProcessWithUIDProc
-	idleHeapTrimMinBytes       = uint64(16 * 1024 * 1024)
-	idleHeapTrimHighWaterBytes = uint64(32 * 1024 * 1024)
+	idleHeapTrimMinBytes       = uint64(6 * 1024 * 1024)
+	idleHeapTrimHighWaterBytes = uint64(12 * 1024 * 1024)
 	idleHeapTrimSteadyMaxConns = 8
 	idleHeapTrimCooldown       = 60 * time.Second
-	idleHeapTrimSteadyCooldown = 180 * time.Second
+	idleHeapTrimSteadyCooldown = 120 * time.Second
+	postLoadTrimDelay          = 15 * time.Second
+	stderrLogMaxBytes          = int64(2 * 1024 * 1024)
+	stderrLogKeepTailBytes     = int64(64 * 1024)
 	readReclaimableHeapBytes   = readReclaimableHeapBytesRuntime
 	freeOSMemory               = runtimeDebug.FreeOSMemory
+	purgeNativeMem             = purgeNativeMemory
 )
 
 var (
@@ -52,9 +60,9 @@ func readReclaimableHeapBytesRuntime() uint64 {
 // idleHeapTrimmer returns idle Go heap spans to the kernel after traffic bursts subside,
 // complementing upstream oomkiller (whose available-memory policy only triggers when device-wide
 // MemAvailable falls below 128-512 MB). Uses lock-free runtime/metrics and triggers FreeOSMemory
-// either when active connections are idle/dropped sharply (>= 16 MiB free, 60s cooldown) or when
+// either when active connections are idle/dropped sharply (>= 6 MiB free, 60s cooldown) or when
 // steady background push sockets hold activeConnections > 0 while reclaimable free spans stay
-// above the high-water mark (>= 32 MiB free, 180s cooldown).
+// above the high-water mark (>= 12 MiB free, 120s cooldown).
 type idleHeapTrimmer struct {
 	peakConnections int
 	lastTrim        time.Time
@@ -85,8 +93,78 @@ func (t *idleHeapTrimmer) maybeTrim(now time.Time, activeConnections int) bool {
 		return false
 	}
 	freeOSMemory()
+	purgeNativeMem(false)
 	t.lastTrim = now
 	t.peakConnections = activeConnections
+	return true
+}
+
+// trimNow reclaims one-time startup/reload garbage (config JSON parse, rule-set compilation,
+// initial urltest) and Bionic native LazyFree pages once after start/reload settles.
+func (t *idleHeapTrimmer) trimNow(now time.Time) {
+	freeOSMemory()
+	purgeNativeMem(false)
+	t.lastTrim = now
+}
+
+// rotateStderrLogIfNeeded caps a file-backed stderr (root-stderr.log) so long-running daemons
+// with info/debug/trace logging cannot exhaust app internal storage. Expects O_APPEND (>>)
+// redirection so ftruncate(0) + write(tail) leaves zero sparse holes.
+func rotateStderrLogIfNeeded() {
+	_ = truncateOversizedFileAppend(os.Stderr, stderrLogMaxBytes, stderrLogKeepTailBytes)
+}
+
+func readFileTailForTruncation(f *os.File, fileSize, keepTailBytes int64) []byte {
+	if keepTailBytes <= 0 || fileSize <= 0 {
+		return nil
+	}
+	readSize := min(keepTailBytes, fileSize)
+	offset := fileSize - readSize
+	buf := make([]byte, readSize)
+	n, readErr := f.ReadAt(buf, offset)
+	if n == 0 && readErr != nil {
+		// Shell ">> log 2>&1" opens stderr with O_WRONLY|O_APPEND, so pread() returns EBADF.
+		// Reopen the same underlying inode read-only via /proc/self/fd/<fd> (safe against path
+		// replacement or unlink) to preserve the trailing log lines across truncation.
+		fdPath := fmt.Sprintf("/proc/self/fd/%d", f.Fd())
+		if rf, openErr := os.Open(fdPath); openErr == nil {
+			if st, statErr := rf.Stat(); statErr == nil && st.Mode().IsRegular() {
+				n, readErr = rf.ReadAt(buf, offset)
+			}
+			_ = rf.Close()
+		}
+		runtime.KeepAlive(f)
+	}
+	if n <= 0 || (readErr != nil && readErr != io.EOF) {
+		return nil
+	}
+	tail := buf[:n]
+	// Align to the next newline boundary so the retained tail starts on a clean log line.
+	if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
+		tail = tail[idx+1:]
+	}
+	return tail
+}
+
+func truncateOversizedFileAppend(f *os.File, maxBytes, keepTailBytes int64) bool {
+	if f == nil || maxBytes <= 0 {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= maxBytes {
+		return false
+	}
+	tail := readFileTailForTruncation(f, info.Size(), keepTailBytes)
+	if err := f.Truncate(0); err != nil {
+		return false
+	}
+	if len(tail) > 0 {
+		const banner = "--- narabox-root log truncated ---\n"
+		out := make([]byte, 0, len(banner)+len(tail))
+		out = append(out, banner...)
+		out = append(out, tail...)
+		_, _ = f.Write(out)
+	}
 	return true
 }
 

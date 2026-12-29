@@ -4,8 +4,9 @@ package naraboxroot
 
 import (
 	"context"
+	"errors"
 	"os"
-	runtimeDebug "runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,32 +16,63 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+var errNoReloadConfigPayload = errors.New("no reload configuration payload staged")
+
 // reloadTimeout bounds a single ServiceReload (including core restart and DNS hijack setup)
 // so a blocking client without a gRPC deadline cannot hang indefinitely.
 var reloadTimeout = 40 * time.Second
 
 type naraboxRootHandler struct {
-	configPath     string
-	appUID         int
-	ctx            context.Context
-	cancel         context.CancelFunc
-	startedService *daemon.StartedService
-	stopOnce       sync.Once
-	stopChan       chan struct{}
-	reloadMu       sync.Mutex
-	stopping       atomic.Bool
-	desiredPaused  atomic.Bool
-	appliedPaused  bool
-	lastGoodConfig []byte
-	dnsMu          sync.Mutex
-	dnsHijack      rootDnsHijack
+	configPath            string
+	startupConfigWasFifo  bool
+	reloadFifoPath        string
+	fallbackConfigPath    string
+	blockIPv6Data         bool
+	blockIPv6FlagFile     string
+	lastGoodBlockIPv6Data bool
+	appUID                int
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	startedService        *daemon.StartedService
+	stopOnce              sync.Once
+	stopChan              chan struct{}
+	reloadMu              sync.Mutex
+	stopping              atomic.Bool
+	desiredPaused         atomic.Bool
+	appliedPaused         bool
+	postLoadTrimAtNs      atomic.Int64
+	lastGoodConfig        []byte
+	dnsMu                 sync.Mutex
+	dnsHijack             rootDnsHijack
+}
+
+func (h *naraboxRootHandler) schedulePostLoadTrim(now time.Time) {
+	h.postLoadTrimAtNs.Store(now.Add(postLoadTrimDelay).UnixNano())
+}
+
+func (h *naraboxRootHandler) effectiveBlockIPv6Data() bool {
+	if h.blockIPv6FlagFile != "" {
+		if data, err := readSmallRegularFileNoFollow(h.blockIPv6FlagFile, 64); err == nil {
+			switch strings.TrimSpace(string(data)) {
+			case "1", "true", "on":
+				return true
+			case "0", "false", "off", "":
+				return false
+			}
+		}
+	}
+	return h.blockIPv6Data
 }
 
 func (h *naraboxRootHandler) setupDnsHijack(ctx context.Context, configBytes []byte) error {
+	return h.setupDnsHijackWithBlock(ctx, configBytes, h.effectiveBlockIPv6Data())
+}
+
+func (h *naraboxRootHandler) setupDnsHijackWithBlock(ctx context.Context, configBytes []byte, blockIPv6Data bool) error {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
 	h.dnsHijack.attempted = true
-	return h.dnsHijack.setup(ctx, configBytes, h.appUID)
+	return h.dnsHijack.setupWithOptions(ctx, configBytes, h.appUID, blockIPv6Data)
 }
 
 func (h *naraboxRootHandler) cleanupDnsHijack() {
@@ -64,7 +96,7 @@ func (h *naraboxRootHandler) cleanupDnsHijackIfNeeded() {
 func (h *naraboxRootHandler) hasActiveDnsHijack() bool {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
-	return h.dnsHijack.v4Active || h.dnsHijack.v6NatActive || h.dnsHijack.v6BlockActive || h.dnsHijack.autoRedirectHijackActive
+	return h.dnsHijack.v4Active || h.dnsHijack.v6NatActive || h.dnsHijack.v6BlockActive || h.dnsHijack.v6PostGuardActive || h.dnsHijack.v6DataBlockActive || h.dnsHijack.autoRedirectHijackActive
 }
 
 func (h *naraboxRootHandler) WriteDebugMessage(message string) {
@@ -108,15 +140,17 @@ func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent [
 		return os.ErrClosed
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		// The old service is still running; restore its DNS hijack if the daemon is not stopping.
+		// The old service is still running; restore its DNS hijack & IPv6 data block with
+		// lastGoodBlockIPv6Data (never re-read the new failed flag file from disk).
 		if !h.stopping.Load() && len(h.lastGoodConfig) > 0 {
-			if restoreErr := h.setupDnsHijack(h.ctx, h.lastGoodConfig); restoreErr != nil {
+			if restoreErr := h.setupDnsHijackWithBlock(h.ctx, h.lastGoodConfig, h.lastGoodBlockIPv6Data); restoreErr != nil {
 				log.StdLogger().Error(E.Cause(restoreErr, "restore dns hijack after pre-apply cancellation failed"))
 				return E.Cause(ctxErr, "reload canceled before apply, dns hijack restore failed: ", restoreErr)
 			}
 		}
 		return E.Cause(ctxErr, "reload canceled before apply")
 	}
+	wantBlockIPv6 := h.effectiveBlockIPv6Data()
 	err := h.startedService.StartOrReloadService(ctx, string(newContent), nil)
 	if err != nil {
 		return h.reportReloadFailure(err, "reload failed", "start new configuration")
@@ -126,7 +160,11 @@ func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent [
 	if h.stopping.Load() {
 		return os.ErrClosed
 	}
-	if hijackErr := h.setupDnsHijack(ctx, newContent); hijackErr != nil {
+	if tunErr := verifyTunInterfaceUp(newContent); tunErr != nil {
+		log.StdLogger().Error(E.Cause(tunErr, "verify tun up after reload"))
+		return h.reportReloadFailure(tunErr, "tun not up", "verify tun interface up")
+	}
+	if hijackErr := h.setupDnsHijackWithBlock(ctx, newContent, wantBlockIPv6); hijackErr != nil {
 		log.StdLogger().Error(E.Cause(hijackErr, "setup dns hijack after reload"))
 		return h.reportReloadFailure(hijackErr, "dns hijack failed", "setup dns hijack")
 	}
@@ -145,6 +183,8 @@ func (h *naraboxRootHandler) applyConfigLocked(ctx context.Context, newContent [
 		flushAndroidDnsCache()
 	}
 	h.lastGoodConfig = append(h.lastGoodConfig[:0], newContent...)
+	h.lastGoodBlockIPv6Data = wantBlockIPv6
+	h.schedulePostLoadTrim(time.Now())
 	if h.desiredPaused.Load() {
 		h.applyPauseLocked(true)
 	}
@@ -193,11 +233,30 @@ func (h *naraboxRootHandler) rollbackConfigLocked(reason string) (serviceErr err
 	if h.desiredPaused.Load() {
 		h.applyPauseLocked(true)
 	}
-	if hijackErr := h.setupDnsHijack(h.ctx, h.lastGoodConfig); hijackErr != nil {
+	if hijackErr := h.setupDnsHijackWithBlock(h.ctx, h.lastGoodConfig, h.lastGoodBlockIPv6Data); hijackErr != nil {
 		log.StdLogger().Error(E.Cause(hijackErr, "restore dns hijack on rollback failed"))
 		return nil, hijackErr
 	}
 	return nil, nil
+}
+
+func (h *naraboxRootHandler) readReloadConfig(ctx context.Context) ([]byte, error) {
+	if h.reloadFifoPath != "" && isNamedPipe(h.reloadFifoPath) {
+		data, err := readConfigFromPathContext(ctx, h.reloadFifoPath, fifoReadTimeout, false)
+		if err == nil || !os.IsNotExist(err) {
+			return data, err
+		}
+	}
+	if h.fallbackConfigPath != "" && isRegularFileNoFollow(h.fallbackConfigPath) {
+		data, err := readConfigFromPathContext(ctx, h.fallbackConfigPath, fifoReadTimeout, true)
+		if err == nil || !os.IsNotExist(err) {
+			return data, err
+		}
+	}
+	if h.startupConfigWasFifo && !isNamedPipe(h.configPath) && !isRegularFileNoFollow(h.configPath) {
+		return nil, errNoReloadConfigPayload
+	}
+	return readConfigFromPathContext(ctx, h.configPath, fifoReadTimeout, false)
 }
 
 func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
@@ -205,10 +264,6 @@ func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
 	defer h.reloadMu.Unlock()
 	if h.stopping.Load() {
 		return os.ErrClosed
-	}
-	content, err := os.ReadFile(h.configPath)
-	if err != nil {
-		return E.Cause(err, "read config for reload")
 	}
 	var (
 		reloadCtx context.Context
@@ -221,10 +276,20 @@ func (h *naraboxRootHandler) ServiceReload(ctx context.Context) error {
 	}
 	defer cancel()
 	// Link daemon lifetime cancellation (SIGTERM / ServiceStop) into reloadCtx so gRPC
-	// reloads whose request ctx is independent of h.ctx abort promptly and release reloadMu.
+	// reloads (including FIFO config reads) abort promptly and release reloadMu.
 	if h.ctx != nil {
 		stopLink := context.AfterFunc(h.ctx, cancel)
 		defer stopLink()
+	}
+	if ctxErr := reloadCtx.Err(); ctxErr != nil {
+		return E.Cause(ctxErr, "reload canceled before apply")
+	}
+	content, err := h.readReloadConfig(reloadCtx)
+	if err != nil {
+		if reloadCtx.Err() != nil {
+			return E.Cause(err, "reload canceled before apply")
+		}
+		return E.Cause(err, "read config for reload")
 	}
 	return h.applyConfigLocked(reloadCtx, content)
 }
@@ -252,9 +317,17 @@ func (h *naraboxRootHandler) DevicePause() {
 		return
 	}
 	h.reloadMu.Lock()
-	defer h.reloadMu.Unlock()
+	didPause := false
 	if h.desiredPaused.Load() {
-		h.applyPauseLocked(true)
+		didPause = h.applyPauseLocked(true)
+	}
+	h.reloadMu.Unlock()
+	// Perform expensive OS heap + Bionic native arena reclamation outside reloadMu so
+	// concurrent ServiceReload / DeviceWake / SIGTERM cleanup are never blocked by M_PURGE_ALL,
+	// and skip reclamation if DeviceWake() already cleared desiredPaused.
+	if didPause && h.desiredPaused.Load() && !h.stopping.Load() {
+		freeOSMemory()
+		purgeNativeMem(true)
 	}
 }
 
@@ -270,16 +343,16 @@ func (h *naraboxRootHandler) DeviceWake() {
 	}
 }
 
-func (h *naraboxRootHandler) applyPauseLocked(paused bool) {
+func (h *naraboxRootHandler) applyPauseLocked(paused bool) bool {
 	if h.startedService == nil || h.stopping.Load() {
-		return
+		return false
 	}
 	if h.appliedPaused == paused {
-		return
+		return false
 	}
 	instance := h.startedService.Instance()
 	if instance == nil {
-		return
+		return false
 	}
 	if paused {
 		if b := instance.Box(); b != nil {
@@ -288,13 +361,11 @@ func (h *naraboxRootHandler) applyPauseLocked(paused bool) {
 		if pm := instance.PauseManager(); pm != nil {
 			pm.DevicePause()
 		}
-		// Return idle heap spans to Android's kernel immediately on Doze entry to cut
-		// standby RSS and reduce lmkd kill pressure.
-		runtimeDebug.FreeOSMemory()
 	} else {
 		if pm := instance.PauseManager(); pm != nil {
 			pm.DeviceWake()
 		}
 	}
 	h.appliedPaused = paused
+	return true
 }

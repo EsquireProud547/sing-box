@@ -10,17 +10,20 @@ import (
 )
 
 var (
-	naraboxConfigFile        string
-	naraboxBaseDir           string
-	naraboxWorkingDir        string
-	naraboxTempDir           string
-	naraboxUID               int
-	naraboxGID               int
-	naraboxLogMaxLines       int
-	naraboxPIDFile           string
-	naraboxOOMKillerEnabled  bool
-	naraboxOOMKillerDisabled bool
-	naraboxOOMMemoryLimit    uint64
+	naraboxConfigFile         string
+	naraboxReloadFifo         string
+	naraboxFallbackConfigFile string
+	naraboxBaseDir            string
+	naraboxWorkingDir         string
+	naraboxTempDir            string
+	naraboxUID                int
+	naraboxGID                int
+	naraboxLogMaxLines        int
+	naraboxPIDFile            string
+	naraboxOOMKillerEnabled   bool
+	naraboxOOMKillerDisabled  bool
+	naraboxOOMMemoryLimit     uint64
+	naraboxBlockIPv6Data      bool
 )
 
 var commandNaraboxRoot = &cobra.Command{
@@ -34,17 +37,20 @@ var commandNaraboxRoot = &cobra.Command{
 			configPath = configPaths[0]
 		}
 		err := naraboxroot.Run(naraboxroot.Options{
-			ConfigFile:        configPath,
-			BaseDir:           naraboxBaseDir,
-			WorkingDir:        naraboxWorkingDir,
-			TempDir:           naraboxTempDir,
-			UID:               naraboxUID,
-			GID:               naraboxGID,
-			LogMaxLines:       naraboxLogMaxLines,
-			PIDFile:           naraboxPIDFile,
-			OOMKillerEnabled:  naraboxOOMKillerEnabled,
-			OOMKillerDisabled: naraboxOOMKillerDisabled,
-			OOMMemoryLimit:    naraboxOOMMemoryLimit,
+			ConfigFile:         configPath,
+			ReloadFifo:         naraboxReloadFifo,
+			FallbackConfigFile: naraboxFallbackConfigFile,
+			BaseDir:            naraboxBaseDir,
+			WorkingDir:         naraboxWorkingDir,
+			TempDir:            naraboxTempDir,
+			UID:                naraboxUID,
+			GID:                naraboxGID,
+			LogMaxLines:        naraboxLogMaxLines,
+			PIDFile:            naraboxPIDFile,
+			OOMKillerEnabled:   naraboxOOMKillerEnabled,
+			OOMKillerDisabled:  naraboxOOMKillerDisabled,
+			OOMMemoryLimit:     naraboxOOMMemoryLimit,
+			BlockIPv6Data:      naraboxBlockIPv6Data,
 		})
 		if err != nil {
 			log.Fatal(err)
@@ -54,6 +60,8 @@ var commandNaraboxRoot = &cobra.Command{
 
 func init() {
 	commandNaraboxRoot.Flags().StringVar(&naraboxConfigFile, "config-file", "", "path to compiled sing-box JSON configuration")
+	commandNaraboxRoot.Flags().StringVar(&naraboxReloadFifo, "reload-fifo", "", "optional FIFO path for zero-disk reload config delivery")
+	commandNaraboxRoot.Flags().StringVar(&naraboxFallbackConfigFile, "fallback-config-file", "", "optional ephemeral fallback file when reload FIFO is unavailable")
 	commandNaraboxRoot.Flags().StringVar(&naraboxBaseDir, "base-dir", "", "base directory for command.sock")
 	commandNaraboxRoot.Flags().StringVar(&naraboxWorkingDir, "working-dir", "", "working directory for cache and rule-sets")
 	commandNaraboxRoot.Flags().StringVar(&naraboxTempDir, "temp-dir", "", "temporary directory")
@@ -64,5 +72,6 @@ func init() {
 	commandNaraboxRoot.Flags().BoolVar(&naraboxOOMKillerEnabled, "oom-killer-enabled", false, "enable sing-box OOM killer and memory pressure hooks")
 	commandNaraboxRoot.Flags().BoolVar(&naraboxOOMKillerDisabled, "oom-killer-disabled", false, "keep OOM monitor/pressure active without killing")
 	commandNaraboxRoot.Flags().Uint64Var(&naraboxOOMMemoryLimit, "oom-memory-limit", 0, "optional OOM memory limit in bytes")
+	commandNaraboxRoot.Flags().BoolVar(&naraboxBlockIPv6Data, "block-ipv6-data", false, "block non-DNS IPv6 outbound traffic when IPv6 TUN is disabled")
 	mainCommand.AddCommand(commandNaraboxRoot)
 }

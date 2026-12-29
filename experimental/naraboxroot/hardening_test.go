@@ -757,7 +757,7 @@ func TestServiceReloadCancelsWhenDaemonContextCanceled(t *testing.T) {
 		stopLink := context.AfterFunc(handler.ctx, cancel)
 		defer stopLink()
 		defer handler.reloadMu.Unlock()
-		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil, false, "", markExemption{}, markExemption{})
+		done <- handler.dnsHijack.setupIPv6Block(reloadCtx, nil, 10000, false, nil, false, "")
 	}()
 
 	// Wait briefly for fake ip6tables to launch, then cancel daemonCtx (simulating SIGTERM).
@@ -1171,7 +1171,8 @@ func TestExternalDnsAddressInstallsFwmarkGuardAndRespectsLowRuleIndex(t *testing
 			"dns_address": ["1.1.1.1"]
 		}],
 		"route": {
-			"default_mark": "0x04000000"
+			"default_mark": "0x04000000",
+			"rules": [{"port": 53, "action": "hijack-dns"}]
 		}
 	}`)
 	require.NoError(t, h.setupForOS(context.Background(), cfg, 10000, true))
@@ -1226,7 +1227,8 @@ exit 0
 			"dns_address": ["1.1.1.1"]
 		}],
 		"route": {
-			"default_mark": "0x04000000"
+			"default_mark": "0x04000000",
+			"rules": [{"port": 53, "action": "hijack-dns"}]
 		}
 	}`)
 	require.NoError(t, h.setupForOS(context.Background(), noAutoRouteCfg, 10000, true))
@@ -1250,7 +1252,10 @@ exit 0
 			"auto_route": true,
 			"address": ["172.19.0.1/30"],
 			"dns_address": ["1.1.1.1"]
-		}]
+		}],
+		"route": {
+			"rules": [{"port": 53, "action": "hijack-dns"}]
+		}
 	}`)
 	err = h.setupForOS(context.Background(), noMarkExternalCfg, 10000, true)
 	require.Error(t, err)
@@ -1740,7 +1745,10 @@ exit 0
 			"address": ["172.19.0.1/30"],
 			"dns_address": ["8.8.8.8"]
 		}],
-		"route": {"default_mark": "0x04000000"}
+		"route": {
+			"default_mark": "0x04000000",
+			"rules": [{"port": 53, "action": "hijack-dns"}]
+		}
 	}`)
 	err := h.setupForOS(context.Background(), cfg, 10000, true)
 	require.Error(t, err)
@@ -1879,29 +1887,33 @@ func TestAutoRedirectDualStackBlocksLinkLocalIPv6DNSOnly(t *testing.T) {
 }
 
 func TestExtractAndroidNetIDsFromRules(t *testing.T) {
-	mkRule := func(mark, mask uint32, markSet bool) netlink.Rule {
-		return netlink.Rule{
-			Mark:    mark,
-			Mask:    int(int32(mask)),
-			MarkSet: markSet,
-		}
+	// Mirror github.com/sagernet/netlink RuleListFiltered (rule_linux.go): NewRule() sets
+	// Mark = 0, Mask = -1, MarkSet = false, and RuleListFiltered NEVER sets MarkSet = true.
+	mkListedRule := func(mark uint32, mask int) netlink.Rule {
+		r := netlink.NewRule()
+		r.Mark = mark
+		r.Mask = mask
+		return *r
 	}
 	rules := []netlink.Rule{
-		mkRule(0x10063, 0x1ffff, true),  // netId 99 (local_network) -> skip
-		mkRule(0x10064, 0x1ffff, true),  // netId 100 -> keep
-		mkRule(0x00064, 0x0ffff, true),  // duplicate 100 -> skip
-		mkRule(0x10066, 0x1ffff, true),  // netId 102 -> keep
-		mkRule(0x20000, 0x20000, true),  // mask doesn't cover 0xffff -> skip
-		mkRule(0x10068, 0x1ffff, false), // MarkSet false -> skip
+		*netlink.NewRule(),             // rule without FRA_FWMARK (Mark=0, Mask=-1) -> skip
+		mkListedRule(0x10063, 0x1ffff), // netId 99 (local_network) -> skip
+		mkListedRule(0x10064, 0x1ffff), // netId 100 (MarkSet=false, as returned by RuleList!) -> keep
+		mkListedRule(0x00064, 0x0ffff), // duplicate 100 -> skip
+		mkListedRule(0x10066, 0x1ffff), // netId 102 -> keep
+		mkListedRule(0x0006b, -1),      // exact 32-bit FRA_FWMARK without FRA_FWMASK -> netId 107 keep
+		mkListedRule(0x20000, 0x20000), // mask doesn't cover 0xffff -> skip
+		mkListedRule(0x10068, 0x10000), // mask doesn't cover low 16 bits -> skip
+		mkListedRule(0x00000, 0x0ffff), // netd fallback 0x0/0xffff -> netId 0 -> skip
 	}
-	require.Equal(t, []uint32{100, 102}, extractAndroidNetIDsFromRules(rules))
+	require.Equal(t, []uint32{100, 102, 107}, extractAndroidNetIDsFromRules(rules))
 
 	// Dual-stack + IPv6-only network: netId 108 only present in AF_INET6 rules must be included and deduplicated.
 	rules6 := []netlink.Rule{
-		mkRule(0x10064, 0x1ffff, true), // duplicate 100 from IPv4
-		mkRule(0x1006c, 0x1ffff, true), // IPv6-only netId 108
+		mkListedRule(0x10064, 0x1ffff), // duplicate 100 from IPv4
+		mkListedRule(0x1006c, 0x1ffff), // IPv6-only netId 108
 	}
-	require.Equal(t, []uint32{100, 102, 108}, extractAndroidNetIDsFromRuleSets(rules, rules6))
+	require.Equal(t, []uint32{100, 102, 107, 108}, extractAndroidNetIDsFromRuleSets(rules, rules6))
 }
 
 func TestIPv6NatFailureCleansLinkLocalBlockBeforeFullBlock(t *testing.T) {
@@ -1977,4 +1989,715 @@ func TestIPv6NatFailureCleansLinkLocalBlockBeforeFullBlock(t *testing.T) {
 	afterSecond := logStr[firstInsert:]
 	require.Contains(t, afterSecond, "narabox-dns-v6blk ! -o lo -p udp --dport 53 -j REJECT")
 	h.cleanup()
+}
+
+func TestAnalyzeRouteDnsHijackAndProofGate(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origLinkByName := netlinkLinkByName
+	origRouteReplace := netlinkRouteReplace
+	origRouteDel := netlinkRouteDel
+	origRuleAdd := netlinkRuleAdd
+	origRuleDel := netlinkRuleDel
+	t.Cleanup(func() {
+		netlinkLinkByName = origLinkByName
+		netlinkRouteReplace = origRouteReplace
+		netlinkRouteDel = origRouteDel
+		netlinkRuleAdd = origRuleAdd
+		netlinkRuleDel = origRuleDel
+	})
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Index: 12, Flags: net.FlagUp}}, nil
+	}
+	netlinkRouteReplace = func(*netlink.Route) error { return nil }
+	netlinkRouteDel = func(*netlink.Route) error { return nil }
+	netlinkRuleAdd = func(*netlink.Rule) error { return nil }
+	netlinkRuleDel = func(*netlink.Rule) error { return nil }
+
+	// Explicit dns_address + route.rules without any hijack-dns rule must be skipped (refuse blackhole).
+	explicitNoHijack := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"tag": "tun-in",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"address": ["172.19.0.1/30"],
+			"dns_address": ["172.19.0.2"]
+		}],
+		"route": {
+			"default_mark": "0x04000000",
+			"rules": [
+				{ "action": "sniff" },
+				{ "inbound": ["other-in"], "protocol": "dns", "action": "hijack-dns" },
+				{ "port": 53, "invert": true, "action": "hijack-dns" }
+			]
+		}
+	}`)
+	cfg, err := parseRootDnsConfigForOS(explicitNoHijack, true)
+	require.NoError(t, err)
+	require.True(t, cfg.hasExplicitDnsAddress)
+	require.True(t, cfg.hasRouteRules)
+	require.False(t, cfg.hasUdp53Hijack)
+	require.False(t, cfg.hasTcp53Hijack)
+
+	h := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns.rules"), cleaned: true, initialCleanDone: true}
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), explicitNoHijack, 10350, true, false))
+	require.False(t, h.v4Active)
+	require.False(t, h.autoRedirectHijackActive)
+
+	// Logical OR hijack-dns rule satisfies both UDP and TCP 53 proof and installs normally.
+	explicitWithLogicalHijack := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"tag": "tun-in",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"address": ["172.19.0.1/30"],
+			"dns_address": ["172.19.0.2"]
+		}],
+		"route": {
+			"default_mark": "0x04000000",
+			"rules": [
+				{
+					"type": "logical",
+					"mode": "or",
+					"rules": [{ "protocol": "dns" }, { "port": 53 }],
+					"action": "hijack-dns"
+				}
+			]
+		}
+	}`)
+	cfg2, err := parseRootDnsConfigForOS(explicitWithLogicalHijack, true)
+	require.NoError(t, err)
+	require.True(t, cfg2.hasUdp53Hijack)
+	require.True(t, cfg2.hasTcp53Hijack)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), explicitWithLogicalHijack, 10350, true, false))
+	require.True(t, h.v4Active)
+	h.cleanup()
+
+	// Empty dns_address keeps built-in sing-box 1.15 UDP DNS hijack active even when route.rules lacks hijack-dns.
+	defaultDnsNoRule := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"tag": "tun-in",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"address": ["172.19.0.1/30"]
+		}],
+		"route": {
+			"default_mark": "0x04000000",
+			"rules": [{ "action": "sniff" }]
+		}
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), defaultDnsNoRule, 10350, true, false))
+	require.True(t, h.v4Active)
+	h.cleanup()
+}
+
+func TestRootIPv6DataBlockChainInstallAndMutualExclusion(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+
+	// IPv4-only TUN + blockIPv6Data=true must install narabox-v6-blk with ICMPv6 link-local NDP preserved.
+	v4OnlyCfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"auto_redirect": true,
+			"address": ["172.19.0.1/30"]
+		}]
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), v4OnlyCfg, 10350, true, true))
+	require.True(t, h.v6DataBlockActive)
+	logStr := string(mustReadFile(t, ip6Log))
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk -p icmpv6 --icmpv6-type 133 -j RETURN")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk -p icmpv6 --icmpv6-type 135 -j RETURN")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk -p icmpv6 --icmpv6-type 136 -j RETURN")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk -p icmpv6 --icmpv6-type 143 -j RETURN")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk -d fe80::/10 -p icmpv6 -j RETURN")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk -p udp --dport 53 -j RETURN")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk -p tcp --dport 53 -j RETURN")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk ! -o lo -p icmpv6 -j DROP")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk ! -o lo -p tcp -j REJECT --reject-with tcp-reset")
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk ! -o lo -j REJECT --reject-with icmp6-no-route")
+	require.Contains(t, logStr, "-t filter -I OUTPUT 1 -j narabox-v6-blk")
+
+	// buildIptablesDeleteChainScript for narabox-v6-blk uses unscoped -D OUTPUT -j narabox-v6-blk.
+	delScript := buildIptablesDeleteChainScript("filter", "OUTPUT", naraboxV6DataBlockChain)
+	require.Contains(t, delScript, "-D OUTPUT -j narabox-v6-blk")
+	require.NotContains(t, delScript, "--dport 53")
+	h.cleanup()
+	require.False(t, h.v6DataBlockActive)
+
+	// Dual-stack TUN must enforce mutual exclusion and ignore blockIPv6Data=true.
+	dualStackCfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"auto_redirect": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), dualStackCfg, 10350, true, true))
+	require.False(t, h.v6DataBlockActive)
+	h.cleanup()
+}
+
+func TestVerifyTunInterfaceUpFailClosed(t *testing.T) {
+	origLinkByName := netlinkLinkByName
+	t.Cleanup(func() { netlinkLinkByName = origLinkByName })
+
+	tunCfg := []byte(`{"inbounds":[{"type":"tun","interface_name":"narabox","address":["172.19.0.1/30"],"dns_mode":"disabled"}]}`)
+	noTunCfg := []byte(`{"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":2080}]}`)
+
+	// Non-TUN config passes without touching netlink.
+	netlinkLinkByName = func(string) (netlink.Link, error) {
+		return nil, os.ErrNotExist
+	}
+	require.NoError(t, verifyTunInterfaceUp(noTunCfg))
+
+	// Missing TUN link fails closed.
+	require.Error(t, verifyTunInterfaceUp(tunCfg))
+
+	// DOWN TUN link fails closed.
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Flags: 0}}, nil
+	}
+	err := verifyTunInterfaceUp(tunCfg)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not UP")
+
+	// UP TUN link succeeds.
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Flags: net.FlagUp}}, nil
+	}
+	require.NoError(t, verifyTunInterfaceUp(tunCfg))
+}
+
+func TestReadConfigFromNamedPipeFifoUnlinksImmediately(t *testing.T) {
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "startup.fifo")
+	require.NoError(t, unix.Mkfifo(fifoPath, 0o600))
+
+	payload := []byte(`{"log":{"level":"info"}}`)
+	writeDone := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			writeDone <- err
+			return
+		}
+		_, err = f.Write(payload)
+		closeErr := f.Close()
+		if err != nil {
+			writeDone <- err
+			return
+		}
+		writeDone <- closeErr
+	}()
+
+	got, err := readConfigFromPath(fifoPath)
+	require.NoError(t, err)
+	require.NoError(t, <-writeDone)
+	require.Equal(t, payload, got)
+	_, statErr := os.Lstat(fifoPath)
+	require.True(t, os.IsNotExist(statErr), "FIFO node must be unlinked immediately after draining")
+}
+
+func TestIdleHeapTrimmerCallsPurgeNativeMem(t *testing.T) {
+	origRead := readReclaimableHeapBytes
+	origFree := freeOSMemory
+	origPurge := purgeNativeMem
+	t.Cleanup(func() {
+		readReclaimableHeapBytes = origRead
+		freeOSMemory = origFree
+		purgeNativeMem = origPurge
+	})
+	var freed, purged int
+	var lastAggressive bool
+	readReclaimableHeapBytes = func() uint64 { return 40 * 1024 * 1024 }
+	freeOSMemory = func() { freed++ }
+	purgeNativeMem = func(aggressive bool) {
+		purged++
+		lastAggressive = aggressive
+	}
+	var trimmer idleHeapTrimmer
+	require.True(t, trimmer.maybeTrim(time.Now(), 0))
+	require.Equal(t, 1, freed)
+	require.Equal(t, 1, purged)
+	require.False(t, lastAggressive)
+}
+
+func TestReadConfigFromFifoCancelsWithoutWriterAndRejectsEmptyOrOversize(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1) Missing writer + ctx cancel must unblock promptly (no SIGTERM deadlock).
+	fifoNoWriter := filepath.Join(dir, "nowriter.fifo")
+	require.NoError(t, unix.Mkfifo(fifoNoWriter, 0o600))
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(80*time.Millisecond, cancel)
+	start := time.Now()
+	_, err := readConfigFromPathContext(ctx, fifoNoWriter, 5*time.Second, false)
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 2*time.Second, "FIFO open must unblock immediately on ctx cancellation")
+	_, statErr := os.Lstat(fifoNoWriter)
+	require.True(t, os.IsNotExist(statErr), "timed-out/canceled FIFO must be unlinked")
+
+	// 2) 0-byte FIFO payload must return an explicit error.
+	fifoEmpty := filepath.Join(dir, "empty.fifo")
+	require.NoError(t, unix.Mkfifo(fifoEmpty, 0o600))
+	go func() {
+		if f, oErr := os.OpenFile(fifoEmpty, os.O_WRONLY, 0); oErr == nil {
+			_ = f.Close()
+		}
+	}()
+	_, err = readConfigFromPathContext(context.Background(), fifoEmpty, 2*time.Second, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "empty configuration")
+
+	// 3) Regular file fallback unlinks when unlinkRegular=true.
+	fb := filepath.Join(dir, "reload-fallback.json")
+	require.NoError(t, os.WriteFile(fb, []byte(`{"log":{}}`), 0o600))
+	got, err := readConfigFromPathContext(context.Background(), fb, 2*time.Second, true)
+	require.NoError(t, err)
+	require.Equal(t, `{"log":{}}`, string(got))
+	_, statErr = os.Lstat(fb)
+	require.True(t, os.IsNotExist(statErr), "ephemeral fallback file must be unlinked after read")
+}
+
+func TestAnalyzeRouteDnsHijackAdversarialEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origLinkByName := netlinkLinkByName
+	origRouteReplace := netlinkRouteReplace
+	origRouteDel := netlinkRouteDel
+	origRuleAdd := netlinkRuleAdd
+	origRuleDel := netlinkRuleDel
+	t.Cleanup(func() {
+		netlinkLinkByName = origLinkByName
+		netlinkRouteReplace = origRouteReplace
+		netlinkRouteDel = origRouteDel
+		netlinkRuleAdd = origRuleAdd
+		netlinkRuleDel = origRuleDel
+	})
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Index: 15, Flags: net.FlagUp}}, nil
+	}
+	netlinkRouteReplace = func(*netlink.Route) error { return nil }
+	netlinkRouteDel = func(*netlink.Route) error { return nil }
+	netlinkRuleAdd = func(*netlink.Rule) error { return nil }
+	netlinkRuleDel = func(*netlink.Rule) error { return nil }
+
+	// 1) Explicit dns_address + empty route.rules must be skipped (sing-box 1.15 leaves t.dnsHijackAddress empty).
+	explicitEmptyRules := []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "interface_name": "narabox", "auto_route": true, "address": ["172.19.0.1/30"], "dns_address": ["172.19.0.2"]}],
+		"route": {"default_mark": "0x04000000"}
+	}`)
+	h := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns.rules"), cleaned: true, initialCleanDone: true}
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), explicitEmptyRules, 10350, true, false))
+	require.False(t, h.v4Active, "explicit dns_address with empty route.rules must not install blackhole DNAT")
+
+	// 2) Preceding terminal rule shadowing port 53 + narrowing domain matcher + protocol:dns without sniff.
+	shadowedAndNarrow := []byte(`{
+		"inbounds": [{"type": "tun", "interface_name": "narabox", "auto_route": true, "address": ["172.19.0.1/30"], "dns_address": ["172.19.0.2"]}],
+		"route": {
+			"default_mark": "0x04000000",
+			"rules": [
+				{"domain": ["only.example"], "action": "hijack-dns"},
+				{"inbound": ["other-in"], "port": 53, "action": "hijack-dns"},
+				{"protocol": "dns", "action": "hijack-dns"},
+				{"port": 53, "action": "reject"},
+				{"port": 53, "action": "hijack-dns"}
+			]
+		}
+	}`)
+	cfg, err := parseRootDnsConfigForOS(shadowedAndNarrow, true)
+	require.NoError(t, err)
+	require.False(t, cfg.hasUdp53Hijack)
+	require.False(t, cfg.hasTcp53Hijack)
+
+	// 3) Nested logical AND with open-ended port_range ":100" + preceding sniff proves coverage.
+	nestedLogical := []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "interface_name": "narabox", "auto_route": true, "address": ["172.19.0.1/30"], "dns_address": ["172.19.0.2"]}],
+		"route": {
+			"default_mark": "0x04000000",
+			"rules": [
+				{"action": "sniff"},
+				{
+					"type": "logical",
+					"mode": "and",
+					"rules": [
+						{"inbound": ["tun-in"]},
+						{"type": "logical", "mode": "or", "rules": [{"port_range": [":100"]}, {"protocol": "dns"}]}
+					],
+					"action": "hijack-dns"
+				}
+			]
+		}
+	}`)
+	cfg2, err := parseRootDnsConfigForOS(nestedLogical, true)
+	require.NoError(t, err)
+	require.True(t, cfg2.hasUdp53Hijack)
+	require.True(t, cfg2.hasTcp53Hijack)
+}
+
+func TestVerifyTunInterfaceUpNetNsMultiTunAndParseError(t *testing.T) {
+	origLinkByName := netlinkLinkByName
+	t.Cleanup(func() { netlinkLinkByName = origLinkByName })
+
+	// 1) netns TUN skips root netns netlink check.
+	netnsCfg := []byte(`{"inbounds":[{"type":"tun","interface_name":"tun-ns","netns":"customns","address":["172.19.0.1/30"]}]}`)
+	netlinkLinkByName = func(string) (netlink.Link, error) { return nil, os.ErrNotExist }
+	require.NoError(t, verifyTunInterfaceUp(netnsCfg))
+
+	// 2) Invalid JSON/UID range is NOT silently swallowed.
+	badCfg := []byte(`{"inbounds":[{"type":"tun","include_uid_range":["not-a-range"],"address":["172.19.0.1/30"]}]}`)
+	require.Error(t, verifyTunInterfaceUp(badCfg))
+
+	// 3) Multi-TUN fails when the second TUN interface is DOWN.
+	multiCfg := []byte(`{"inbounds":[{"type":"tun","interface_name":"tun0","address":["172.19.0.1/30"]},{"type":"tun","interface_name":"tun1","address":["172.19.0.5/30"]}]}`)
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		if name == "tun0" {
+			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Flags: net.FlagUp}}, nil
+		}
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Flags: 0}}, nil
+	}
+	err := verifyTunInterfaceUp(multiCfg)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "tun1")
+}
+
+func TestRootIPv6DataBlockFailClosedAndMultiTunExclusion(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	failIp6 := filepath.Join(dir, "ip6tables")
+	require.NoError(t, os.WriteFile(failIp6, []byte("#!/bin/sh\necho \"xtables lock\" >&2\nexit 4\n"), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// 1) Explicit blockIPv6Data must fail closed on ip6tables failure (never silently leak).
+	v4OnlyCfg := []byte(`{"inbounds":[{"type":"tun","interface_name":"narabox","auto_redirect":true,"dns_mode":"disabled","address":["172.19.0.1/30"]}]}`)
+	h := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns.rules"), cleaned: true, initialCleanDone: true}
+	err := h.setupForOSWithOptions(context.Background(), v4OnlyCfg, 10350, true, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "setup ipv6 data block")
+	require.False(t, h.cleaned)
+
+	// 2) Multi-TUN where second TUN enables IPv6 must enforce mutual exclusion and skip narabox-v6-blk.
+	writeFakeBinary(t, dir, "ip6tables")
+	h2 := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns2.rules"), cleaned: true, initialCleanDone: true}
+	multiTunWithV6 := []byte(`{"inbounds":[{"type":"tun","interface_name":"tun0","dns_mode":"disabled","address":["172.19.0.1/30"]},{"type":"tun","interface_name":"tun1","dns_mode":"disabled","address":["fdfe:dcba:9876::1/126"]}]}`)
+	require.NoError(t, h2.setupForOSWithOptions(context.Background(), multiTunWithV6, 10350, true, true))
+	require.False(t, h2.v6DataBlockActive)
+
+	// 3) Secondary TUN in a non-root netns with IPv6 must NOT disable root-netns narabox-v6-blk,
+	// and DHCPv6 link-local renewals (udp 546->547) must be preserved.
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	_ = os.Remove(ip6Log)
+	h3 := rootDnsHijack{rulesFile: filepath.Join(dir, "root-tun-dns3.rules"), cleaned: true, initialCleanDone: true}
+	netnsV6AndRootV4 := []byte(`{"inbounds":[
+		{"type":"tun","interface_name":"tun-ns","netns":"isolated","dns_mode":"disabled","address":["172.19.0.5/30","fdfe:dcba:9876::5/126"]},
+		{"type":"tun","interface_name":"narabox","auto_redirect":true,"dns_mode":"disabled","address":["172.19.0.1/30"]}
+	]}`)
+	require.NoError(t, h3.setupForOSWithOptions(context.Background(), netnsV6AndRootV4, 10350, true, true))
+	require.True(t, h3.v6DataBlockActive)
+	logStr := string(mustReadFile(t, ip6Log))
+	require.Contains(t, logStr, "-t filter -A narabox-v6-blk -d fe80::/10 -p udp --sport 546 --dport 547 -j RETURN")
+	h3.cleanup()
+}
+
+func TestAnalyzeRouteDnsHijackSnifferInvertActionModifiersAndBypass(t *testing.T) {
+	// 1) sniff restricted to non-DNS sniffers (["tls","http"]) or logical sniff must NOT unlock protocol:dns.
+	nonDnsSnifferCfg := []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "auto_route": true, "address": ["172.19.0.1/30"], "dns_address": ["172.19.0.2"]}],
+		"route": {
+			"rules": [
+				{"action": "sniff", "sniffer": ["tls", "http"]},
+				{"type": "logical", "mode": "and", "rules": [{"ip_cidr": ["1.1.1.1/32"]}], "action": "sniff"},
+				{"protocol": "dns", "action": "hijack-dns"}
+			]
+		}
+	}`)
+	cfg1, err := parseRootDnsConfigForOS(nonDnsSnifferCfg, true)
+	require.NoError(t, err)
+	require.False(t, cfg1.hasUdp53Hijack)
+	require.False(t, cfg1.hasTcp53Hijack)
+
+	// 2) sniff scoped to port 53 + sniffer: ["dns"] unlocks protocol:dns.
+	dnsSnifferPort53Cfg := []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "auto_route": true, "address": ["172.19.0.1/30"], "dns_address": ["172.19.0.2"]}],
+		"route": {
+			"rules": [
+				{"port": 53, "action": "sniff", "sniffer": ["DNS"]},
+				{"protocol": "dns", "action": "hijack-dns"}
+			]
+		}
+	}`)
+	cfg2, err := parseRootDnsConfigForOS(dnsSnifferPort53Cfg, true)
+	require.NoError(t, err)
+	require.True(t, cfg2.hasUdp53Hijack)
+	require.True(t, cfg2.hasTcp53Hijack)
+
+	// 3) Inverted terminal rule `network: "tcp", invert: true, action: "reject"` shadows UDP/53 only,
+	// while terminal rule with action modifier `udp_timeout` before hijack-dns shadows both UDP/TCP 53.
+	invertedShadowCfg := []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "auto_route": true, "address": ["172.19.0.1/30"], "dns_address": ["172.19.0.2"]}],
+		"route": {
+			"rules": [
+				{"network": "tcp", "invert": true, "action": "reject"},
+				{"port": 53, "action": "hijack-dns"}
+			]
+		}
+	}`)
+	cfg3, err := parseRootDnsConfigForOS(invertedShadowCfg, true)
+	require.NoError(t, err)
+	require.False(t, cfg3.hasUdp53Hijack)
+	require.True(t, cfg3.hasTcp53Hijack)
+
+	modifierShadowCfg := []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "auto_route": true, "address": ["172.19.0.1/30"], "dns_address": ["172.19.0.2"]}],
+		"route": {
+			"rules": [
+				{"port": 53, "outbound": "direct", "udp_timeout": "5s"},
+				{"port": 53, "action": "hijack-dns"}
+			]
+		}
+	}`)
+	cfg4, err := parseRootDnsConfigForOS(modifierShadowCfg, true)
+	require.NoError(t, err)
+	require.False(t, cfg4.hasUdp53Hijack)
+	require.False(t, cfg4.hasTcp53Hijack)
+
+	// 4) Empty-outbound `action: "bypass"` shadows UDP PreMatch but does NOT shadow TCP matchRule().
+	emptyOutboundBypassCfg := []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "auto_route": true, "address": ["172.19.0.1/30"], "dns_address": ["172.19.0.2"]}],
+		"route": {
+			"rules": [
+				{"port": 53, "action": "bypass"},
+				{"port": 53, "action": "hijack-dns"}
+			]
+		}
+	}`)
+	cfg5, err := parseRootDnsConfigForOS(emptyOutboundBypassCfg, true)
+	require.NoError(t, err)
+	require.False(t, cfg5.hasUdp53Hijack)
+	require.True(t, cfg5.hasTcp53Hijack)
+}
+
+func TestReadReloadConfigPreservesFallbackOnPreCancelAndRejectsConsumedStartupFifo(t *testing.T) {
+	dir := t.TempDir()
+	fb := filepath.Join(dir, "reload-fallback.json")
+	require.NoError(t, os.WriteFile(fb, []byte(`{"log":{}}`), 0o600))
+
+	// Pre-canceled context must NOT consume or delete the fallback file.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := readConfigFromPathContext(canceledCtx, fb, time.Second, true)
+	require.ErrorIs(t, err, context.Canceled)
+	_, statErr := os.Lstat(fb)
+	require.NoError(t, statErr, "pre-canceled read must leave fallback file untouched")
+
+	// After startup consumed startup.fifo, a reload with no staged reload.fifo or fallback file
+	// must return errNoReloadConfigPayload cleanly instead of ENOENT on startup.fifo.
+	h := &naraboxRootHandler{
+		configPath:           filepath.Join(dir, "startup.fifo"),
+		startupConfigWasFifo: true,
+		reloadFifoPath:       filepath.Join(dir, "reload.fifo"),
+		fallbackConfigPath:   filepath.Join(dir, "missing-fallback.json"),
+	}
+	_, err = h.readReloadConfig(context.Background())
+	require.ErrorIs(t, err, errNoReloadConfigPayload)
+}
+
+func TestParseRootDnsConfigSkipsNonRootNetNsTun(t *testing.T) {
+	cfgBytes := []byte(`{
+		"inbounds": [
+			{"type": "tun", "tag": "ns-tun", "netns": "isolated", "auto_route": true, "address": ["172.19.1.1/30"]},
+			{"type": "tun", "tag": "root-tun", "auto_route": true, "address": ["172.19.0.1/30"]}
+		],
+		"route": {
+			"rules": [
+				{"inbound": "root-tun", "port": 53, "action": "hijack-dns"}
+			]
+		}
+	}`)
+	cfg, err := parseRootDnsConfigForOS(cfgBytes, true)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Equal(t, "root-tun", cfg.tag)
+	require.Equal(t, 1, cfg.hijackTunCount)
+	require.True(t, cfg.hasUdp53Hijack)
+	require.True(t, cfg.hasTcp53Hijack)
+
+	onlyNetNs := []byte(`{
+		"inbounds": [
+			{"type": "tun", "tag": "ns-tun", "netns": "isolated", "auto_route": true, "address": ["172.19.1.1/30"]}
+		]
+	}`)
+	cfg2, err := parseRootDnsConfigForOS(onlyNetNs, true)
+	require.NoError(t, err)
+	require.Nil(t, cfg2)
+}
+
+func TestIPv6OnlyAutoRedirectInstallsPostroutingGuardWithoutFilterBlock(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"auto_redirect": true,
+			"address": ["fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
+	require.False(t, h.v6BlockActive)
+	require.True(t, h.v6PostGuardActive)
+
+	logStr := string(mustReadFile(t, filepath.Join(dir, "ip6tables.log")))
+	require.NotContains(t, logStr, naraboxDnsV6BlockChain)
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -o narabox -j RETURN")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m mark --mark 0x400000/0xe00000 -p udp --dport 53 -j DROP")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m mark --mark 0x800000/0xe00000 -p tcp --dport 53 -j DROP")
+	h.cleanup()
+	require.False(t, h.v6PostGuardActive)
+}
+
+func TestTruncateOversizedFileAppendAndTrimNow(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "root-stderr.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	require.NoError(t, err)
+	defer f.Close()
+
+	_, err = f.WriteString("short line\n")
+	require.NoError(t, err)
+	require.False(t, truncateOversizedFileAppend(f, 1024, 128), "file under limit must not truncate")
+
+	var sb strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&sb, "line-%03d: payload-data-for-log-cap\n", i)
+	}
+	_, err = f.WriteString(sb.String())
+	require.NoError(t, err)
+	require.True(t, truncateOversizedFileAppend(f, 512, 160))
+
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	content := string(data)
+	require.True(t, strings.HasPrefix(content, "--- narabox-root log truncated ---\n"))
+	require.Contains(t, content, "line-199: payload-data-for-log-cap\n")
+	// Subsequent append after O_APPEND truncate must land cleanly with zero NUL sparse hole.
+	_, err = f.WriteString("after-truncate\n")
+	require.NoError(t, err)
+	dataAfter, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	require.NotContains(t, string(dataAfter), "\x00")
+	require.True(t, strings.HasSuffix(string(dataAfter), "after-truncate\n"))
+
+	// Mirror real shell redirection (`>> root-stderr.log 2>&1`): fd is O_WRONLY|O_APPEND, where
+	// direct pread() returns EBADF and truncation must reopen /proc/self/fd/<fd> read-only so
+	// the banner and trailing log lines are preserved instead of wiping the file empty.
+	woPath := filepath.Join(dir, "root-stderr-wronly.log")
+	wf, err := os.OpenFile(woPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	require.NoError(t, err)
+	defer wf.Close()
+	_, err = wf.WriteString(sb.String())
+	require.NoError(t, err)
+	require.True(t, truncateOversizedFileAppend(wf, 512, 160))
+	woData, err := os.ReadFile(woPath)
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(woData), "--- narabox-root log truncated ---\n"))
+	require.Contains(t, string(woData), "line-199: payload-data-for-log-cap\n")
+	_, err = wf.WriteString("wronly-after\n")
+	require.NoError(t, err)
+	woDataAfter, err := os.ReadFile(woPath)
+	require.NoError(t, err)
+	require.NotContains(t, string(woDataAfter), "\x00")
+	require.True(t, strings.HasSuffix(string(woDataAfter), "wronly-after\n"))
+
+	// Verify trimNow calls both freeOSMemory and purgeNativeMem and records lastTrim.
+	origFree, origPurge := freeOSMemory, purgeNativeMem
+	t.Cleanup(func() {
+		freeOSMemory, purgeNativeMem = origFree, origPurge
+	})
+	var freed, purged int
+	freeOSMemory = func() { freed++ }
+	purgeNativeMem = func(bool) { purged++ }
+	var trimmer idleHeapTrimmer
+	t0 := time.Unix(2000, 0)
+	trimmer.trimNow(t0)
+	require.Equal(t, 1, freed)
+	require.Equal(t, 1, purged)
+	require.Equal(t, t0, trimmer.lastTrim)
+}
+
+func TestFlushAndroidDnsCacheCachesUnsupportedNdc(t *testing.T) {
+	origList := netlinkRuleList
+	ndcFlushDefaultIfUnsupported.Store(false)
+	ndcResolverUnsupported.Store(false)
+	t.Cleanup(func() {
+		netlinkRuleList = origList
+		ndcFlushDefaultIfUnsupported.Store(false)
+		ndcResolverUnsupported.Store(false)
+	})
+
+	mkRule := func(mark uint32) netlink.Rule {
+		r := netlink.NewRule()
+		r.Mark = mark
+		r.Mask = 0x1ffff
+		return *r
+	}
+	netlinkRuleList = func(family int) ([]netlink.Rule, error) {
+		if family == unix.AF_INET {
+			return []netlink.Rule{mkRule(0x10064), mkRule(0x10065), mkRule(0x10066)}, nil
+		}
+		return nil, nil
+	}
+
+	dir := t.TempDir()
+	ndcLog := filepath.Join(dir, "ndc.log")
+	ndcScript := "#!/bin/sh\necho \"$*\" >> " + ndcLog + "\necho '500 0 Command not recognized'\nexit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ndc"), []byte(ndcScript), 0o755))
+	t.Setenv("PATH", dir)
+
+	flushAndroidDnsCache()
+	require.True(t, ndcFlushDefaultIfUnsupported.Load())
+	require.True(t, ndcResolverUnsupported.Load())
+
+	lines := strings.Split(strings.TrimSpace(string(mustReadFile(t, ndcLog))), "\n")
+	// Stops after flushdefaultif + first flushnet instead of iterating all netIDs.
+	require.Len(t, lines, 2)
+	require.Equal(t, "resolver flushdefaultif", lines[0])
+	require.Equal(t, "resolver flushnet 100", lines[1])
+
+	// Second invocation must skip ndc completely (0 extra forks).
+	flushAndroidDnsCache()
+	linesAfter := strings.Split(strings.TrimSpace(string(mustReadFile(t, ndcLog))), "\n")
+	require.Len(t, linesAfter, 2)
 }

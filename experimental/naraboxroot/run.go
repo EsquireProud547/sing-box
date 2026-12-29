@@ -4,6 +4,7 @@ package naraboxroot
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -40,24 +41,34 @@ const (
 	naraboxDnsOutChain      = "narabox-dns-out"
 	naraboxDnsMarkChain     = "narabox-dns-mark"
 	naraboxDnsV6BlockChain  = "narabox-dns-v6blk"
+	naraboxDnsV6GuardChain  = "narabox-dns-v6guard"
+	naraboxV6DataBlockChain = "narabox-v6-blk"
 	androidReservedMarkMask = uint32(0xE31FFFFF)
 	maxChainDeletePasses    = 32
 	iptablesCommandTimeout  = 15 * time.Second
+	desiredNoFileLimit      = uint64(65536)
+	maxConfigFileBytes      = int64(32 * 1024 * 1024)
+	fifoReadTimeout         = 10 * time.Second
+	defaultAndroidGCPercent = 50
+	defaultAndroidMaxProcs  = 4
 )
 
 // Options configures a narabox-root daemon instance.
 type Options struct {
-	ConfigFile        string
-	BaseDir           string
-	WorkingDir        string
-	TempDir           string
-	UID               int
-	GID               int
-	LogMaxLines       int
-	PIDFile           string
-	OOMKillerEnabled  bool
-	OOMKillerDisabled bool
-	OOMMemoryLimit    uint64
+	ConfigFile         string
+	ReloadFifo         string
+	FallbackConfigFile string
+	BaseDir            string
+	WorkingDir         string
+	TempDir            string
+	UID                int
+	GID                int
+	LogMaxLines        int
+	PIDFile            string
+	OOMKillerEnabled   bool
+	OOMKillerDisabled  bool
+	OOMMemoryLimit     uint64
+	BlockIPv6Data      bool
 }
 
 // RunArgs parses CLI-style arguments (as invoked by the Android launcher or CLI) and runs the daemon.
@@ -79,6 +90,8 @@ func RunArgs(args []string) error {
 	fs.StringVar(&opts.ConfigFile, "config-file", "", "path to compiled sing-box JSON configuration")
 	fs.StringVar(&altConfig, "config", "", "fallback config path")
 	fs.StringVar(&altConfig2, "c", "", "fallback config path")
+	fs.StringVar(&opts.ReloadFifo, "reload-fifo", "", "optional FIFO path for zero-disk reload config delivery")
+	fs.StringVar(&opts.FallbackConfigFile, "fallback-config-file", "", "optional ephemeral fallback file when reload FIFO is unavailable")
 	fs.StringVar(&opts.BaseDir, "base-dir", "", "base directory for command.sock")
 	fs.StringVar(&opts.WorkingDir, "working-dir", "", "working directory for cache and rule-sets")
 	fs.StringVar(&opts.TempDir, "temp-dir", "", "temporary directory")
@@ -89,6 +102,7 @@ func RunArgs(args []string) error {
 	fs.BoolVar(&opts.OOMKillerEnabled, "oom-killer-enabled", false, "enable sing-box OOM killer and memory pressure hooks")
 	fs.BoolVar(&opts.OOMKillerDisabled, "oom-killer-disabled", false, "keep OOM monitor/pressure active without killing")
 	fs.Uint64Var(&opts.OOMMemoryLimit, "oom-memory-limit", 0, "optional OOM memory limit in bytes")
+	fs.BoolVar(&opts.BlockIPv6Data, "block-ipv6-data", false, "block non-DNS IPv6 outbound traffic when IPv6 TUN is disabled")
 	if err := fs.Parse(args); err != nil {
 		return E.Cause(err, "parse narabox-root flags")
 	}
@@ -131,6 +145,195 @@ func acquireInstanceLock(baseDir string) (*os.File, error) {
 // writePIDFile writes pid without following symlinks (baseDir may be app-controlled).
 func writePIDFile(path string, pid int) error {
 	return writeRegularFileNoFollow(path, []byte(strconv.Itoa(pid)), 0o644)
+}
+
+// raiseFileDescriptorLimit raises RLIMIT_NOFILE up to target (best-effort; root raises hard limit too)
+// so high-concurrency proxy workloads never exhaust FDs and stall command.sock or DNS sockets.
+func raiseFileDescriptorLimit(target uint64) {
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err != nil {
+		log.StdLogger().Warn("get RLIMIT_NOFILE failed: ", err)
+		return
+	}
+	if rl.Cur >= target {
+		return
+	}
+	next := rl
+	next.Cur = target
+	if next.Max < target {
+		next.Max = target
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &next); err != nil {
+		if rl.Max > rl.Cur {
+			next.Cur = min(target, rl.Max)
+			next.Max = rl.Max
+			if err2 := unix.Setrlimit(unix.RLIMIT_NOFILE, &next); err2 == nil {
+				return
+			}
+		}
+		log.StdLogger().Warn("raise RLIMIT_NOFILE from ", rl.Cur, " to ", target, " failed: ", err)
+	}
+}
+
+func isNamedPipe(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeNamedPipe != 0
+}
+
+func isRegularFileNoFollow(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
+}
+
+// readConfigFromPath reads configuration bytes from a regular file or named pipe (FIFO) with
+// a default timeout (retained for callers/tests without an explicit context).
+func readConfigFromPath(path string) ([]byte, error) {
+	return readConfigFromPathContext(context.Background(), path, fifoReadTimeout, false)
+}
+
+// readConfigFromPathContext reads configuration bytes from a regular file or named pipe (FIFO)
+// safely: verifies file type after open via f.Stat() (eliminating Lstat->Open TOCTOU), rejects
+// payloads > maxConfigFileBytes explicitly instead of silently truncating, unlinks FIFOs (and
+// optional ephemeral fallback files) immediately, and cancels/unblocks FIFO open/read on ctx
+// cancellation or timeout so SIGTERM can never deadlock waiting for a missing writer.
+func readConfigFromPathContext(parent context.Context, path string, timeout time.Duration, unlinkRegular bool) ([]byte, error) {
+	if ctxErr := parent.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, E.New("refusing to read config symlink")
+	}
+	isFifo := info.Mode()&os.ModeNamedPipe != 0
+	if !isFifo && !info.Mode().IsRegular() {
+		return nil, E.New("config path is neither a regular file nor a FIFO")
+	}
+
+	if !isFifo {
+		f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, err
+		}
+		st, statErr := f.Stat()
+		if statErr != nil || !st.Mode().IsRegular() {
+			_ = f.Close()
+			if statErr != nil {
+				return nil, statErr
+			}
+			return nil, E.New("config path changed to non-regular file")
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+		_ = f.Close()
+		if unlinkRegular {
+			_ = os.Remove(path)
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		if int64(len(data)) > maxConfigFileBytes {
+			return nil, E.New("configuration exceeds maximum size (32 MiB)")
+		}
+		return data, nil
+	}
+
+	if timeout <= 0 {
+		timeout = fifoReadTimeout
+	}
+	readCtx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	type openResult struct {
+		f   *os.File
+		err error
+	}
+	openCh := make(chan openResult, 1)
+	go func() {
+		f, openErr := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+		openCh <- openResult{f: f, err: openErr}
+	}()
+
+	var f *os.File
+	select {
+	case res := <-openCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+		f = res.f
+	case <-readCtx.Done():
+		// Unblock the goroutine stuck in open(O_RDONLY) by pairing it with a non-blocking
+		// O_WRONLY open, then immediately close and unlink the FIFO so no goroutine leaks.
+		// Re-verify inode identity via os.SameFile first so a replaced path or newly staged
+		// reload FIFO is never touched or unlinked.
+		if curInfo, statErr := os.Lstat(path); statErr == nil && curInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(info, curInfo) {
+			if dummyW, wErr := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0); wErr == nil {
+				_ = dummyW.Close()
+			}
+			if afterInfo, afterErr := os.Lstat(path); afterErr == nil && afterInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(info, afterInfo) {
+				_ = os.Remove(path)
+			}
+		}
+		select {
+		case res := <-openCh:
+			if res.f != nil {
+				_ = res.f.Close()
+			}
+		case <-time.After(500 * time.Millisecond):
+		}
+		return nil, E.Cause(readCtx.Err(), "waiting for config FIFO writer")
+	}
+
+	st, statErr := f.Stat()
+	if statErr != nil || st.Mode()&os.ModeNamedPipe == 0 {
+		_ = f.Close()
+		if statErr != nil {
+			return nil, statErr
+		}
+		return nil, E.New("config FIFO path changed to non-FIFO")
+	}
+	// Unlink the FIFO node right after opening so the path vanishes from disk immediately,
+	// verifying inode identity so a concurrently replaced FIFO is never unlinked.
+	if curInfo, curErr := os.Lstat(path); curErr == nil && curInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(info, curInfo) {
+		_ = os.Remove(path)
+	}
+
+	stopClose := context.AfterFunc(readCtx, func() {
+		_ = f.Close()
+	})
+	data, readErr := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	stopClose()
+	_ = f.Close()
+	if readCtx.Err() != nil {
+		return nil, E.Cause(readCtx.Err(), "reading config FIFO")
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	if int64(len(data)) > maxConfigFileBytes {
+		return nil, E.New("configuration exceeds maximum size (32 MiB)")
+	}
+	if len(data) == 0 {
+		return nil, E.New("empty configuration from FIFO")
+	}
+	return data, nil
+}
+
+func readSmallRegularFileNoFollow(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, E.New("not a regular file")
+	}
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 // bindCommandSocket creates sockPath with mode 0660 atomically via umask and adjusts
@@ -206,6 +409,36 @@ func Run(opts Options) error {
 			return E.Cause(pidAbsErr, "resolve pid file path")
 		}
 		pidFilePath = absPIDFile
+	}
+	reloadFifoPath := opts.ReloadFifo
+	if reloadFifoPath != "" {
+		absReloadFifo, fifoAbsErr := filepath.Abs(reloadFifoPath)
+		if fifoAbsErr != nil {
+			return E.Cause(fifoAbsErr, "resolve reload fifo path")
+		}
+		reloadFifoPath = absReloadFifo
+	}
+	fallbackConfigPath := opts.FallbackConfigFile
+	if fallbackConfigPath != "" {
+		absFallback, fbAbsErr := filepath.Abs(fallbackConfigPath)
+		if fbAbsErr != nil {
+			return E.Cause(fbAbsErr, "resolve fallback config path")
+		}
+		fallbackConfigPath = absFallback
+	}
+	raiseFileDescriptorLimit(desiredNoFileLimit)
+	if runtime.GOOS == "android" {
+		// Tune Go GC target and scheduler width on mobile SoCs when not overridden via env:
+		// GOGC=50 trims steady/peak anonymous heap ~25-35%, and capping GOMAXPROCS at 4 avoids
+		// spawning 8 per-core multi_queue TUN engines/epolls/slab pools on octa-core phones.
+		if os.Getenv("GOGC") == "" {
+			prevGOGC := runtimeDebug.SetGCPercent(defaultAndroidGCPercent)
+			defer runtimeDebug.SetGCPercent(prevGOGC)
+		}
+		if os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > defaultAndroidMaxProcs {
+			prevProcs := runtime.GOMAXPROCS(defaultAndroidMaxProcs)
+			defer runtime.GOMAXPROCS(prevProcs)
+		}
 	}
 	logMaxLines := opts.LogMaxLines
 	if logMaxLines <= 0 {
@@ -331,11 +564,15 @@ func Run(opts Options) error {
 	ctx = include.Context(ctx)
 
 	handler := &naraboxRootHandler{
-		configPath: configPath,
-		appUID:     opts.UID,
-		ctx:        ctx,
-		cancel:     cancel,
-		stopChan:   make(chan struct{}),
+		configPath:         configPath,
+		reloadFifoPath:     reloadFifoPath,
+		fallbackConfigPath: fallbackConfigPath,
+		blockIPv6Data:      opts.BlockIPv6Data,
+		blockIPv6FlagFile:  filepath.Join(absBaseDir, "root-tun.block-ipv6"),
+		appUID:             opts.UID,
+		ctx:                ctx,
+		cancel:             cancel,
+		stopChan:           make(chan struct{}),
 		dnsHijack: rootDnsHijack{
 			rulesFile: filepath.Join(absBaseDir, "root-tun-dns.rules"),
 		},
@@ -410,11 +647,16 @@ func Run(opts Options) error {
 		return false, nil
 	}
 
-	configBytes, err := os.ReadFile(configPath)
+	startupIsFifo := isNamedPipe(configPath)
+	configBytes, err := readConfigFromPathContext(ctx, configPath, fifoReadTimeout, false)
 	if err != nil {
 		failCleanup()
+		if termSignaled.Load() {
+			return nil
+		}
 		return E.Cause(err, "read config")
 	}
+	handler.startupConfigWasFifo = startupIsFifo
 	if stopped, stopErr := startupInterrupted(); stopped {
 		return stopErr
 	}
@@ -425,17 +667,27 @@ func Run(opts Options) error {
 		}
 		return E.Cause(err, "start root tun service")
 	}
-	handler.lastGoodConfig = append([]byte(nil), configBytes...)
+	if err := verifyTunInterfaceUp(configBytes); err != nil {
+		failCleanup()
+		if termSignaled.Load() {
+			return nil
+		}
+		return E.Cause(err, "root tun readiness check")
+	}
 	if stopped, stopErr := startupInterrupted(); stopped {
 		return stopErr
 	}
-	if err := handler.setupDnsHijack(ctx, configBytes); err != nil {
+	initialBlockIPv6 := handler.effectiveBlockIPv6Data()
+	if err := handler.setupDnsHijackWithBlock(ctx, configBytes, initialBlockIPv6); err != nil {
 		failCleanup()
 		if termSignaled.Load() {
 			return nil
 		}
 		return E.Cause(err, "setup root dns hijack")
 	}
+	handler.lastGoodConfig = append([]byte(nil), configBytes...)
+	handler.lastGoodBlockIPv6Data = initialBlockIPv6
+	handler.schedulePostLoadTrim(time.Now())
 	if stopped, stopErr := startupInterrupted(); stopped {
 		return stopErr
 	}
@@ -469,13 +721,22 @@ func Run(opts Options) error {
 
 	// Watchdog: if the owning Android app has no remaining processes (force-stop, uninstall,
 	// SIGKILL of app process), stop cleanly so TUN/iptables rules do not outlive the app forever.
-	// Piggyback post-burst idle heap trimming onto the same tick (zero extra goroutines/timers).
+	// Piggyback post-burst/post-load idle heap trimming and stderr log capping onto the same tick
+	// (zero extra goroutines/timers).
 	watchdogWakeChan := make(chan struct{}, 1)
 	if runtime.GOOS == "android" && opts.UID >= 0 {
 		var heapTrimmer idleHeapTrimmer
 		go runAppUIDWatchdogWithHooks(ctx, opts.UID, handler.desiredPaused.Load, watchdogWakeChan, func() {
 			if handler.stopping.Load() || handler.desiredPaused.Load() {
 				return
+			}
+			now := time.Now()
+			rotateStderrLogIfNeeded()
+			if dueNs := handler.postLoadTrimAtNs.Load(); dueNs > 0 && now.UnixNano() >= dueNs {
+				if handler.postLoadTrimAtNs.CompareAndSwap(dueNs, 0) {
+					heapTrimmer.trimNow(now)
+					return
+				}
 			}
 			activeConns := 0
 			if inst := startedService.Instance(); inst != nil {
@@ -485,7 +746,7 @@ func Run(opts Options) error {
 					activeConns = tm.ConnectionsLen()
 				}
 			}
-			heapTrimmer.maybeTrim(time.Now(), activeConns)
+			heapTrimmer.maybeTrim(now, activeConns)
 		}, func() {
 			_ = handler.ServiceStop()
 		})
@@ -496,6 +757,10 @@ func Run(opts Options) error {
 	reloadWorkChan := make(chan struct{}, 1)
 	go runReloadWorker(ctx, reloadWorkChan, func(reloadCtx context.Context) error {
 		if reloadErr := handler.ServiceReload(reloadCtx); reloadErr != nil {
+			if errors.Is(reloadErr, errNoReloadConfigPayload) {
+				log.StdLogger().Warn("SIGHUP reload skipped: ", reloadErr)
+				return nil
+			}
 			log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
 			return reloadErr
 		}

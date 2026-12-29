@@ -2,6 +2,180 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.7`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-29 — 第二十八轮 5 项上游兼容 TUN 增强配置与 Root TUN 内核能力预检
+
+**Android 客户端：5 项 TUN 配置增强（`clients/android`，零侵入上游核心）**
+- **下游 MAC 地址筛选与邻居发现**（`SettingsKey.kt`、`Settings.kt`、`RuntimeTunInjector.kt`、`RuntimeConfigHelper.kt`、`ServiceSettingsScreen.kt`）：在 `ROOT_TUN + auto_redirect` 下支持 `include_mac_address` / `exclude_mac_address` 互斥筛选，严格校验并标准化 MAC 格式（拒绝全零/广播 MAC），通过 `/proc/net/arp` 与 `ip neigh show`（兼容 Android 6+ 无 API 26 超时接口）自动发现热点/局域网邻居设备并支持勾选。
+- **接口筛选「仅本机（`lo`）」快捷模式与角色标注**（`RuntimeConfigHelper.kt`、`ServiceSettingsScreen.kt`）：在「网络接口筛选」弹窗新增显式「仅本机（不接管热点与共享）」选项（保存为 `include_interface: ["lo"]`），并为检测到的网卡展示角色标注（热点共享 / USB 共享 / Wi-Fi / 移动数据 / 以太网）。
+- **预匹配端口绕过**（`SettingsKey.kt`、`Settings.kt`、`RuntimeTunInjector.kt`、`ServiceSettingsScreen.kt`）：支持配置单端口与 `start:end` / `start-end` 端口段，在 `route.rules` 中首个 `sniff` 规则之前（且位于前置 `hijack-dns` 之后）注入带纯 `direct` `outbound` 的 `action: "bypass"` 预匹配规则。
+- **UID 区间规范化合并与 `root_policy` 冲突拆解**（`RuntimeTunInjector.kt`）：以 64 位边界归并排序 UID 与 `start:end` 区间，在 `ROOT_POLICY_INCLUDE` 下将 `exclude_uid_range` 中的 `0:N` 精准拆解为 `1:N` 并保障非空 `include_android_user` 包含用户 0；在 `ROOT_POLICY_EXCLUDE` 下同步拆解 `include_uid_range` 的 `0:N` 并防止空白名单误接管全部 UID。
+- **自定义回环重定向地址**（`loopback_address`，`SettingsKey.kt`、`Settings.kt`、`RuntimeTunInjector.kt`、`ServiceSettingsScreen.kt`）：在 `ROOT_TUN + auto_redirect` 下支持配置 `loopback_address`（严格纯数字 IP 校验，关闭 TUN IPv6 时自动剥离 IPv6 项）。（注：经核实上游 `sing-tun` 源码，`exclude_mptcp` 在 Android 上因 `useNFTables=false` 固定报 `requires nftables`，故不暴露无效开关。）
+- 以上全部新增配置均存放在 `Settings.dataStore`，自动纳入 `LocalBackupManager` 本地备份与恢复。
+
+**Android 客户端：Root TUN 内核能力预检（`RootTunPreflightChecker.kt`、`DiagnosticsViewModel.kt`、`DiagnosticsScreen.kt`）**
+- 新增纯 POSIX 子 shell（无 `awk`、无顶层 `exit`，纯只读不修改任何规则/路由）内核与用户态能力预检模块，一键检测 8 项：`Root (su)`、`/dev/tun`、`iptables` 与 `-w 2` 锁等待、`iptables-restore`/`ip6tables-restore` 批提交、`ip6tables`（`filter`/`mangle`）、`auto_redirect` 内核模块（`TPROXY`/`REDIRECT`/`NFQUEUE`/`mac`/`owner`）、IPv6 策略路由（`ip -6 rule`）与残留 `narabox-*` 链/脏状态标记。
+- 在「工具 → 网络诊断」新增「Root TUN 内核能力预检」卡片，展示内核版本/架构、汇总计数、分项 `PASS`/`WARN`/`FAIL`/`UNKNOWN` 徽标与一键复制纯文本报告。
+
+**本地验证与索尼真机实测（`QV722DGK54`）**
+- Go 全量门禁：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/`（`28.415s`）与 `go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；Linux 无 tag、`android/arm64`、`darwin/arm64`、`windows/amd64` 全部编译通过；`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **0 diff**。
+- Android 构建与测试：中英文 `strings.xml` 占位符 **0 差异**；`spotlessCheck`、三渠道（`other`/`play`/`otherLegacy`）编译、**23 类 218 项单测（0 失败 0 跳过）** 及 `:app:assembleOtherRelease`（R8 + `lintVitalOtherRelease` + 签名，`36M`）全部通过。
+- 索尼真机实测：`adb install -r` 安装并实测「网络诊断 → Root TUN 内核能力预检」**8/8 项全 `PASS`**（`4.19.325` / `aarch64`，检测到 `TPROXY, REDIRECT, NFQUEUE, mac` 与 2 条活跃 `narabox-*` 链），「服务 → 高级 TUN 参数」新增配置项渲染正常、零崩溃。
+
+## 2026-12-29 — 第二十七轮 项目规范文档全面同步与应用界面上游 Material 3 对齐
+
+**项目规范与架构文档更新（`docs/narabox/`）**
+- 统一将 `AI_AGENT_GUIDE.md`、`README.md`、`root-tun.md`、`android.md` 基线版本与分支更新为 `v1.15.0-beta.7` / `feat/1.15.0-beta.7`，补齐 `memory_android.go`、`memory_other.go`、`memory_narabox_*.go`、`narabox_helpers.go`、`LocalBackupManager.kt` 及 `--reload-fifo` / `--fallback-config-file` / `--block-ipv6-data` 说明。
+- **修正 `AI_AGENT_GUIDE.md`（§3.4 / §3.6）与 `root-tun.md`（§4）中的过期 Netfilter 规则**：明确记录 `NF_INET_LOCAL_OUT` 出接口缓存陷阱，禁止在 `filter OUTPUT`（`narabox-dns-v6blk`）按 `inputMark`/`tproxyMark` 拦截；将重路由失败防护固定在 `mangle POSTROUTING` 第 1 位 `narabox-dns-v6guard`，并记录 `narabox-v6-blk` 放行 NDP/MLD `130–137, 143`、静默 `DROP` 其余 ICMPv6 与 `icmp6-no-route` 语义，同步 7 链残留清理与 libsu 子 shell `( ... )` 规范。
+- 新增 Android 运行时调优（`GOGC=50`、`GOMAXPROCS <= 4`、15s `trimNow()`、2 MiB `O_APPEND` + `/proc/self/fd` 日志截断、`ndc` 缓存）、Dashboard 1 Hz 遥测隔离与上游 Material 3 UI/术语规范条目。
+
+**Android 界面与中英文文案优化（`clients/android`）**
+- **服务设置页重构**（`ServiceSettingsScreen.kt`）：拆分为「运行模式」「TUN 与防护」「Root TUN」「日志与调优」（跨所有运行模式可用）与可折叠的「高级 TUN 参数」（展示「已自定义 N 项」计数）；全项补齐上游 `Icons.Outlined.*` 主色图标、`bodyLarge`/`bodyMedium` 字阶、`0.38f` 禁用态透明度、12dp 首尾圆角裁剪水波纹、整行点击开关与 `selectableGroup()` + 8dp 裁剪单选弹窗。
+- **网络调优、覆写列表、应用设置与诊断页对齐**（`NetworkTuningScreen.kt`、`AppSettingsScreen.kt`、`OverrideListScreen.kt`、`DiagnosticsScreen.kt`）：统一卡片首尾 12dp 圆角裁剪、整行开关点击、`bodyMedium` + `onSurfaceVariant` 说明字阶、禁用态透明度、Outlined 右箭头与 `Card(onClick = ...)` 裁剪，并为网络调优高级折叠区补充已自定义项计数。
+- **中英文文案与术语统一**（`res/values/strings.xml`、`res/values-zh-rCN/strings.xml`）：统一运行模式名称（`VPN 服务` / `Root TUN` / `仅代理`）、中文统一使用「泄漏」（消除「泄露」混用）、同步「本地回环代理」与诊断页提示、移除面向用户的 `auto_redirect`/`FD` 等内部代码标识符并修正 `disable_all_overrides_desc` 与 `tun_root_block_ipv6_desc` 描述。
+
+**本地验证与索尼真机界面实测（`QV722DGK54`）**
+- 规范与资源校验：`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **0 diff**；文档无残留 `beta.6` 引用；中英文 `strings.xml` 占位符 **0 差异**、`泄露` 残留 **0 条**。
+- Android 构建与测试：`./gradlew :app:spotlessApply :app:spotlessCheck :app:compileOtherDebugKotlin :app:compilePlayDebugKotlin :app:compileOtherLegacyDebugKotlin :app:testOtherDebugUnitTest :app:assembleOtherRelease` 全部通过（**22 类 208 例单测，0 失败 0 跳过**；Release APK `36M`）。
+- 索尼真机实测：`adb install -r` 安装并截图验收「服务」「高级 TUN 参数展开」「应用设置（备份与恢复）」界面，排版、图标、字阶与圆角与上游页面完全统一；`logcat` 零异常，Root TUN 守护进程（`libboxcore.so`）与 `narabox-dns-v6guard` 持续健康运行。
+
+## 2026-12-29 — 第二十六轮 索尼真机二次深查：根治 IPv6 屏蔽链 ICMPv6 NDP 风暴、`O_WRONLY` 日志截断失尾、全局 UI 重组隔离与迁移恢复修复
+
+**真机 ADB 实证与全栈深查定位**
+1. **严重实机 Bug：`narabox-v6-blk` 拦截发往局域网全局单播前缀的 NDP 邻居通告并对 ICMPv6 执行 `REJECT`，触发每分钟 ~150 包的 ICMPv6 回环风暴**：在 Sony XQ-AS72 关闭 TUN IPv6 并开启“阻止 IPv6 泄漏”实测中，`/proc/net/snmp6` 与 `ip6tables` 差值证实路由器向手机局域网全局单播 IPv6 地址发送 NS（Type 135）后，内核回复的单播 NA（Type 136）因目的不在 `fe80::/10` 被 `narabox-v6-blk` 命中 `REJECT --reject-with icmp6-port-unreachable`（20 分钟累计 **2,994 次 REJECT** + **3,000 个 `-o lo` 本地 ICMPv6 Type 1 错误回包**），导致路由器反复重试、邻居表持续 `STALE` 并引发无线唤醒耗电。
+2. **`truncateOversizedFileAppend()` 对 `O_WRONLY | O_APPEND` 的 `os.Stderr` 读尾必返 `EBADF`**：`RootDaemonController` 通过 `>> root-stderr.log 2>&1` 以只写追加模式（`0402001`）打开 stderr，直接调用 `f.ReadAt()` 返回 `EBADF`，导致日志满 2 MiB 截断时丢失 64 KiB 尾部与截断横幅。
+3. **全局 1 Hz Compose 重组瓶颈**：`MainActivity.App()` 根节点直接 `collectAsState()` 了包含 `memory`/`goroutines`/`uplink`/`downlink`/`connectionsCount` 的非稳定 `DashboardUiState`，导致服务运行期间无论停留在哪个页面（仪表盘/设置/日志/工具），每秒 `memory` 轻微波动都会触发整棵 App 树与全部卡片重组。
+4. **本地代理 `CLOSE-WAIT` 与备份替换恢复切模式缺口**：`HTTPClient.fetchViaProxy()` 与 `DiagnosticsViewModel.probeSingle()` 漏设 `Connection: close`；`AppSettingsScreen` 在 `REPLACE` 模式恢复配置后未调用 `MainActivity.reconnect()` 重新绑定新 `serviceMode` 对应的 Service；`LocalBackupManager` 对受损备份越界 `scopeProfileIndex` 会误降级为启用态全局覆写且未拒绝重复 ZIP entry。
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **修复 `narabox-v6-blk` NDP/MLD 放行与 RFC 4443 拒接语义**（`dns_hijack.go`）：对齐上游 `sing-tun` 放行链路本地及局域网单播必需的 ICMPv6 NDP/MLD 类型（`130, 131, 132, 133, 134, 135, 136, 137, 143`），对剩余非 NDP `! -o lo -p icmpv6` 改为静默 `DROP`（杜绝 ICMPv6 错误回环），非 TCP 其余 IPv6 流量改为 `REJECT --reject-with icmp6-no-route`（让 Happy Eyeballs 立即得到 `ENETUNREACH` 降级 IPv4）。
+- **修复 `O_WRONLY` stderr 日志截断尾读**（`sys.go`）：`readFileTailForTruncation()` 在 `f.ReadAt()` 遇 `EBADF` 时自动通过 `/proc/self/fd/<fd>` 以只读方式重开同一底层 inode（防路径替换/软链竞争并校验 `IsRegular()`），保证 2 MiB 截断后完整保留横幅与 64 KiB 对齐尾日志。
+- 更新 `hardening_test.go`：验证 NDP/MLD 类型、`icmpv6 DROP`、`icmp6-no-route`，并新增 `O_WRONLY | O_APPEND` 真实模式截断测试。
+
+**Android 客户端（`clients/android`）**
+- **隔离高频实时指标，根治根级 1 Hz 重组**（`DashboardViewModel.kt`、`DashboardCardRenderer.kt`、`DashboardScreen.kt`、`MainActivity.kt`、`CommandClient.kt`）：
+  - 将 1 Hz 实时遥测从 `DashboardUiState` 拆分至 3 个 `@Immutable` 独立流（`debugMetrics`、`connectionsMetrics`、`trafficMetrics`），仅在对应叶子卡片与 `LiveStatusBarOverlay` 局部收集，`MainActivity.App()`、`Scaffold`、`NavHost`、`DashboardScreen` 及 `RouteExitCard`/`ProfilesCard`/`ClashModeCard` 在稳态下降至 **0 次/秒重组**；
+  - `CommandClient.disconnect()` 同步清空 `cachedGroups`/`cachedOutbounds` 防止断连后派发陈旧缓存。
+- **消除代理 `CLOSE-WAIT` 与加固本地备份恢复**（`HTTPClient.kt`、`DiagnosticsViewModel.kt`、`LocalBackupManager.kt`、`AppSettingsScreen.kt`、`LocalBackupManagerTest.kt`）：
+  - `HTTPClient.fetchViaProxy()` 与 `DiagnosticsViewModel.probeSingle()` 补齐 `Connection: close` 并关闭重定向响应流；
+  - `AppSettingsScreen` 在 `REPLACE` 恢复后刷新页面状态并调用 `MainActivity.reconnect()` 立即对齐 `ServiceConnection` 绑定；
+  - `LocalBackupManager` 拒绝重复 ZIP entry，并通过 `resolveRestoredOverrideScope()` 将越界 `scopeProfileIndex` 安全降级为禁用态（附单测覆盖）。
+
+**本地验证与索尼真机实测（`QV722DGK54`）**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/`（`26.581s`）与 `go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag、默认 tag、`android/arm64`、`darwin/arm64`、`windows/amd64` 五平台编译全部通过；`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **零 diff**。
+- Android：`./clients/android/scripts/build_core.sh`、`spotlessCheck`、三渠道（`other`/`play`/`otherLegacy`）编译、全部单测及 `:app:assembleOtherRelease`（36M）全部通过。
+- 索尼真机实测：
+  - **ICMPv6 风暴彻底归零**：`narabox-v6-blk` 空载 10 秒及持续运行 2 分钟内误杀 `REJECT = 0`、`-o lo` 错误回包 `0`（修复前 20 分钟 `2,994` 次 REJECT / `3,000` 个回包），NDP Type 135/136 正常放行（`+3`/`+6` pkts）；
+  - **防泄漏与连接卫生全过**：UID 2000 IPv4 UDP/53 返回 FakeIP `198.18.0.2`，IPv6 UDP/53 由 `narabox-dns-v6blk` 拒接，IPv6 TCP 443/853 返回 `tcp-reset`、UDP 443 返回 `icmp6-no-route`，IPv4 TCP/853 被核心拦截；`127.0.0.1:7894` `CLOSE-WAIT = 0`；
+  - **渲染与资源**：Dashboard 空载稳态下 `gfxinfo` 降至精准 **1.0 fps**（4s 渲染 4 帧，仅底栏 `UptimeText` 读秒）；`narabox-root` `Pss` **57.3 MB**、`RssAnon` **29.3 MB**、`Private_Dirty` **29.3 MB**、`LazyFree` **604 KB**、线程 **15**、FD **31**；`SERVICE_CLOSE` 停服零残留进程与规则。
+
+## 2026-12-29 — 第二十五轮 索尼真机运行时深度诊断、修复 `auto_redirect` 全局 IPv6 DNS 阻断漏洞及 TUN 性能/资源全面优化
+
+**真机 ADB 实证定位（Sony XQ-AS72，Android 17 / API 37，Linux 4.19.325）**
+1. **严重漏洞：`auto_redirect` 双栈模式下 `narabox-dns-v6blk`（`filter OUTPUT`）100% 误杀全局 IPv6 UDP/53 与 TCP/53 DNS**：真机原始报文探针实证 `nc -6 -u 2001:4860:4860::8888 53` 报 `Operation not permitted`（命中 `narabox-dns-v6blk ! -o lo -m mark 0x400000/0xe00000 -p udp --dport 53 -j REJECT`，`-o narabox` 命中 0 包），`nc -6 2001:4860:4860::8888 53` 被 `0x800000/0xe00000` 规则击杀。根因在于 Linux `NF_INET_LOCAL_OUT` 仅在进入 `OUTPUT` 钩子前初始化一次 `nf_hook_state.out`（预路由物理网卡 `wlan0`），`mangle OUTPUT` 打标并调用 `ip6_route_me_harder()` 更新 `skb_dst(skb)` 为 `narabox`/`lo` 后并不会刷新后续 `filter OUTPUT` 看到的 `state->out`。
+2. **`root-stderr.log` 无上限增长、`ndc resolver` 在 Android 10+ 失效仍反复 fork，以及 `ExitInfoClient` `CLOSE-WAIT` 套接字残留**：`trace` 级别下 8 分钟增长 75 KB → 249 KB 无上限截断；Android 17 上 `ndc resolver flushdefaultif` / `flushnet` 均返回 `500 0 Command not recognized`（退出码 0）；`ExitInfoClient` 复用长连接在 `127.0.0.1:7894` 残留 `CLOSE-WAIT`。
+3. **TUN 守护进程与前台 Dashboard 资源占用偏高**：`narabox-root` 未配置 Android 侧 `GOGC`/`GOMAXPROCS` 上限，且在开启 `tun_multi_queue` + `auto_redirect` 时默认拉起 7 组 `/dev/tun` + `eventpoll` + `eventfd`（20 线程、RSS 111.7 MB、RssAnon 40.7 MB、LazyFree 6.1 MB）；前台 `DashboardViewModel`/`DashboardScreen`/`LineChart` 每秒无条件分配历史切片、重复 JNI `formatBytes()`、重建卡片列表及 Skia `Path`/`DashPathEffect`，叠加 `ServiceNotification` 独立 1s 状态流导致空载 UI CPU 占 5%–14%。
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **将失败重路由 IPv6 DNS 防护迁至 `mangle POSTROUTING` 链 `narabox-dns-v6guard`**（`dns_hijack.go`、`run.go`、`service.go`）：
+  - `filter OUTPUT` `narabox-dns-v6blk` 仅保留 `fe80::/10` UDP/TCP 53 快速拒接（防链路本地 RDNSS 泄漏并让 `netd` 毫秒级回退），移除对 `0x400000`/`0x800000` 的误杀规则；
+  - 新增 `setupIPv6PostGuard()` 在 `ip6tables -t mangle POSTROUTING` 第 1 位（高通 `qcom_qos_reset_POSTROUTING` 清标之前）挂载端口 53 限定链 `narabox-dns-v6guard`：放行 `-o lo`、`-o <tunIface>`、`ff00::/8`，对仍携带 `inputMark`/`tproxyMark` 却未能重路由至 `tunIface`/`lo` 的异常报文（如绑定物理网卡的 `SO_BINDTODEVICE` 套接字）执行 `DROP`，零数据面开销且兼顾双栈与纯 IPv6 `auto_redirect`。
+- **Android 运行时与堆内存回收优化、日志 2 MiB 自动截断与 `ndc` 探测缓存**（`run.go`、`service.go`、`sys.go`、`dns_hijack.go`）：
+  - 在 `runtime.GOOS == "android"` 且未手动设置环境变量时默认应用 `GOGC=50` 与 `GOMAXPROCS <= 4`（退出时恢复）；
+  - 启动/热重载成功 15 秒后借既有 10s Watchdog 节拍一次性触发 `trimNow()`（`FreeOSMemory` + Bionic `purgeNativeMemory`，零额外 goroutine/timer），并收紧 `idleHeapTrimmer` 阈值（6 MiB / 12 MiB / 120s 冷却）；
+  - 复用 Watchdog 节拍通过 `truncateOversizedFileAppend` 将 `root-stderr.log` 上限封顶在 2 MiB（保留尾部 64 KiB 并按换行对齐）；
+  - `flushAndroidDnsCache()` 检测 `"500 "`/`"Command not recognized"` 并原子缓存，避免 Android 10–17 每次重载/启停重复 fork 无效 `ndc`。
+- Go 单测扩展至 **89 例**（覆盖 `narabox-dns-v6guard` 双栈与纯 IPv6 `auto_redirect` 安装/清理、`truncateOversizedFileAppend` 与 `trimNow`、`ndc` 不支持缓存）。
+
+**Android 客户端（`clients/android`）**
+- **日志追加模式、残留清理同步与连接回收**（`RootDaemonController.kt`、`ExitInfoClient.kt`）：启动重定向改为 `>>`（`O_APPEND`）配合 Go 侧 `ftruncate(0)` 零稀疏空洞截断；`buildResidualCleanupScript()` 增补 `ip6tables mangle POSTROUTING narabox-dns-v6guard` 清扫；`ExitInfoClient.fetchEndpoint()` 显式发送 `Connection: close` 消除 `127.0.0.1:7894` `CLOSE-WAIT` 残留。
+- **Dashboard 与通知栏低功耗优化及设置说明同步**（`CommandClient.kt`、`ServiceNotification.kt`、`DashboardViewModel.kt`、`DashboardScreen.kt`、`LineChart.kt`、`values*/strings.xml`）：
+  - `CommandClient` 支持自定义 `statusIntervalNs`，`ServiceNotification` 调为 `2s` 降低后台 gRPC 唤醒频率；
+  - `DashboardViewModel.updateStatus()` 缓存原始字节/计数与共享不可变 `ZERO_TRAFFIC_HISTORY`，空闲零速时跳过 JNI `formatBytes()`、列表分配与无变化 `StateFlow` 发射；
+  - `DashboardScreen` 对 `cardRenderItems` 与回调做 `remember` 缓存并为 `LazyColumn` 增加稳定 `key`；`LineChart` 在 `animate = false` 时不再启动 `LaunchedEffect`，复用 `Path`（`.rewind()`）与 `DashPathEffect` 并消除每帧 `List<Offset>` 分配；
+  - 同步更新中英文 `tun_multi_queue_desc` 说明其在 `auto_redirect` 模式下收益极小且会增加每核内存与 FD 占用。
+- Android 单测更新至 **21 类 207 例**（0 失败 0 跳过）。
+
+**本地验证、重编与索尼真机前后对比实测（`QV722DGK54`）**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/` 通过（`26.669s`）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；`darwin/arm64` & `windows/amd64` 交叉编译通过；`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **逐字节零 diff**。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 27M、`libbox-legacy.aar` 22M、`libboxcore.so` 5.8K）；`spotlessCheck`、三渠道（`other`/`play`/`otherLegacy`）编译、207 例单测及 `:app:assembleOtherRelease`（36M）全部通过。
+- 索尼真机实测验证：
+  - **DNS/IPv6/DoT 防泄漏全通**：全局 IPv6 UDP/53 与 TCP/53（`2001:4860:4860::8888:53`）由修复前的 100% 失败恢复为毫秒级返回 FakeIP `198.18.0.5`（`narabox-dns-v6guard` `-o narabox` 与 `-o lo` 计数实证命中）；`fe80::1%wlan0:53` UDP/TCP 仍由 `narabox-dns-v6blk` 立即 `REJECT`；IPv4 UDP/TCP 53 返回 FakeIP；DoT TCP/853（v4/v6）被核心 `port=853 => reject` 拦截；`SERVICE_CLOSE` 停服后 `iptables`/`ip6tables`（含 `narabox-dns-v6guard`）与路由规则 100% 零残留。
+  - **性能与资源前后对比**（同配置下）：`narabox-root` `RssAnon` `40.7 MB → 29.4 MB`（**-27.8%**）、`Pss` `72.6 MB → 61.6 MB`（**-15.1%**）、`Private_Dirty` `36.4 MB → 29.2 MB`（**-19.8%**）、`LazyFree` `6.1 MB → 0.96 MB`（**-84%**）、线程数 `20 → 15`、FD `43 → 36`（`/dev/tun` `7 → 4`）、后台空载 CPU **0.1%**；`root-stderr.log` 实证以 `O_APPEND`（`0402001`）打开；`127.0.0.1:7894` `CLOSE-WAIT` `1 → 0`；10 MB Cloudflare 吞吐 `6.25 MB/s` 与 `gstatic` 延迟（`233–273ms`）保持无回退。
+
+## 2026-12-29 — 第二十四轮 真机 ADB 实证根治 libsu 常驻 Shell 退出、`netlink` `MarkSet` 死代码、同类隐患与网络诊断全面加固
+
+**真机 ADB 实证定位与同类隐患根因**
+1. **`LibsuConfig.job(...)` 顶层 `exit` 杀死 libsu 常驻 `su` Shell 导致 `root-tun.shared-dirty` 永久残留**：通过真机 `/data/user/0/io.narabox.android/files/root-tun.shared-dirty` 残留与 `libsu 6.0.0` `JobTask` 字节码核查证实，`libsu` 将脚本直接写入常驻 `su` 标准输入并在尾部追加 `__RET=$?; echo <END_UUID>`；`buildResidualCleanupScript`、`buildStopAndWaitScript`、`buildVerifiedSignalScript` 与 `syncBootScript` 中的顶层 `exit` 会在输出 `END_UUID` 前直接终止常驻 `su` 进程，致使 `runResidualCleanupShell()` 永远返回 `false`（`code = 1` / EOF）、每次启停重写 `root-tun.shared-dirty` 并迫使优雅 `SIGTERM` 退化为全量 shell 清扫与 `su` 重建。
+2. **`github.com/sagernet/netlink` `RuleList` 从不置位 `rule.MarkSet` 导致 Go 侧 Android 10+ `ndc resolver flushnet <netId>` 成为死代码**：对照 `sagernet/netlink` `rule_linux.go:239-243` 证实 `RuleListFiltered` 仅填充 `rule.Mark` 与 `rule.Mask`（缺省 `-1`），从不设置 `MarkSet = true`，原 `if !rule.MarkSet { continue }` 导致真机上 `extractAndroidNetIDsFromRuleSets` 恒返回空切片。
+3. **网络诊断与仪表盘出口卡片在 `ROOT_TUN` / `NORMAL` / 切节点场景下的黑洞、假直连与跨态缓存污染**：`ROOT_TUN` 排除自身 App UID（`10350`）而系统 DNS 经 `netd`（UID 0）返回 FakeIP（`198.18.x.x` / `2001:2::x`），无本地回环代理入站时直连探测会直接向物理网卡发送 FakeIP 挂起超时或误报家庭宽带直连 IP；同时 `ExitInfoClient` 60 秒缓存未绑定路由上下文，导致停服前探测的直连 IP 在开启代理后仍被当作代理出口展示。
+
+**Go 核心（`experimental/naraboxroot/`、`cmd/sing-box/cmd_narabox_root.go`、`experimental/libbox/narabox_helpers.go`）**
+- **修复 Android 10+ `netId` 提取与 CLI 参数对齐**（`dns_hijack.go`、`cmd_narabox_root.go`）：移除 `extractAndroidNetIDsFromRuleSets` 中失效的 `rule.MarkSet` 门控，改为按 `rule.Mark != 0` 与 `rule.Mask` 低 16 位覆盖校验真实内核规则；为 `cmd_narabox_root.go` 补齐 `--reload-fifo`、`--fallback-config-file`、`--block-ipv6-data` 转发。
+- **加固 `analyzeRouteDnsHijack`、`narabox-v6-blk`、FIFO 重载与 `ResetDNS` 并发安全**（`dns_config.go`、`dns_hijack.go`、`run.go`、`service.go`、`narabox_helpers.go`）：
+  - `nonNarrowingRouteRuleKeys` 补齐全部 `RawRouteOptionsActionOptions` 修饰键；`sniff` 校验非 `logical`、`sniffer` 列表包含 `"dns"` 及端口 53 覆盖并分 `UDP`/`TCP` 追踪；按德摩根定律处理 `invert: true` 前置终止规则短路，并区分无 `outbound` 的 `action: "bypass"`（仅短路 UDP `PreMatch`、不短路 TCP `matchRule()`）；
+  - `narabox-v6-blk` 过滤非根 `netns` TUN 入站、保留链路本地单播 DHCPv6 续租（`fe80::/10` UDP `546 -> 547`）并消除安装失败时的双倍拆链等待；
+  - `readConfigFromPathContext` 增加入口 `ctx` 检查并在 FIFO 超时自唤醒/删除前通过 `os.SameFile` 核验 inode 身份；记录 `startupConfigWasFifo` 使无载荷裸 `SIGHUP` 安全跳过而不误读已 unlink 的 `startup.fifo`；`DevicePause` 复核 `desiredPaused` 并统一走 `freeOSMemory`；
+  - `CommandServer.ResetDNS()` 改用即时取消上下文调用 `WaitStartedInstance`，杜绝在 `STARTING`/`STOPPING` 阶段与 `router.Start()`/`Close()` 并发竞态。
+- Go 单测扩展至 **86 例**（`hardening_test.go` 同步模拟真实 `netlink.RuleList` `MarkSet=false` 输出及上述全部对抗边界）。
+
+**Android 客户端与网络诊断（`clients/android`）**
+- **Root 生命周期、FIFO 防落盘、VPN 底层网络串行化与主线程防死锁**（`RootDaemonController.kt`、`VPNService.kt`、`BoxService.kt`、`DefaultNetworkMonitor.kt`、`DebugInfoExporter.kt`、`PackageQueryManager.kt`）：
+  - 将 `buildResidualCleanupScript`、`buildStopAndWaitScript`、`buildVerifiedSignalScript` 与 `syncBootScript` 全部包入 POSIX 子 shell `( ... )`，彻底保活 libsu 常驻 `su` Shell 并记录失败退出码与脱敏诊断；残留清扫补齐 `table` 路由表 `route flush` 及 `sing-tun` `32768` / 自定义 `iproute2_auto_redirect_fallback_rule_index` 随机路由表回收；
+  - `FifoDelivery` 改用 `Os.open(..., O_WRONLY, 0)`（无 `O_CREAT`）+ `S_ISFIFO(Os.fstat)` 校验并显式托管 fd 关闭，根治超时 unlink 后 `FileOutputStream` 误建明文配置文件落盘；
+  - `VPNService` 引入递增 `tunnelGeneration` 并将 3s 离线去抖统一回投单消费者通道串行执行 `setUnderlyingNetworks`，根治离线协程滞后覆盖已恢复 Wi-Fi 的竞态；虚拟 TUN DNS 路由固定放宽至 `dnsMode != DNSModeDisabled`；
+  - `BoxService` 补齐冷启动 `Settings.dataStore.initialize()`、`closeCommandServer` 等待 `dnsResetJob` 结束、`scheduleDnsNetworkReset` 加 `lifecycleMutex` 与 `idleModeJob` 异常隔离；`DefaultNetworkMonitor` 保留 `lastNonEmptyDnsSignature` 防空列表抖动漏刷 DNS 并在 `stop()` 清理缓存；`DebugInfoExporter` 为子进程输出流读取前置 15s 守护超时销毁；`PackageQueryManager` 禁止主线程 `runBlocking` 调 `RootClient`（改为后台异步预热防死锁）。
+- **配置管线、合并隔离与并发安全**（`RuntimeTunInjector.kt`、`RuntimeConfigHelper.kt`、`ProfileMerger.kt`、`ProfileManager.kt`、`ServiceSettingsScreen.kt`、`EditProfileViewModel.kt`、`ProfileImportHandler.kt`、`NewProfileViewModel.kt`、`ProfilesCard.kt`、`OverrideListScreen.kt`、`EditOverrideScreen.kt`）：
+  - `RuntimeTunInjector` 补齐 `hysteria2` 入站开启 `realm.port_mapping.enabled` 时的顶层 `routing_mark` 剥离、修正窄化/无出站 `ip_is_private` 漏注入并与 Go 侧完全同步 `analyzeDnsHijackCoverage`；
+  - `ProfileMerger` 隔离副配置未合并 `endpoints` 标签（防同名误路由至主配置 endpoint）；`ProfileManager.createWithConfig` 在 `mutationMutex` 内原子分配 `fileID` + 写盘 + 入库，消除新建/导入/合并并发撞文件隐患；补齐 `ProfileImportHandler` YAML/JSONC 识别与全界面 `DiagnosticRedaction` 脱敏、`EditProfileViewModel.saveChanges` 切至 `ServiceTransitions.scope`、`ServiceSettingsScreen` 允许保存空列表 `IFACE_FILTER_INCLUDE`（仅本机 `lo`）并在开机脚本移除失败时中止切模式。
+- **网络诊断与路由出口卡片全面升级**（`DiagnosticsViewModel.kt`、`DiagnosticsScreen.kt`、`ExitInfoClient.kt`、`HTTPClient.kt`、`DashboardViewModel.kt`、`Settings.kt`、`values*/strings.xml`）：
+  - `tunRootLocalProxy` 默认开启并同时支持 `mixed`/`http` 与 `socks` 本地代理识别（`BoxService` 与 `root-tun.meta` 同步记录 `local_socks`）；新增 `HTTPClient.resolveActiveProbeRouting()` 按实时运行服务解析探测路径，在 `ROOT_TUN`/`NORMAL` 缺失本地代理时立即快速报错提示而绝不静默直连物理网卡（彻底杜绝 FakeIP 15s 黑洞超时与家庭宽带 IP 误报），并在诊断页顶部展示当前真实探测路径横幅；
+  - `ExitInfoClient` 为缓存绑定路由上下文指纹（运行模式/代理端点/Clash 模式/叶子节点），`DashboardViewModel` 在切换节点或 Clash 模式后自动去抖刷新出口信息，`DiagnosticsViewModel` 在停服清缓存时同步清空旧出口 IP；修复 `parseExitInfoJson` 独立 `asn` + `org` 字段漏读、小写双字母国家码重复及 `maskIpAddress` 对 `::ffff:a.b.c.d` 内嵌 IPv4 未打码泄漏；
+  - `DiagnosticsViewModel` 强化域名提取器 `extractLookupHost`（兼容大写协议头、剥离 `user:pass@` 防凭据泄露、`?query`/`#hash` 与 `[IPv6]:port`）、支持 `::ffff:198.18.x.x` 与当前配置自定义 `fakeip` 网段识别、在系统 DNS 绕过核心（未运行 / 仅代理模式 / 绕过 Root）时展示明确提示，并拒绝将 Captive Portal 的 HTTP `302` 重定向误判为连通（同时保留失败 HTTP 状态码与耗时展示）。
+- Android 单测扩展至 **21 类 201 例**（0 失败 0 跳过，中英文字符串 100% 对齐）。
+
+**本地验证、重编与真机实测结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/` 通过（`26.281s`）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；无 tag / 默认 tags / `android/arm64` / `darwin/arm64` / `windows/amd64` 全部编译通过；`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **逐字节零 diff**。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 27M、`libbox-legacy.aar` 22M、`libboxcore.so` 5.8K）；`spotlessCheck`、三渠道（`other`/`play`/`otherLegacy`）Kotlin 编译、21 类 201 例单测、`:app:assembleOtherDebug`（113M）与 `:app:assembleOtherRelease`（36M，R8 + `lintVitalOtherRelease` + 签名）全部通过。
+- 真机 ADB 实测（`adb install -r` 覆盖安装 Release APK，设备 `c7d79587`，Android 17 / API 37）：
+  - 启动 `RootTunService` 后，旧版遗留的 `/data/user/0/io.narabox.android/files/root-tun.shared-dirty` 被子 shell 隔离后的清扫脚本成功清除且不再重生，`startup.fifo` / `runtime-root.json` 零残留；
+  - UID 2000 实测 `www.gstatic.com`（FakeIP `2001:2::1d` → `HTTP 204`）、`api.x.com`（FakeIP `2001:2::a` → 按域名直拨）、`www.baidu.com`（国内真实 IP `32.5ms` + `found reverse mapped domain`）全部正常，`narabox-dns-v6blk` `fe80::/10` UDP/53 `REJECT` 计数由 `2` 增至 `6`（`RETURN` 为 `0`），`sing-box-local-11` UDP/53 `DNAT` 计数由 `20` 增至 `24`；
+  - 网络诊断本地代理（`127.0.0.1:7894`）实测 Google `204`、Cloudflare `204`、GitHub `200` 及 `api.ip.sb`（`AS199524 · G-Core Labs S.A. · SG`）全部毫秒级返回；裸 `SIGHUP` 安全输出 `SIGHUP reload skipped: ... no reload configuration payload staged` 不崩不退；`SIGTERM` 停服后 `iptables`/`ip6tables` 与 `ip rule` / `ip -6 rule` 100% 零残留，重启服务立即恢复 `HTTP 204`（`0.28s`），`logcat` 零崩溃。
+
+## 2026-12-29 — 第二十三轮 连接安全性与高负载性能内核层增强及对抗性审计全面修复（零侵入上游核心）
+
+**sing-box `v1.15.0-beta.7` / `sing-tun v0.9.7` / `Go 1.27.5` / `sing-ffi v0.1.0-beta.9` 兼容性核查结论**
+- 逐项核查并确认：`experimental/libbox/pidfd_android.go` 与 Go `1.27.5` 已禁用/保护 Android `pidfd`（无需工具链补丁）；`sing-ffi v0.1.0-beta.9` 已自动为 `libbox.so` 注入 `--pack-dyn-relocs=android`；`PlatformInterfaceWrapper.clearDNSCache()` 在非 Root Android 上保持空实现符合上游与零 Root 副作用契约；`VPNService` 运行于主进程故原生关停超时采用有界线程兜底而非 `Process.killProcess`。
+- 源码发现的关键真问题：`sing-box 1.15` `protocol/tun/inbound.go:651` 对发往默认 `t.dnsHijackAddress` 的 TCP 连接无视端口一律标记 `Protocol = dns`，导致 Android Opportunistic Private DNS（TCP/853）TLS ClientHello 落入明文 DNS 劫持解析器挂起超时。
+
+**Go 核心（`experimental/naraboxroot/`、`experimental/libbox/memory_narabox_*.go`、`experimental/libbox/narabox_helpers.go`）**
+- **Bionic 原生堆页回收与无断连 DNS 重置**（`naraboxroot/memory_android.go`、`memory_other.go`、`libbox/memory_narabox_android.go`、`memory_narabox_other.go`、`libbox/narabox_helpers.go`、`naraboxroot/service.go`、`sys.go`）：
+  - 单点实现 `PurgeNativeMemory(aggressive)`（`dlsym(RTLD_DEFAULT, "mallopt")` + `pthread_once` + 原子缓存不支持选项避免 API 26–33 重复无效调用），接入 `idleHeapTrimmer` 与 `DevicePause()`（移至 `reloadMu` 锁外执行防阻塞重载/停服），并通过非上游文件导出 `libbox.purgeMemory(aggressive)`；
+  - 在 `experimental/libbox/narabox_helpers.go` 新增 `CommandServer.ResetDNS()`（仅调 `Router().ResetNetwork()` 重置 DNS 传输与 HTTP 客户端，不调用 `ConnectionManager.CloseAll()`），根治同接口 DNS 变更误杀活跃 TCP/UDP 连接。
+- **FIFO 零落盘防死锁、DNS 证明门控、非 DNS IPv6 阻断、多 TUN `IFF_UP` 与 `RLIMIT_NOFILE` 提升**（`naraboxroot/dns_config.go`、`dns_hijack.go`、`run.go`、`service.go`）：
+  - `readConfigFromPathContext` 支持 `ctx`/10s 超时解阻塞（自配对 `O_WRONLY|O_NONBLOCK` 唤醒防 `SIGTERM` 永久死锁）、`f.Stat()` 防 `Lstat->Open` TOCTOU、`>32 MiB` 明确报错与 0 字节 FIFO 拒载，并新增 `--fallback-config-file` 在 FIFO 降级时读后即删；
+  - `analyzeRouteDnsHijack` 按顺序追踪 `seenSniff`、前置终止规则短路、任意窄化条件键、嵌套 `logical` `and`/`or`、未命名 TUN `inbound` 与开区间 `port_range`；显式 `dns_address` 无论 `route.rules` 是否为空，只要无可达 UDP/53 `hijack-dns` 覆盖即拒绝黑洞 DNAT；
+  - `narabox-v6-blk` 改为检查全部 TUN IPv6 互斥、增加端口 53 `RETURN` 严守“仅阻断非 DNS IPv6”且不遮蔽 `narabox-dns-v6blk`、安装失败 Fail-Closed 返回错误，并在 `naraboxRootHandler` 缓存 `lastGoodBlockIPv6Data` 根治跨层重载回滚标志位分叉；
+  - `verifyTunInterfaceUp()` 提前至 `setupDnsHijack` 之前，遍历全部非 `netns` TUN 网卡且不吞解析错；启动时提升 `RLIMIT_NOFILE` 至 `65536`（双失败打告警）。
+- Go 单测扩展至 **84 例**（`hardening_test.go` 覆盖 FIFO 取消/空包/fallback unlink、DNS 证明门控对抗用例、`netns`/多 TUN/解析错 `verifyTunInterfaceUp`、`narabox-v6-blk` 端口 53 放行/Fail-Closed/多 TUN 互斥等）。
+
+**Android 客户端（`clients/android`）**
+- **VPN 防泄露、无断连 DNS 刷新与自愈**（`VPNService.kt`、`ProxyService.kt`、`BoxService.kt`、`DefaultNetworkListener.kt`、`DefaultNetworkMonitor.kt`）：
+  - `VPNService` 新增 `UnderlyingNetworkMode`（API 28 显式绑定、API 29+ `FollowSystemDefault`、3s 离线 `emptyArray()` Fail-Closed），改为 `CONFLATED` 异步串行通道实时回读 `defaultNetwork` 并在锁外执行 Binder IPC（防陈旧网络覆盖与主线程 ANR），`DefaultNetworkMonitor` 回调同步过滤 `::isVPN` 与引用校验清理 observer；
+  - `VPNService.openTun()` 仅对落入 TUN 自身前缀的虚拟 DNS 显式 Pinning `/32` & `/128`（绝不劫持外部 `dns_address`）；`computeFdWatermark()` 改用 `Long` 算术根治高 `RLIMIT_NOFILE` 整型溢出；
+  - `BoxService.serviceReload0()` 重载前强制 `checkConfig` 零断连预检并在 `startOrReloadService` 成功后才原子提交 `activeVpnLocalHttpProxy`/`activeNormalHttpProxy`/`lastGoodContent`（防失败污染）；`closeCommandServer()` 8s 有界超时；`onTrimMemory` 增加运行态守卫与开机前 15s 冷却修复；`DefaultNetworkListener` 监听 `onLinkPropertiesChanged` 并在同接口 DNS 变化时调用无断连的 `server.resetDNS()`。
+- **配置注入安全与 Root FIFO 零落盘**（`RuntimeTunInjector.kt`、`RootDaemonController.kt`、`HTTPClient.kt`、`ServiceSettingsScreen.kt`、`SettingsKey.kt`、`Settings.kt`、`scripts/build_core.sh`）：
+  - `RuntimeTunInjector` 仅在有效 `dns_mode == "hijack"` 时且仅检查首个 `hijack-dns` 之前的无窄化规则，稳定在 `route.rules[0]` 前置虚拟 TUN DNS TCP/853 `reject`（修复被 `hijack-dns` 之后旧 853 规则短路的问题）；移除会破坏 IPv6-only 蜂窝 NAT64 的 `64:ff9b::/96` 排除；收紧 `isValidInterfaceName()`、`IFACE_FILTER_INCLUDE` 空集保底 `["lo"]`、`mixed` 端口避开 `clash_api`、同步强化 `analyzeDnsHijackCoverage()`；
+  - `RootDaemonController` 为 `isCommandSocketReady()` 启用独立 `AbortPolicy` 探测池（防止 `CallerRunsPolicy` 击穿 1.5s 超时并移除 `connect()` 前无效 `soTimeout`）；`FifoDelivery` 幂等清理并关闭已开写流、启动 FIFO 超时放宽至 10s、`reload()` 增加 `reloadMutex` 与 `--fallback-config-file` 对齐及内存缓存 `cachedLocalHttpProxy`；`ServiceSettingsScreen` 提供 Root 非 DNS IPv6 阻断开关；`build_core.sh` 为 `libboxcore.so` 增加 `-Wl,--pack-dyn-relocs=android`。
+- Android 单测扩展至 **21 类 197 例**（0 失败 0 跳过，新增 `VpnHardeningPolicyTest.kt` 及全面对抗性回归用例）。
+
+**本地验证、重编与真机实测结果**
+- Go：`gofmt` clean、`go vet` 通过、`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/` 通过（25.951s，84 例）、`go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过；`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **逐字节零 diff**；`sing-box check` 校验通过。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 重编通过（`libbox.aar` 27M、`libbox-legacy.aar` 22M、`libboxcore.so` 5.8K）；`spotlessCheck`、三渠道 Debug 编译、21 类 197 例单测及 `:app:assembleOtherRelease`（5m 23s，R8 + `lintVitalOtherRelease` + 签名，Release APK 36M）全部通过。
+- 真机 ADB 实测（`adb install -r` 覆盖安装终版 Release APK，设备 `c7d79587`，Android 17 / API 37）：
+  - `narabox-root`（PID `32154`）以 `--config-file .../startup.fifo --reload-fifo .../reload.fifo --fallback-config-file .../reload-fallback.json` 稳定运行（`sing-box started (5.04s)`），`RLIMIT_NOFILE` 为 `524287/524288`，`startup.fifo` 立即 unlink、`runtime-root.json` 零残留、`root-tun.meta` 仅存 `local_proxy=127.0.0.1:7894`；
+  - `root-stderr.log` 实证 `router: match[1] => sniff`（启动与重载后均一致），证明即使在已含后置 `port: 853` 规则的覆写脚本下，虚拟 TUN DNS 853 拒接规则也已真实前置到 `route.rules[0]` 生效；
+  - 实测 `SIGUSR1` → `SIGUSR2`（验证锁外 `FreeOSMemory` + Bionic `mallopt` 原生堆回收）及 `SERVICE_RELOAD` 经 `reload.fifo` 热重载（同 PID `32154`，`sing-box started (5.24s)`，重载后 `reload.fifo` 与 `reload-fallback.json` 及 `runtime-root.json` 均无残留），重载前后代理出站与 TUN 转发均正常、`logcat` 零崩溃。
+
 ## 2026-12-28 — 升级上游基线至 `v1.15.0-beta.7` 并同步分支名
 
 **分支与备份**

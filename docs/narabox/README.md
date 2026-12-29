@@ -4,15 +4,15 @@
 
 本仓库（`origin` = `https://github.com/EsquireProud547/sing-box.git`，`upstream` = `https://github.com/SagerNet/sing-box.git`）是上游 sing-box 的 fork，服务于 **NaraBox** Android 客户端（applicationId：`io.narabox.android`）。
 
-当前上游基线为 **`v1.15.0-beta.6`**，开发分支为 `feat/android-1.15.0-beta.6`。相对上游，本 fork 的核心增量很小且刻意保持克制：
+当前上游基线为 **`v1.15.0-beta.7`**，开发分支为 `feat/1.15.0-beta.7`。相对上游，本 fork 的核心增量很小且刻意保持克制：
 
-- 新增隐藏子命令 **`sing-box narabox-root`**（仅 `linux` build tag）：在 Android Root（`su`）环境下作为独立 TUN 守护进程运行，复用上游 `daemon.StartedService` 的 gRPC 控制面，并接管 DNS 劫持 iptables 规则。核心实现位于共享包 `experimental/naraboxroot/`（`cmd/sing-box/cmd_narabox_root.go` 为薄 cobra 入口），同时通过 `experimental/libbox/narabox_root_android.go` 在 `libbox.so` 中导出 C 入口 `narabox_run_root`，由 5.8 KB 轻量 C 启动器（`clients/android/scripts/narabox_launcher.c` 编译为 `libboxcore.so`）`dlopen` 调用，避免在 APK 中打包两份完整 Go 核心。
-- 调整 `experimental/libbox/ffi.json`：保持 `build.tags` 与上游 `v1.15.0-beta.6` 完全一致（不再额外加入 `with_gvisor`），仅将 NDK 版本提取为 `${NDK_VERSION}` 变量供脚本注入。
-- 调整 `experimental/libbox/command_socket_override.go` + `command_socket_unix.go`：新增 `SetCommandSocketPath` 覆盖本地命令客户端拨号路径，供 Root TUN 切换到 `<filesDir>/root-tun/command.sock`（默认空值完全保持上游行为）。
-- 将 `clients/android` 子模块指向个人 fork `EsquireProud547/sing-box-for-android`，承载 Root TUN 生命周期与配置覆写流水线。
+- 新增隐藏子命令 **`sing-box narabox-root`**（仅 `linux` build tag）：在 Android Root（`su`）环境下作为独立 TUN 守护进程运行，复用上游 `daemon.StartedService` 的 gRPC 控制面，并接管 DNS 劫持、IPv6 防泄漏与 FIFO 零落盘配置投递。核心实现位于共享包 `experimental/naraboxroot/`（`cmd/sing-box/cmd_narabox_root.go` 为薄 cobra 入口），同时通过 `experimental/libbox/narabox_root_android.go` 在 `libbox.so` 中导出 C 入口 `narabox_run_root`，由 5.8 KB 轻量 C 启动器（`clients/android/scripts/narabox_launcher.c` 编译为 `libboxcore.so`）`dlopen` 调用，避免在 APK 中打包两份完整 Go 核心。
+- 调整 `experimental/libbox/ffi.json`：保持 `build.tags` 与上游 `v1.15.0-beta.7` 完全一致（不再额外加入 `with_gvisor`），仅将 NDK 版本提取为 `${NDK_VERSION}` 变量供脚本注入。
+- 补充独立 libbox 扩展文件 `experimental/libbox/memory_narabox_*.go`（Bionic 原生堆页回收 `purgeMemory`）与 `experimental/libbox/narabox_helpers.go`（无断连 DNS 刷新 `CommandServer.ResetDNS()`），以及最小补丁 `command_socket_override.go` + `command_socket_unix.go`（`SetCommandSocketPath` 供 Root TUN 切换到 `<filesDir>/root-tun/command.sock`，默认空值完全保持上游行为）。
+- 将 `clients/android` 子模块指向个人 fork `EsquireProud547/sing-box-for-android`，承载 Root TUN 生命周期、配置覆写流水线、网络诊断与本地备份迁移。
 
-**上游功能零触碰承诺（2026-12-23 起生效）**：
-- Go 侧 `option/` 与 `route/` 目录与上游 `v1.15.0-beta.6` **完全一致（0 字节差异）**，`FindProcess` 保持上游 `bool` 类型。Root TUN 的进程查找由 `narabox-root` 不注册 `PlatformInterface` 天然隔离。
+**上游功能零触碰承诺**：
+- Go 侧 `option/`、`route/`、`daemon/`、`protocol/` 与 `.github/` 目录与上游 `v1.15.0-beta.7` **完全一致（0 字节差异）**，`FindProcess` 保持上游 `bool` 类型。Root TUN 的进程查找由 `narabox-root` 不注册 `PlatformInterface` 天然隔离。
 - Android 侧 VPN / NORMAL 模式在无自定义覆写、无显式调参时**原样透传配置字节**，`auto_redirect` 与按应用代理由 libbox 原生 `OverrideOptions` 处理（与上游 `daemon/instance.go` 一致）；默认订阅更新也使用上游 libbox HTTP 客户端。
 
 > 除上述内容外的全部协议、路由、DNS、TUN、TProxy 能力均来自上游。开发时严禁把这些定制扩散到普通 VPN / libbox 模式中。
@@ -22,9 +22,9 @@
 | 路径 | 说明 | 是否初始化 |
 | --- | --- | --- |
 | `cmd/sing-box/cmd_narabox_root.go` | `narabox-root` 薄 cobra 入口（委托 `experimental/naraboxroot.Run`） | 主仓代码（仅 `linux` tag） |
-| `experimental/naraboxroot/` | `narabox-root` 共享核心实现：`run.go`（生命周期/锁/信号/参数）、`service.go`（gRPC handler 与回滚）、`dns_config.go`（DNS 配置纯函数）、`dns_hijack.go`（iptables/netlink 安装清理）、`sys.go`（看门狗与 `chownRecursive`）、`cgo_export_android.go`（`libbox.so` C 导出入口 `narabox_run_root`）及配套单元/加固测试 | 主仓代码（仅 `linux` / `android && cgo` tag） |
-| `experimental/libbox/ffi.json`、`narabox_root_android.go`、`command_socket_override.go`、`command_socket_unix.go`、`command_socket_override_test.go` | libbox 构建配置、`narabox_run_root` 符号引入与最小拨号路径补丁（`SetCommandSocketPath`） | 主仓代码（仅 `command_socket_unix.go` 与 `ffi.json` 触碰上游文件） |
-| `clients/android` | NaraBox Android 客户端（Git 子模块，独立仓库与提交历史） | 已初始化（fork 分支 `feat/1.15.0-beta.6`） |
+| `experimental/naraboxroot/` | `narabox-root` 共享核心实现：`run.go`（生命周期/锁/信号/FIFO/参数）、`service.go`（gRPC handler 与回滚）、`dns_config.go`（DNS 配置纯函数）、`dns_hijack.go`（7 链 iptables/netlink 安装清理）、`sys.go`（看门狗、2 MiB 日志截断与 `chownRecursive`）、`memory_android.go`/`memory_other.go`（Bionic 内存回收）、`cgo_export_android.go`（`libbox.so` C 导出入口 `narabox_run_root`）及配套单元/加固测试 | 主仓代码（仅 `linux` / `android && cgo` tag） |
+| `experimental/libbox/ffi.json`、`narabox_root_android.go`、`memory_narabox_*.go`、`narabox_helpers.go`、`command_socket_override.go`、`command_socket_unix.go`、`command_socket_override_test.go` | libbox 构建配置、`narabox_run_root` 符号引入、原生内存回收、`ResetDNS()` 与最小拨号路径补丁（`SetCommandSocketPath`） | 主仓代码（仅 `command_socket_unix.go` 与 `ffi.json` 触碰上游文件） |
+| `clients/android` | NaraBox Android 客户端（Git 子模块，独立仓库与提交历史） | 已初始化（fork 分支 `feat/1.15.0-beta.7`） |
 | `clients/apple`、`clients/desktop`、`clients/windows` | 上游客户端子模块 | **空目录（未初始化）**，日常开发无需拉取 |
 
 克隆/更新建议：
@@ -79,7 +79,7 @@ cd /path/to/sing-box
 ./clients/android/scripts/build_core.sh
 
 # 可通过环境变量覆盖版本号和 NDK
-VERSION=1.15.0-beta.6 NDK_VERSION=28.0.13004108 ./clients/android/scripts/build_core.sh
+VERSION=1.15.0-beta.7 NDK_VERSION=28.0.13004108 ./clients/android/scripts/build_core.sh
 ```
 
 ### 4.3 构建 Android APK
@@ -97,7 +97,7 @@ cd clients/android
 ./gradlew :app:assembleOtherRelease
 ```
 
-APK 输出在 `clients/android/app/build/outputs/apk/other/release/`，文件名形如 `NaraBox-1.15.0-beta.6-arm64-v8a.apk`（Gradle 的 `fileName.replace("-release", "")` 会去掉 `-release` 后缀；`arm64-v8a` 与 `universal` 仅含 arm64 ABI，内容一致）。（release 使用 R8 `isMinifyEnabled=true` + release 签名；debug 输出在 `.../other/debug/`，文件名保留 `-debug` 后缀。）三个 flavor 的区别见 [android.md](android.md)。
+APK 输出在 `clients/android/app/build/outputs/apk/other/release/`，文件名形如 `NaraBox-1.15.0-beta.7-arm64-v8a.apk`（Gradle 的 `fileName.replace("-release", "")` 会去掉 `-release` 后缀；`arm64-v8a` 与 `universal` 仅含 arm64 ABI，内容一致）。（release 使用 R8 `isMinifyEnabled=true` + release 签名；debug 输出在 `.../other/debug/`，文件名保留 `-debug` 后缀。）三个 flavor 的区别见 [android.md](android.md)。
 
 > 本机内存提示：当前开发机内存约 6.6GB，而默认 `gradle.properties` 堆配置偏大，若一次并行构建多个 release 变体（R8 压缩阶段）容易 OOM 杀掉 Gradle daemon。遇到 OOM 时加上低内存参数串行跑：
 > ```bash
@@ -110,7 +110,7 @@ APK 输出在 `clients/android/app/build/outputs/apk/other/release/`，文件名
 
 ```bash
 # 1. 定制代码格式/vet/竞态单元测试（在仓库根目录）
-gofmt -l cmd/sing-box experimental/naraboxroot experimental/libbox/command_socket_*.go experimental/libbox/narabox_root_android.go
+gofmt -l cmd/sing-box experimental/naraboxroot experimental/libbox/command_socket_*.go experimental/libbox/narabox_root_android.go experimental/libbox/memory_narabox_*.go experimental/libbox/narabox_helpers.go
 go vet ./cmd/sing-box/ ./experimental/naraboxroot/
 go test -race ./experimental/naraboxroot/ ./cmd/sing-box/
 
