@@ -17,6 +17,9 @@ func narabox_run_root(argc C.int, argv **C.char) C.int {
 		rawArgs := unsafe.Slice(argv, int(argc))
 		args = make([]string, 0, len(rawArgs)-1)
 		for _, raw := range rawArgs[1:] {
+			if raw == nil {
+				break
+			}
 			args = append(args, C.GoString(raw))
 		}
 	}

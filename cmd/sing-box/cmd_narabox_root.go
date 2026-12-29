@@ -27,9 +27,10 @@ var (
 )
 
 var commandNaraboxRoot = &cobra.Command{
-	Use:    "narabox-root",
-	Short:  "Run sing-box as NaraBox root TUN daemon",
-	Hidden: true,
+	Use:              "narabox-root",
+	Short:            "Run sing-box as NaraBox root TUN daemon",
+	Hidden:           true,
+	PersistentPreRun: func(*cobra.Command, []string) {},
 	Run: func(cmd *cobra.Command, args []string) {
 		configPath := naraboxConfigFile
 		explicitFlag := naraboxConfigFile != "" || cmd.Flags().Changed("config-file")

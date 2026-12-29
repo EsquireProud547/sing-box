@@ -2701,3 +2701,91 @@ func TestFlushAndroidDnsCacheCachesUnsupportedNdc(t *testing.T) {
 	linesAfter := strings.Split(strings.TrimSpace(string(mustReadFile(t, ndcLog))), "\n")
 	require.Len(t, linesAfter, 2)
 }
+
+func TestHasActiveDnsHijackExcludesIPv6DataBlockOnly(t *testing.T) {
+	handler := &naraboxRootHandler{}
+	handler.dnsHijack.v6DataBlockActive = true
+	require.False(t, handler.hasActiveDnsHijack(), "non-DNS IPv6 data block alone must not suppress DNS cache flush when DNS hijack is disabled")
+
+	handler.dnsHijack.v4Active = true
+	require.True(t, handler.hasActiveDnsHijack())
+}
+
+func TestBaseDirFileHelpersRejectPlantedFIFOWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "planted.fifo")
+	require.NoError(t, unix.Mkfifo(fifoPath, 0o600))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		err := writeRegularFileNoFollow(fifoPath, []byte("test"), 0o600)
+		require.Error(t, err)
+
+		_, err = readSmallRegularFileNoFollow(fifoPath, 64)
+		require.Error(t, err)
+
+		h := rootDnsHijack{rulesFile: fifoPath}
+		require.False(t, h.cleanupPersistedRulesFile())
+		require.True(t, h.persistedRulesUnreadable)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("baseDir file helpers blocked on planted FIFO")
+	}
+}
+
+func TestInstallV6DataBlockDirtyCleansUpPreviouslyInstalledHijack(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+		v6DataBlockDirty: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"address": ["172.19.0.1/30"],
+			"auto_redirect": true
+		}]
+	}`)
+	err := h.setupForOSWithOptions(context.Background(), cfg, 10000, true, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "previous ipv6 data block cleanup did not complete")
+	require.False(t, h.v6BlockActive, "v6BlockActive must be rolled back when installV6DataBlock fails on v6DataBlockDirty")
+	require.False(t, h.autoRedirectHijackActive)
+}
+
+func TestNonAndroidNFTablesAutoRedirectSkipsPhantomTProxyPostGuard(t *testing.T) {
+	dir := t.TempDir()
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+	t.Setenv("DISABLE_NFTABLES", "")
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+			"auto_route": true,
+			"auto_redirect": true
+		}]
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), cfg, 10000, false, false))
+	logStr := string(mustReadFile(t, ip6Log))
+	require.NotContains(t, logStr, "--mark 0x1/0xffffffff", "non-Android nftables auto_redirect must not install phantom tproxyMark 0x1 DROP rule")
+}

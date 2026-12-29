@@ -151,6 +151,7 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 			return nil
 		}
 		if r.v6DataBlockDirty {
+			r.cleanup()
 			return E.New("previous ipv6 data block cleanup did not complete")
 		}
 		if !wantDnsHijack && primaryTunInfo.unsupportedFilters {
@@ -200,7 +201,9 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
 		if r.ip6tablesPath != "" {
-			exemptions, inputMarkExemption, tproxyMarkExemption := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, cfg.tunAddr6.IsValid())
+			disableNFTables, parseErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
+			enableTProxy := cfg.tunAddr6.IsValid() && (isAndroid || (parseErr == nil && disableNFTables))
+			exemptions, inputMarkExemption, tproxyMarkExemption := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, enableTProxy)
 			tunIface := ""
 			if cfg.dns6.IsValid() {
 				tunIface = cfg.ifaceName
@@ -515,6 +518,11 @@ func (r *rootDnsHijack) setupIPv4(ctx context.Context, tunLink netlink.Link, dns
 				if ctx.Err() != nil || isIptablesLockError(err) {
 					return E.Cause(err, "setup ipv4 external dns mangle")
 				}
+				if !deleteChainFully(r.iptablesPath, "mangle", "OUTPUT", naraboxDnsMarkChain) {
+					r.v4MangleDirty = true
+					r.writeDirtyFile()
+					return E.Cause(err, "cleanup ipv4 external dns mangle before fallback")
+				}
 				if mark == 0 {
 					return E.Cause(err, "external ipv4 dns_address requires route.default_mark or iptable_mangle to avoid routing loop")
 				}
@@ -588,6 +596,11 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 			if err := r.setupExternalDnsMangle(ctx, r.ip6tablesPath, true, mark, dnsMark, appUID, exemptUID0, excludedRanges, skipLinkLocal); err != nil {
 				if ctx.Err() != nil || isIptablesLockError(err) {
 					return E.Cause(err, "setup ipv6 external dns mangle")
+				}
+				if !deleteChainFully(r.ip6tablesPath, "mangle", "OUTPUT", naraboxDnsMarkChain) {
+					r.v6MangleDirty = true
+					r.writeDirtyFile()
+					return E.Cause(err, "cleanup ipv6 external dns mangle before fallback")
 				}
 				if mark == 0 {
 					return E.Cause(err, "external ipv6 dns_address requires route.default_mark or ip6table_mangle to avoid routing loop")
@@ -1356,7 +1369,7 @@ func (r *rootDnsHijack) saveRulesFile() {
 }
 
 func writeRegularFileNoFollow(path string, data []byte, perm os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, perm)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW|unix.O_NONBLOCK, perm)
 	if err != nil {
 		return err
 	}
@@ -1379,7 +1392,7 @@ func (r *rootDnsHijack) cleanupPersistedRulesFile() bool {
 	if r.rulesFile == "" {
 		return true
 	}
-	f, err := os.OpenFile(r.rulesFile, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(r.rulesFile, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			r.uncleanedPersistedRules = nil

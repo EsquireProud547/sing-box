@@ -295,7 +295,7 @@ func readConfigFromPathContext(parent context.Context, path string, timeout time
 	}
 	// Unlink the FIFO node right after opening so the path vanishes from disk immediately,
 	// verifying inode identity so a concurrently replaced FIFO is never unlinked.
-	if curInfo, curErr := os.Lstat(path); curErr == nil && curInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(info, curInfo) {
+	if curInfo, curErr := os.Lstat(path); curErr == nil && curInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(st, curInfo) {
 		_ = os.Remove(path)
 	}
 
@@ -321,7 +321,7 @@ func readConfigFromPathContext(parent context.Context, path string, timeout time
 }
 
 func readSmallRegularFileNoFollow(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -592,8 +592,8 @@ func Run(opts Options) error {
 			if runtimeLimit > math.MaxInt64 {
 				runtimeLimit = math.MaxInt64
 			}
-			runtimeDebug.SetMemoryLimit(int64(runtimeLimit))
-			defer runtimeDebug.SetMemoryLimit(math.MaxInt64)
+			prevLimit := runtimeDebug.SetMemoryLimit(int64(runtimeLimit))
+			defer runtimeDebug.SetMemoryLimit(prevLimit)
 		}
 	}
 
@@ -707,6 +707,43 @@ func Run(opts Options) error {
 		_ = grpcServer.Serve(listener)
 	}()
 
+	watchdogWakeChan := make(chan struct{}, 1)
+
+	// Single reload worker coalesces burst SIGHUP signals (1 in-flight + at most 1 queued)
+	// without spawning unbounded goroutines or blocking SIGTERM/ServiceStop.
+	reloadWorkChan := make(chan struct{}, 1)
+	go runReloadWorker(ctx, reloadWorkChan, func(reloadCtx context.Context) error {
+		if reloadErr := handler.ServiceReload(reloadCtx); reloadErr != nil {
+			if errors.Is(reloadErr, errNoReloadConfigPayload) {
+				log.StdLogger().Warn("SIGHUP reload skipped: ", reloadErr)
+				return nil
+			}
+			log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
+			return reloadErr
+		}
+		return nil
+	})
+
+	applyPendingPause := func() {
+		switch pendingPause.Swap(0) {
+		case 1:
+			handler.DevicePause()
+		case 2:
+			handler.DeviceWake()
+			select {
+			case watchdogWakeChan <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	// Mark startup complete and launch pause worker BEFORE publishing command.sock so a
+	// client polling command.sock cannot send SIGHUP/SIGUSR1 into the "during startup" window.
+	startupDone.Store(true)
+	// Handle Doze pause/wake transitions on a dedicated worker so waiting on reloadMu
+	// during an in-flight reload never blocks the main event loop from handling stop signals.
+	go runPauseWorker(ctx, pauseNotify, applyPendingPause)
+
 	if ctx.Err() != nil {
 		grpcServer.Stop()
 		if stopped, stopErr := startupInterrupted(); stopped {
@@ -723,7 +760,6 @@ func Run(opts Options) error {
 	// SIGKILL of app process), stop cleanly so TUN/iptables rules do not outlive the app forever.
 	// Piggyback post-burst/post-load idle heap trimming and stderr log capping onto the same tick
 	// (zero extra goroutines/timers).
-	watchdogWakeChan := make(chan struct{}, 1)
 	if runtime.GOOS == "android" && opts.UID >= 0 {
 		var heapTrimmer idleHeapTrimmer
 		go runAppUIDWatchdogWithHooks(ctx, opts.UID, handler.desiredPaused.Load, watchdogWakeChan, func() {
@@ -751,21 +787,6 @@ func Run(opts Options) error {
 			_ = handler.ServiceStop()
 		})
 	}
-
-	// Single reload worker coalesces burst SIGHUP signals (1 in-flight + at most 1 queued)
-	// without spawning unbounded goroutines or blocking SIGTERM/ServiceStop.
-	reloadWorkChan := make(chan struct{}, 1)
-	go runReloadWorker(ctx, reloadWorkChan, func(reloadCtx context.Context) error {
-		if reloadErr := handler.ServiceReload(reloadCtx); reloadErr != nil {
-			if errors.Is(reloadErr, errNoReloadConfigPayload) {
-				log.StdLogger().Warn("SIGHUP reload skipped: ", reloadErr)
-				return nil
-			}
-			log.StdLogger().Error(E.Cause(reloadErr, "reload root tun service"))
-			return reloadErr
-		}
-		return nil
-	})
 
 	cleanup := func() {
 		handler.stopping.Store(true)
@@ -795,23 +816,6 @@ func Run(opts Options) error {
 		}
 	}
 
-	applyPendingPause := func() {
-		switch pendingPause.Swap(0) {
-		case 1:
-			handler.DevicePause()
-		case 2:
-			handler.DeviceWake()
-			select {
-			case watchdogWakeChan <- struct{}{}:
-			default:
-			}
-		}
-	}
-
-	startupDone.Store(true)
-	// Handle Doze pause/wake transitions on a dedicated worker so waiting on reloadMu
-	// during an in-flight reload never blocks the main event loop from handling stop signals.
-	go runPauseWorker(ctx, pauseNotify, applyPendingPause)
 	for {
 		select {
 		case <-handler.stopChan:

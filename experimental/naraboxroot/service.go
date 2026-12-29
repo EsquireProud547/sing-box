@@ -96,7 +96,7 @@ func (h *naraboxRootHandler) cleanupDnsHijackIfNeeded() {
 func (h *naraboxRootHandler) hasActiveDnsHijack() bool {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
-	return h.dnsHijack.v4Active || h.dnsHijack.v6NatActive || h.dnsHijack.v6BlockActive || h.dnsHijack.v6PostGuardActive || h.dnsHijack.v6DataBlockActive || h.dnsHijack.autoRedirectHijackActive
+	return h.dnsHijack.v4Active || h.dnsHijack.v6NatActive || h.dnsHijack.v6BlockActive || h.dnsHijack.v6PostGuardActive || h.dnsHijack.autoRedirectHijackActive
 }
 
 func (h *naraboxRootHandler) WriteDebugMessage(message string) {
