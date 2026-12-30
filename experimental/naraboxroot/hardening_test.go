@@ -2950,3 +2950,134 @@ func TestDeviceWakeNotBlockedByDevicePauseReclamation(t *testing.T) {
 	close(unblock)
 	require.Eventually(t, func() bool { return !handler.pausePurgeInFlight.Load() }, 2*time.Second, 10*time.Millisecond)
 }
+
+func TestV6DataBlockBlocksPort53WhenDnsHijackDisabledAndInstallsForwardChain(t *testing.T) {
+	dir := t.TempDir()
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "narabox",
+			"address": ["172.19.0.1/30"],
+			"auto_route": true,
+			"auto_redirect": true,
+			"dns_mode": "disabled"
+		}]
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), cfg, 10350, true, true))
+	require.True(t, h.v6DataBlockActive)
+	require.True(t, h.v6DataBlockFwdActive)
+	logStr := string(mustReadFile(t, ip6Log))
+	require.NotContains(t, logStr, "narabox-v6-blk -p udp --dport 53 -j RETURN", "must not allow IPv6 port 53 when narabox-dns-v6blk is inactive")
+	require.NotContains(t, logStr, "narabox-v6-blk -p tcp --dport 53 -j RETURN", "must not allow IPv6 port 53 when narabox-dns-v6blk is inactive")
+	require.Contains(t, logStr, "-t filter -I FORWARD 1 -j narabox-v6-blk-fwd", "must install filter FORWARD kill-switch chain for tethering")
+	require.NotContains(t, logStr, "narabox-v6-blk-fwd -m owner", "FORWARD chain must never emit xt_owner rules")
+	delFwd := buildIptablesDeleteChainScript("filter", "FORWARD", naraboxV6DataBlockFwdChain)
+	require.Contains(t, delFwd, "-D FORWARD -j narabox-v6-blk-fwd")
+	h.cleanup()
+	require.False(t, h.v6DataBlockActive)
+	require.False(t, h.v6DataBlockFwdActive)
+}
+
+func TestV6DataBlockFailsClosedWhenIp6tablesMissing(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	t.Setenv("PATH", dir)
+	// Ensure /system/bin/ip6tables isn't accidentally picked on Linux host.
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"address": ["172.19.0.1/30"],
+			"dns_mode": "disabled"
+		}]
+	}`)
+	if resolveBinary("/system/bin/ip6tables", "ip6tables") == "" {
+		err := h.setupForOSWithOptions(context.Background(), cfg, 10350, true, true)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "ip6tables binary not found")
+	}
+}
+
+func TestRedirectStderrNoFollowRejectsSymlinkAndFifo(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real-target.txt")
+	require.NoError(t, os.WriteFile(target, []byte("secret"), 0o600))
+
+	sym := filepath.Join(dir, "symlink.log")
+	require.NoError(t, os.Symlink(target, sym))
+	require.Error(t, redirectStderrNoFollow(sym, -1, -1))
+
+	symDir := filepath.Join(dir, "symdir")
+	require.NoError(t, os.Symlink(dir, symDir))
+	require.Error(t, redirectStderrNoFollow(filepath.Join(symDir, "out.log"), -1, -1))
+
+	fifo := filepath.Join(dir, "planted.fifo")
+	require.NoError(t, unix.Mkfifo(fifo, 0o600))
+	require.Error(t, redirectStderrNoFollow(fifo, -1, -1))
+}
+
+func TestNonAutoRedirectIPv6NatInstallsPostroutingGuard(t *testing.T) {
+	dir := t.TempDir()
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	origLinkByName := netlinkLinkByName
+	origRouteReplace := netlinkRouteReplace
+	origRuleAdd := netlinkRuleAdd
+	origRuleDel := netlinkRuleDel
+	origRouteDel := netlinkRouteDel
+	t.Cleanup(func() {
+		netlinkLinkByName = origLinkByName
+		netlinkRouteReplace = origRouteReplace
+		netlinkRuleAdd = origRuleAdd
+		netlinkRuleDel = origRuleDel
+		netlinkRouteDel = origRouteDel
+	})
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 42, Name: "tun0", Flags: net.FlagUp}}, nil
+	}
+	netlinkRouteReplace = func(*netlink.Route) error { return nil }
+	netlinkRuleAdd = func(*netlink.Rule) error { return nil }
+	netlinkRuleDel = func(*netlink.Rule) error { return nil }
+	netlinkRouteDel = func(*netlink.Route) error { return nil }
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"route": { "default_mark": "0x04000000" },
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+			"auto_route": true,
+			"auto_redirect": false
+		}]
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), cfg, 10350, true, false))
+	require.True(t, h.v6PostGuardActive)
+	logStr := string(mustReadFile(t, ip6Log))
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -d fdfe:dcba:9876::2/128 -p udp --dport 53 -j DROP")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -d fdfe:dcba:9876::2/128 -p tcp --dport 53 -j DROP")
+	require.Contains(t, logStr, "-t mangle -I POSTROUTING 1 -p udp --dport 53 -j narabox-dns-v6guard")
+	h.cleanup()
+	require.False(t, h.v6PostGuardActive)
+}

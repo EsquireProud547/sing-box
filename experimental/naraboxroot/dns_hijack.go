@@ -41,6 +41,7 @@ type rootDnsHijack struct {
 	v6BlockActive            bool
 	v6PostGuardActive        bool
 	v6DataBlockActive        bool
+	v6DataBlockFwdActive     bool
 	autoRedirectHijackActive bool
 	v4Touched                bool
 	v4MangleTouched          bool
@@ -49,6 +50,7 @@ type rootDnsHijack struct {
 	v6BlockTouched           bool
 	v6PostGuardTouched       bool
 	v6DataBlockTouched       bool
+	v6DataBlockFwdTouched    bool
 	v4Dirty                  bool
 	v4MangleDirty            bool
 	v6NatDirty               bool
@@ -56,6 +58,7 @@ type rootDnsHijack struct {
 	v6BlockDirty             bool
 	v6PostGuardDirty         bool
 	v6DataBlockDirty         bool
+	v6DataBlockFwdDirty      bool
 	addedRules               []*netlink.Rule
 	addedRoutes              []*netlink.Route
 	uncleanedPersistedRules  []string
@@ -147,10 +150,14 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 	}
 
 	installV6DataBlock := func() error {
-		if !wantV6DataBlock || r.ip6tablesPath == "" {
+		if !wantV6DataBlock {
 			return nil
 		}
-		if r.v6DataBlockDirty {
+		if r.ip6tablesPath == "" {
+			r.cleanup()
+			return E.New("ip6tables binary not found for ipv6 data block")
+		}
+		if r.v6DataBlockDirty || r.v6DataBlockFwdDirty {
 			r.cleanup()
 			return E.New("previous ipv6 data block cleanup did not complete")
 		}
@@ -168,13 +175,25 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 			dataExemptions = append(dataExemptions, markExemption{value: primaryTunInfo.mark, mask: primaryTunInfo.mark})
 		}
 		dataExemptUID0 := !primaryTunInfo.autoRedirect && (primaryTunInfo.mark == 0 || primaryTunInfo.reservedDefaultMark)
+		// Only let port 53 pass through narabox-v6-blk when narabox-dns-v6blk or IPv6 NAT DNS
+		// hijack is actually active; otherwise block IPv6 port 53 here as well so DNS cannot leak.
+		allowPort53 := r.v6BlockActive || r.v6NatActive
 		r.v6DataBlockTouched = true
-		if blockErr := r.setupIPv6DataBlock(ctx, dataExemptions, appUID, dataExemptUID0, primaryTunInfo.excludedUIDRanges); blockErr != nil {
+		if blockErr := r.setupIPv6DataBlock(ctx, dataExemptions, appUID, dataExemptUID0, primaryTunInfo.excludedUIDRanges, allowPort53); blockErr != nil {
 			log.StdLogger().Warn("root ipv6 data block failed: ", blockErr)
 			r.cleanup()
 			return E.Cause(blockErr, "setup ipv6 data block")
 		}
 		r.v6DataBlockActive = true
+		// Also block forwarded IPv6 traffic (hotspot/USB tethering) via filter FORWARD without
+		// xt_owner rules (invalid in FORWARD).
+		r.v6DataBlockFwdTouched = true
+		if fwdErr := r.setupIPv6DataBlockForward(ctx, dataExemptions); fwdErr != nil {
+			log.StdLogger().Warn("root ipv6 forward data block failed: ", fwdErr)
+			r.cleanup()
+			return E.Cause(fwdErr, "setup ipv6 forward data block")
+		}
+		r.v6DataBlockFwdActive = true
 		return nil
 	}
 
@@ -377,6 +396,22 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 				}
 			} else {
 				r.v6NatActive = true
+				// Guard against oif-bound sockets (e.g. SO_BINDTODEVICE) whose global IPv6 port 53
+				// packets get DNATed to dns6 but fail ip6_route_me_harder onto TUN and would egress
+				// physical interfaces in plaintext.
+				if !r.v6PostGuardDirty && tunLink.Attrs().Name != "" {
+					r.v6PostGuardTouched = true
+					if guardErr := r.setupIPv6NatPostGuard(ctx, tunLink.Attrs().Name, cfg.dns6, fallbackBlockExemptions); guardErr != nil {
+						log.StdLogger().Warn("root dns hijack ipv6 nat postrouting guard failed: ", guardErr)
+						if ctx.Err() != nil {
+							r.cleanup()
+							return E.Cause(ctx.Err(), "setup ipv6 nat postrouting guard")
+						}
+						r.cleanupIPv6PostGuardOnSetupFailure()
+					} else {
+						r.v6PostGuardActive = true
+					}
+				}
 			}
 		} else if r.v6BlockDirty {
 			log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
@@ -729,11 +764,35 @@ func (r *rootDnsHijack) setupIPv6PostGuard(ctx context.Context, tunIface string,
 	return applyChainSteps(ctx, r.ip6tablesPath, "mangle", "POSTROUTING", naraboxDnsV6GuardChain, steps)
 }
 
-// setupIPv6DataBlock installs an optional filter OUTPUT chain rejecting non-DNS IPv6 outbound
-// traffic when IPv6 TUN is disabled (preventing cached AAAA / literal IPv6 / QUIC-over-IPv6
-// leaks while preserving loopback, multicast, link-local DHCPv6, ICMPv6 NDP/MLD types,
-// sing-box marks, and excluded app UIDs).
-func (r *rootDnsHijack) setupIPv6DataBlock(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32]) error {
+// setupIPv6NatPostGuard installs a mangle POSTROUTING guard for non-auto_redirect IPv6 NAT DNS
+// hijack so oif-bound sockets that fail ip6_route_me_harder cannot leak DNATed port-53 packets
+// to dns6 over physical interfaces.
+func (r *rootDnsHijack) setupIPv6NatPostGuard(ctx context.Context, tunIface string, dns6 netip.Addr, exemptions []markExemption) error {
+	steps := [][]string{
+		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-o", "lo", "-j", "RETURN"},
+		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-o", tunIface, "-j", "RETURN"},
+		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", "ff00::/8", "-j", "RETURN"},
+	}
+	for _, exemption := range exemptions {
+		markExpr := fmt.Sprintf("0x%x/0x%x", exemption.value, exemption.mask)
+		steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
+	}
+	dns6Cidr := dns6.String() + "/128"
+	steps = append(steps,
+		[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", dns6Cidr, "-p", "udp", "--dport", "53", "-j", "DROP"},
+		[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", dns6Cidr, "-p", "tcp", "--dport", "53", "-j", "DROP"},
+		[]string{"-w", "2", "-t", "mangle", "-I", "POSTROUTING", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsV6GuardChain},
+		[]string{"-w", "2", "-t", "mangle", "-I", "POSTROUTING", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsV6GuardChain},
+	)
+	return applyChainSteps(ctx, r.ip6tablesPath, "mangle", "POSTROUTING", naraboxDnsV6GuardChain, steps)
+}
+
+// setupIPv6DataBlock installs an optional filter OUTPUT chain rejecting IPv6 outbound traffic
+// when IPv6 TUN is disabled (preventing cached AAAA / literal IPv6 / QUIC-over-IPv6 leaks while
+// preserving loopback, multicast, link-local DHCPv6, ICMPv6 NDP/MLD types, sing-box marks,
+// and excluded app UIDs). Port 53 is only returned when narabox-dns-v6blk or IPv6 NAT hijack
+// is active so IPv6 DNS cannot silently leak when allowPort53 is false.
+func (r *rootDnsHijack) setupIPv6DataBlock(ctx context.Context, exemptions []markExemption, appUID int, exemptUID0 bool, excludedRanges []ranges.Range[uint32], allowPort53 bool) error {
 	steps := [][]string{
 		{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockChain, "-o", "lo", "-j", "RETURN"},
 	}
@@ -760,11 +819,14 @@ func (r *rootDnsHijack) setupIPv6DataBlock(ctx context.Context, exemptions []mar
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockChain, "-d", "fe80::/10", "-p", "udp", "--sport", "546", "--dport", "547", "-j", "RETURN"},
 	)
 	steps = appendOwnerExcludeSteps(steps, "filter", naraboxV6DataBlockChain, appUID, exemptUID0, excludedRanges)
+	if allowPort53 {
+		// Let port 53 pass through to narabox-dns-v6blk / IPv6 NAT hijack only when active.
+		steps = append(steps,
+			[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockChain, "-p", "udp", "--dport", "53", "-j", "RETURN"},
+			[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockChain, "-p", "tcp", "--dport", "53", "-j", "RETURN"},
+		)
+	}
 	steps = append(steps,
-		// Let port 53 pass through to narabox-dns-v6blk (when DNS hijack is active) or respect
-		// dns_mode: disabled, so this chain strictly blocks non-DNS IPv6 traffic without shadowing DNS rules.
-		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockChain, "-p", "udp", "--dport", "53", "-j", "RETURN"},
-		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockChain, "-p", "tcp", "--dport", "53", "-j", "RETURN"},
 		// Drop remaining non-NDP ICMPv6 silently (RFC 4443: never REJECT ICMPv6 with another ICMPv6 error).
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockChain, "!", "-o", "lo", "-p", "icmpv6", "-j", "DROP"},
 		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockChain, "!", "-o", "lo", "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"},
@@ -772,6 +834,38 @@ func (r *rootDnsHijack) setupIPv6DataBlock(ctx context.Context, exemptions []mar
 		[]string{"-w", "2", "-t", "filter", "-I", "OUTPUT", "1", "-j", naraboxV6DataBlockChain},
 	)
 	return applyChainSteps(ctx, r.ip6tablesPath, "filter", "OUTPUT", naraboxV6DataBlockChain, steps)
+}
+
+// setupIPv6DataBlockForward installs a companion filter FORWARD chain (without xt_owner, which
+// is unsupported in FORWARD) so hotspot/USB-tethered clients cannot leak IPv6 when IPv6 TUN is off.
+func (r *rootDnsHijack) setupIPv6DataBlockForward(ctx context.Context, exemptions []markExemption) error {
+	steps := [][]string{
+		{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-o", "lo", "-j", "RETURN"},
+	}
+	for _, exemption := range exemptions {
+		markExpr := fmt.Sprintf("0x%x/0x%x", exemption.value, exemption.mask)
+		steps = append(steps, []string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
+	}
+	steps = append(steps,
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-d", "::1/128", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-d", "ff00::/8", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "130", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "131", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "132", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "133", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "134", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "135", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "136", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "137", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-p", "icmpv6", "--icmpv6-type", "143", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-d", "fe80::/10", "-p", "icmpv6", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "-d", "fe80::/10", "-p", "udp", "--sport", "546", "--dport", "547", "-j", "RETURN"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "!", "-o", "lo", "-p", "icmpv6", "-j", "DROP"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "!", "-o", "lo", "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"},
+		[]string{"-w", "2", "-t", "filter", "-A", naraboxV6DataBlockFwdChain, "!", "-o", "lo", "-j", "REJECT", "--reject-with", "icmp6-no-route"},
+		[]string{"-w", "2", "-t", "filter", "-I", "FORWARD", "1", "-j", naraboxV6DataBlockFwdChain},
+	)
+	return applyChainSteps(ctx, r.ip6tablesPath, "filter", "FORWARD", naraboxV6DataBlockFwdChain, steps)
 }
 
 // resolveRestoreBinary finds the sibling iptables-restore / ip6tables-restore binary
@@ -928,7 +1022,7 @@ func buildIptablesDeleteChainScript(table, hook, chain string) string {
 	sb.WriteByte('*')
 	sb.WriteString(table)
 	sb.WriteByte('\n')
-	if chain == naraboxV6DataBlockChain {
+	if chain == naraboxV6DataBlockChain || chain == naraboxV6DataBlockFwdChain {
 		sb.WriteString("-D ")
 		sb.WriteString(hook)
 		sb.WriteString(" -j ")
@@ -1195,6 +1289,14 @@ func (r *rootDnsHijack) cleanup() {
 			cleanOK = false
 		}
 	}
+	if fullSweep || r.v6DataBlockFwdActive || r.v6DataBlockFwdTouched || r.v6DataBlockFwdDirty {
+		if deleteChainFullyContext(ctx, r.ip6tablesPath, "filter", "FORWARD", naraboxV6DataBlockFwdChain) {
+			r.v6DataBlockFwdDirty = false
+		} else {
+			r.v6DataBlockFwdDirty = true
+			cleanOK = false
+		}
+	}
 
 	// On initial cleanup (or retry of previously failed persisted rules), remove any stale kernel
 	// rules persisted by a previously crashed daemon before removing root-tun-dns.rules so old
@@ -1237,6 +1339,7 @@ func (r *rootDnsHijack) cleanup() {
 		r.v6BlockTouched = false
 		r.v6PostGuardTouched = false
 		r.v6DataBlockTouched = false
+		r.v6DataBlockFwdTouched = false
 		r.uncleanedPersistedRules = nil
 		r.persistedRulesUnreadable = false
 	} else {
@@ -1258,6 +1361,7 @@ func (r *rootDnsHijack) cleanup() {
 	r.v6BlockActive = false
 	r.v6PostGuardActive = false
 	r.v6DataBlockActive = false
+	r.v6DataBlockFwdActive = false
 	r.autoRedirectHijackActive = false
 	r.cleaned = cleanOK
 	r.initialCleanDone = cleanOK

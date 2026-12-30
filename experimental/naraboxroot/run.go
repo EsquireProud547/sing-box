@@ -38,19 +38,20 @@ import (
 )
 
 const (
-	naraboxDnsOutChain      = "narabox-dns-out"
-	naraboxDnsMarkChain     = "narabox-dns-mark"
-	naraboxDnsV6BlockChain  = "narabox-dns-v6blk"
-	naraboxDnsV6GuardChain  = "narabox-dns-v6guard"
-	naraboxV6DataBlockChain = "narabox-v6-blk"
-	androidReservedMarkMask = uint32(0xE31FFFFF)
-	maxChainDeletePasses    = 32
-	iptablesCommandTimeout  = 15 * time.Second
-	desiredNoFileLimit      = uint64(65536)
-	maxConfigFileBytes      = int64(32 * 1024 * 1024)
-	fifoReadTimeout         = 10 * time.Second
-	defaultAndroidGCPercent = 50
-	defaultAndroidMaxProcs  = 4
+	naraboxDnsOutChain         = "narabox-dns-out"
+	naraboxDnsMarkChain        = "narabox-dns-mark"
+	naraboxDnsV6BlockChain     = "narabox-dns-v6blk"
+	naraboxDnsV6GuardChain     = "narabox-dns-v6guard"
+	naraboxV6DataBlockChain    = "narabox-v6-blk"
+	naraboxV6DataBlockFwdChain = "narabox-v6-blk-fwd"
+	androidReservedMarkMask    = uint32(0xE31FFFFF)
+	maxChainDeletePasses       = 32
+	iptablesCommandTimeout     = 15 * time.Second
+	desiredNoFileLimit         = uint64(65536)
+	maxConfigFileBytes         = int64(32 * 1024 * 1024)
+	fifoReadTimeout            = 10 * time.Second
+	defaultAndroidGCPercent    = 50
+	defaultAndroidMaxProcs     = 4
 )
 
 // Options configures a narabox-root daemon instance.
@@ -65,6 +66,7 @@ type Options struct {
 	GID                int
 	LogMaxLines        int
 	PIDFile            string
+	StderrLog          string
 	OOMKillerEnabled   bool
 	OOMKillerDisabled  bool
 	OOMMemoryLimit     uint64
@@ -99,6 +101,7 @@ func RunArgs(args []string) error {
 	fs.IntVar(&opts.GID, "gid", -1, "target Android app GID for socket and cache ownership")
 	fs.IntVar(&opts.LogMaxLines, "log-max-lines", 3000, "maximum retained log lines")
 	fs.StringVar(&opts.PIDFile, "pid-file", "", "optional PID file path")
+	fs.StringVar(&opts.StderrLog, "stderr-log", "", "optional stderr/stdout log file path opened safely with O_NOFOLLOW")
 	fs.BoolVar(&opts.OOMKillerEnabled, "oom-killer-enabled", false, "enable sing-box OOM killer and memory pressure hooks")
 	fs.BoolVar(&opts.OOMKillerDisabled, "oom-killer-disabled", false, "keep OOM monitor/pressure active without killing")
 	fs.Uint64Var(&opts.OOMMemoryLimit, "oom-memory-limit", 0, "optional OOM memory limit in bytes")
@@ -114,6 +117,41 @@ func RunArgs(args []string) error {
 		}
 	}
 	return Run(opts)
+}
+
+// redirectStderrNoFollow safely opens logPath with O_NOFOLLOW|O_NONBLOCK (rejecting symlinks,
+// FIFOs, and symlinked parent directories) and duplicates it onto stdout/stderr so the launching
+// root shell never needs a symlink-following `>>` redirect in an app-writable directory.
+func redirectStderrNoFollow(logPath string, uid, gid int) error {
+	parentInfo, err := os.Lstat(filepath.Dir(logPath))
+	if err != nil {
+		return E.Cause(err, "lstat stderr log parent dir")
+	}
+	if !parentInfo.IsDir() || parentInfo.Mode()&os.ModeSymlink != 0 {
+		return E.New("stderr log parent is not a real directory")
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
+	if err != nil {
+		return E.Cause(err, "open stderr log")
+	}
+	defer f.Close()
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
+		if statErr != nil {
+			return E.Cause(statErr, "stat stderr log")
+		}
+		return E.New("stderr log is not a regular file")
+	}
+	if uid >= 0 || gid >= 0 {
+		_ = f.Chown(uid, gid)
+	}
+	if err = unix.Dup2(int(f.Fd()), int(os.Stdout.Fd())); err != nil {
+		return E.Cause(err, "dup2 stdout")
+	}
+	if err = unix.Dup2(int(f.Fd()), int(os.Stderr.Fd())); err != nil {
+		return E.Cause(err, "dup2 stderr")
+	}
+	return nil
 }
 
 // acquireInstanceLock takes an exclusive advisory lock in baseDir so a second narabox-root
@@ -425,6 +463,15 @@ func Run(opts Options) error {
 			return E.Cause(fbAbsErr, "resolve fallback config path")
 		}
 		fallbackConfigPath = absFallback
+	}
+	if opts.StderrLog != "" {
+		absStderrLog, logAbsErr := filepath.Abs(opts.StderrLog)
+		if logAbsErr != nil {
+			return E.Cause(logAbsErr, "resolve stderr log path")
+		}
+		if err := redirectStderrNoFollow(absStderrLog, opts.UID, opts.GID); err != nil {
+			return err
+		}
 	}
 	raiseFileDescriptorLimit(desiredNoFileLimit)
 	if runtime.GOOS == "android" {

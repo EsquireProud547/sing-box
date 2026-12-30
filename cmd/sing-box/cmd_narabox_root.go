@@ -20,6 +20,7 @@ var (
 	naraboxGID                int
 	naraboxLogMaxLines        int
 	naraboxPIDFile            string
+	naraboxStderrLog          string
 	naraboxOOMKillerEnabled   bool
 	naraboxOOMKillerDisabled  bool
 	naraboxOOMMemoryLimit     uint64
@@ -48,6 +49,7 @@ var commandNaraboxRoot = &cobra.Command{
 			GID:                naraboxGID,
 			LogMaxLines:        naraboxLogMaxLines,
 			PIDFile:            naraboxPIDFile,
+			StderrLog:          naraboxStderrLog,
 			OOMKillerEnabled:   naraboxOOMKillerEnabled,
 			OOMKillerDisabled:  naraboxOOMKillerDisabled,
 			OOMMemoryLimit:     naraboxOOMMemoryLimit,
@@ -70,6 +72,7 @@ func init() {
 	commandNaraboxRoot.Flags().IntVar(&naraboxGID, "gid", -1, "target Android app GID for socket and cache ownership")
 	commandNaraboxRoot.Flags().IntVar(&naraboxLogMaxLines, "log-max-lines", 3000, "maximum retained log lines")
 	commandNaraboxRoot.Flags().StringVar(&naraboxPIDFile, "pid-file", "", "optional PID file path")
+	commandNaraboxRoot.Flags().StringVar(&naraboxStderrLog, "stderr-log", "", "optional stderr/stdout log file path opened safely with O_NOFOLLOW")
 	commandNaraboxRoot.Flags().BoolVar(&naraboxOOMKillerEnabled, "oom-killer-enabled", false, "enable sing-box OOM killer and memory pressure hooks")
 	commandNaraboxRoot.Flags().BoolVar(&naraboxOOMKillerDisabled, "oom-killer-disabled", false, "keep OOM monitor/pressure active without killing")
 	commandNaraboxRoot.Flags().Uint64Var(&naraboxOOMMemoryLimit, "oom-memory-limit", 0, "optional OOM memory limit in bytes")

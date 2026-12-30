@@ -2,6 +2,33 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.7`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-30 — 第三十轮 DNS/IPv6 防泄漏与安全加固及调试命令行备份导出/导入
+
+**Go 核心（`experimental/naraboxroot/`、`cmd/sing-box/cmd_narabox_root.go`）**
+- **IPv6 数据阻断与非 `auto_redirect` IPv6 NAT DNS 防泄漏加固**（`dns_hijack.go`、`run.go`）：
+  - `installV6DataBlock()` 在 `ip6tables` 缺失时改为 fail-closed 报错，不再静默跳过；
+  - `setupIPv6DataBlock()` 仅在 `narabox-dns-v6blk` 或 IPv6 NAT DNS 劫持实际生效时放行 UDP/TCP 53，关闭 DNS 劫持（如 `dns_mode: "disabled"`）时同步阻断 IPv6 53 端口；
+  - 新增 `filter FORWARD` 链 `narabox-v6-blk-fwd`（不含 `FORWARD` 不合法的 `xt_owner` 匹配），封堵开启热点/共享网络时的下游 IPv6 泄漏，并完整接入 `cleanup()` 与残留清理；
+  - 为非 `auto_redirect` 的 IPv6 NAT DNS 劫持补充 `mangle POSTROUTING` 链 `narabox-dns-v6guard`，防止应用经 `SO_BINDTODEVICE` 直出全局 IPv6 DNS 流量。
+- **Root 日志安全重定向**（`cmd_narabox_root.go`、`run.go`）：新增 `--stderr-log` 参数，由 Go 进程在校验父目录非符号链接后以 `O_CREAT|O_WRONLY|O_APPEND|O_NOFOLLOW|O_NONBLOCK` 打开普通文件并 `chown` 给应用 UID，通过 `dup2` 接管 stdout/stderr，消除 root shell `>> root-stderr.log` 的符号链接 TOCTOU 风险。
+- `hardening_test.go` 新增 4 组专项安全回归测试（覆盖 `dns_mode` 关闭时阻断 IPv6 53 端口与 `narabox-v6-blk-fwd` 安装、`ip6tables` 缺失 fail-closed、`redirectStderrNoFollow` 拒接软链/FIFO、非 `auto_redirect` IPv6 NAT `POSTROUTING` 守卫）。
+
+**Android 客户端（`clients/android`，commit `bd4e47c`）**
+- **DNS/IPv6 泄漏防护与凭据/输入安全加固**（`RuntimeTunInjector.kt`、`LocalBackupManager.kt`、`RootDaemonController.kt`、`RootTunPreflightChecker.kt`、`DebugInfoExporter.kt`、`DiagnosticRedaction.kt`、`MainActivity.kt`、`JsOverrideEngine.kt`）：
+  - `RuntimeTunInjector` 过滤 `exclude_interface` 中的 `"lo"`（并在非空 `include_interface` 中补齐 `"lo"`），避免触发 `sing-tun` 的 `shouldSkipOutputChain()` 导致 `OUTPUT` 劫持失效；当激活 TUN 入站不含 IPv6 地址时即使设置开启 TUN IPv6 仍剥离 `fakeip.inet6_range`；
+  - `LocalBackupManager` 将 `github_token` 与 `debug_cli_backup_enabled` 纳入 `NON_PORTABLE_SETTING_KEYS`，防止 GitHub Token 随备份包外泄及调试开关跨设备迁移；
+  - `RootDaemonController` 启动改用 `--stderr-log` 替代 `>>` 重定向，残留清理脚本补齐 `filter FORWARD narabox-v6-blk-fwd`、`cleanup_rules_file()` 拒接符号链接与纯数字 `prio`/`table`/`goto` 校验，`RootTunPreflightChecker` 同步探测 `narabox-v6-blk-fwd`；
+  - `DebugInfoExporter` 改用 `Os.open(..., O_NOFOLLOW, 0600)` + `fchown` 应用 UID（移除 `0644` 全局可读）并在 `finally` 显式关闭 FD，读取 LSPosed 日志跳过符号链接；
+  - `DiagnosticRedaction` 扩展脱敏正则覆盖下划线/驼峰代理凭据（`obfs_password`、`access_token`、`client_secret`、`psk`、`short_id`、`privateKey` 等）、PEM 私钥块与 JWT；`MainActivity` 限制 `Action.OPEN_URL` 仅放行 `http`/`https`；`JsOverrideEngine` 限制 JS 日志条数/长度与返回 JSON 体积上限（8 MiB）。
+- **可选调试功能：命令行备份导出与导入**（`DebugBackupReceiver.kt`、`AndroidManifest.xml`、`SettingsKey.kt`、`Settings.kt`、`AppSettingsScreen.kt`、`strings.xml`、`values-zh-rCN/strings.xml`）：
+  - 在「应用设置 → 备份与恢复」新增默认关闭的「命令行备份导出与导入（调试）」开关；
+  - `DebugBackupReceiver` 受 Manifest `android.permission.DUMP`（仅 `adb shell` / `root` / 系统可触发）与运行时开关双重门控，文件严格限定在应用私有目录 `<filesDir>/cli-backups`（`0700` 目录、`0600` 文件）与单级合法 `.zip` 文件名，采用 `O_NOFOLLOW` + `fstat(S_ISREG)` 原子读写并复用 `LocalBackupManager` 完整格式，支持 `DEBUG_EXPORT_BACKUP` 与 `DEBUG_IMPORT_BACKUP`（`--es mode merge|replace`，默认 `merge`）。
+
+**本地验证与索尼真机实测（`QV722DGK54`）**
+- Go 全量门禁：`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **0 diff**；`gofmt` clean、`go vet` 通过；`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/`（`30.959s`）与 `go test -ldflags="-checklinkname=0" -count=1 ./experimental/libbox/` 通过；4 平台交叉编译通过。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 通过（`libbox.aar` 27M、`libbox-legacy.aar` 22M、`libboxcore.so` 5.8K）；`spotlessCheck`、三渠道（`other`/`play`/`otherLegacy`）编译、**235 项单测全部通过（0 失败 0 跳过）** 及 `:app:assembleOtherRelease`（R8 + `lintVitalOtherRelease` + 签名，`36M`）全部通过。
+- 索尼真机实测：`adb install -r` 覆盖安装并实测 `libboxcore.so narabox-root --stderr-log`（软链目标被 `O_NOFOLLOW` 拒接、普通日志 `10353:10353 600`、`narabox-v6-blk-fwd` 挂载 `filter FORWARD` 且 `SIGTERM` 后零残留）；实测 `adb shell am broadcast` 调用 `DebugBackupReceiver`（默认关闭拒绝 → 开启后导出 `DIR 700`/`ZIP 600` 且确认不含 `github_token`/`debug_cli_backup_enabled` → 导入拒接 `../evil.zip`/软链/非法 `mode`、合法 `merge` 导入成功 → 恢复开关关闭并清理测试文件）。
+
 ## 2026-12-30 — 第二十九轮 全栈网络核心与同类隐患深度审计修复及真机实测
 
 **Go 核心（`experimental/naraboxroot/`）**
