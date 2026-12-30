@@ -3081,3 +3081,79 @@ func TestNonAutoRedirectIPv6NatInstallsPostroutingGuard(t *testing.T) {
 	h.cleanup()
 	require.False(t, h.v6PostGuardActive)
 }
+
+func TestNonAutoRedirectExternalIPv6NatPostGuardMatchesDnsMark(t *testing.T) {
+	dir := t.TempDir()
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	origLinkByName := netlinkLinkByName
+	origRouteReplace := netlinkRouteReplace
+	origRuleAdd := netlinkRuleAdd
+	origRuleDel := netlinkRuleDel
+	origRouteDel := netlinkRouteDel
+	t.Cleanup(func() {
+		netlinkLinkByName = origLinkByName
+		netlinkRouteReplace = origRouteReplace
+		netlinkRuleAdd = origRuleAdd
+		netlinkRuleDel = origRuleDel
+		netlinkRouteDel = origRouteDel
+	})
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 42, Name: "tun0", Flags: net.FlagUp}}, nil
+	}
+	netlinkRouteReplace = func(*netlink.Route) error { return nil }
+	netlinkRuleAdd = func(*netlink.Rule) error { return nil }
+	netlinkRuleDel = func(*netlink.Rule) error { return nil }
+	netlinkRouteDel = func(*netlink.Route) error { return nil }
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	// External IPv6 dns_address (outside tunPrefix6) with no default_mark:
+	// narabox-dns-mark tags hijacked packets with dnsMark, and narabox-dns-v6guard MUST scope
+	// DROP rules to --mark <dnsMark>/<dnsMark> so sing-box's own queries and excluded apps are not blackholed.
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+			"dns_address": ["172.19.0.2", "2001:4860:4860::8888"],
+			"auto_route": true,
+			"auto_redirect": false
+		}],
+		"route": {
+			"rules": [
+				{ "action": "sniff" },
+				{ "protocol": "dns", "action": "hijack-dns" }
+			]
+		}
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), cfg, 10350, true, false))
+	require.True(t, h.v6MangleActive)
+	require.True(t, h.v6PostGuardActive)
+	require.NotZero(t, h.v6ExternalDnsMark)
+	markExpr := fmt.Sprintf("0x%x/0x%x", h.v6ExternalDnsMark, h.v6ExternalDnsMark)
+	logStr := string(mustReadFile(t, ip6Log))
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m mark --mark "+markExpr+" -d 2001:4860:4860::8888/128 -p udp --dport 53 -j DROP")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m mark --mark "+markExpr+" -d 2001:4860:4860::8888/128 -p tcp --dport 53 -j DROP")
+	require.NotContains(t, logStr, "-t mangle -A narabox-dns-v6guard -d 2001:4860:4860::8888/128 -p udp --dport 53 -j DROP")
+	h.cleanup()
+	require.False(t, h.v6PostGuardActive)
+}
+
+func TestTruncateOversizedFileAppendSkipsNonAppendFD(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "non-append.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	defer f.Close()
+	_, err = f.Write([]byte(strings.Repeat("a", 2048)))
+	require.NoError(t, err)
+	// Without O_APPEND, truncating would leave the file offset at 2048 and create a sparse NUL hole.
+	require.False(t, truncateOversizedFileAppend(f, 512, 128))
+}

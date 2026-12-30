@@ -134,7 +134,15 @@ func redirectStderrNoFollow(logPath string, uid, gid int) error {
 	if err != nil {
 		return E.Cause(err, "open stderr log")
 	}
-	defer f.Close()
+	fd := int(f.Fd())
+	stdoutFd := int(os.Stdout.Fd())
+	stderrFd := int(os.Stderr.Fd())
+	closeOpened := true
+	defer func() {
+		if closeOpened {
+			_ = f.Close()
+		}
+	}()
 	info, statErr := f.Stat()
 	if statErr != nil || !info.Mode().IsRegular() {
 		if statErr != nil {
@@ -145,11 +153,19 @@ func redirectStderrNoFollow(logPath string, uid, gid int) error {
 	if uid >= 0 || gid >= 0 {
 		_ = f.Chown(uid, gid)
 	}
-	if err = unix.Dup2(int(f.Fd()), int(os.Stdout.Fd())); err != nil {
-		return E.Cause(err, "dup2 stdout")
+	if fd != stdoutFd {
+		if err = unix.Dup2(fd, stdoutFd); err != nil {
+			return E.Cause(err, "dup2 stdout")
+		}
 	}
-	if err = unix.Dup2(int(f.Fd()), int(os.Stderr.Fd())); err != nil {
-		return E.Cause(err, "dup2 stderr")
+	if fd != stderrFd {
+		if err = unix.Dup2(fd, stderrFd); err != nil {
+			return E.Cause(err, "dup2 stderr")
+		}
+	}
+	if fd == stdoutFd || fd == stderrFd {
+		// f itself is stdout or stderr (parent started with fd 1/2 closed); keep it open.
+		closeOpened = false
 	}
 	return nil
 }
@@ -302,23 +318,37 @@ func readConfigFromPathContext(parent context.Context, path string, timeout time
 		f = res.f
 	case <-readCtx.Done():
 		// Unblock the goroutine stuck in open(O_RDONLY) by pairing it with a non-blocking
-		// O_WRONLY open, then immediately close and unlink the FIFO so no goroutine leaks.
-		// Re-verify inode identity via os.SameFile first so a replaced path or newly staged
-		// reload FIFO is never touched or unlinked.
-		if curInfo, statErr := os.Lstat(path); statErr == nil && curInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(info, curInfo) {
-			if dummyW, wErr := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0); wErr == nil {
-				_ = dummyW.Close()
+		// O_WRONLY open. Retry briefly before unlinking so we do not race with a reader goroutine
+		// that has not entered openat() yet, and always drain openCh so no FD can leak.
+		opened := false
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for {
+			if curInfo, statErr := os.Lstat(path); statErr == nil && curInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(info, curInfo) {
+				if dummyW, wErr := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0); wErr == nil {
+					_ = dummyW.Close()
+				}
 			}
-			if afterInfo, afterErr := os.Lstat(path); afterErr == nil && afterInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(info, afterInfo) {
-				_ = os.Remove(path)
+			select {
+			case res := <-openCh:
+				if res.f != nil {
+					_ = res.f.Close()
+				}
+				opened = true
+			case <-time.After(20 * time.Millisecond):
+			}
+			if opened || !time.Now().Before(deadline) {
+				break
 			}
 		}
-		select {
-		case res := <-openCh:
-			if res.f != nil {
-				_ = res.f.Close()
-			}
-		case <-time.After(500 * time.Millisecond):
+		if afterInfo, afterErr := os.Lstat(path); afterErr == nil && afterInfo.Mode()&os.ModeNamedPipe != 0 && os.SameFile(info, afterInfo) {
+			_ = os.Remove(path)
+		}
+		if !opened {
+			go func() {
+				if res := <-openCh; res.f != nil {
+					_ = res.f.Close()
+				}
+			}()
 		}
 		return nil, E.Cause(readCtx.Err(), "waiting for config FIFO writer")
 	}

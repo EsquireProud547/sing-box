@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/log"
+
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -148,6 +150,11 @@ func readFileTailForTruncation(f *os.File, fileSize, keepTailBytes int64) []byte
 
 func truncateOversizedFileAppend(f *os.File, maxBytes, keepTailBytes int64) bool {
 	if f == nil || maxBytes <= 0 {
+		return false
+	}
+	flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
+	runtime.KeepAlive(f)
+	if err != nil || flags&unix.O_APPEND == 0 {
 		return false
 	}
 	info, err := f.Stat()

@@ -59,6 +59,7 @@ type rootDnsHijack struct {
 	v6PostGuardDirty         bool
 	v6DataBlockDirty         bool
 	v6DataBlockFwdDirty      bool
+	v6ExternalDnsMark        uint32
 	addedRules               []*netlink.Rule
 	addedRoutes              []*netlink.Route
 	uncleanedPersistedRules  []string
@@ -358,6 +359,7 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 			if r.v6NatDirty || r.v6MangleDirty {
 				v6NatErr = E.New("previous ipv6 nat dns hijack cleanup did not complete")
 			} else {
+				r.v6ExternalDnsMark = 0
 				externalDns6 := !cfg.tunPrefix6.IsValid() || !cfg.tunPrefix6.Contains(cfg.dns6)
 				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, exemptMark, externalDns6, cfg.autoRoute, cfg.ruleIndex, appUID, exemptUID0, isAndroid, cfg.excludedUIDRanges, skipLinkLocalInV6Nat)
 			}
@@ -401,7 +403,7 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 				// physical interfaces in plaintext.
 				if !r.v6PostGuardDirty && tunLink.Attrs().Name != "" {
 					r.v6PostGuardTouched = true
-					if guardErr := r.setupIPv6NatPostGuard(ctx, tunLink.Attrs().Name, cfg.dns6, fallbackBlockExemptions); guardErr != nil {
+					if guardErr := r.setupIPv6NatPostGuard(ctx, tunLink.Attrs().Name, cfg.dns6, r.v6ExternalDnsMark, fallbackBlockExemptions); guardErr != nil {
 						log.StdLogger().Warn("root dns hijack ipv6 nat postrouting guard failed: ", guardErr)
 						if ctx.Err() != nil {
 							r.cleanup()
@@ -648,6 +650,7 @@ func (r *rootDnsHijack) setupIPv6Nat(ctx context.Context, tunLink netlink.Link, 
 				needLegacyMarkGuard = true
 			} else {
 				r.v6MangleActive = true
+				r.v6ExternalDnsMark = dnsMark
 				rule.Mark = dnsMark
 				rule.MarkSet = true
 				rule.Mask = int(int32(dnsMark))
@@ -766,8 +769,10 @@ func (r *rootDnsHijack) setupIPv6PostGuard(ctx context.Context, tunIface string,
 
 // setupIPv6NatPostGuard installs a mangle POSTROUTING guard for non-auto_redirect IPv6 NAT DNS
 // hijack so oif-bound sockets that fail ip6_route_me_harder cannot leak DNATed port-53 packets
-// to dns6 over physical interfaces.
-func (r *rootDnsHijack) setupIPv6NatPostGuard(ctx context.Context, tunIface string, dns6 netip.Addr, exemptions []markExemption) error {
+// to dns6 over physical interfaces. When dnsMark != 0 (external dns6 tagged via narabox-dns-mark),
+// only packets carrying dnsMark are dropped so sing-box's own queries and excluded apps are never
+// blackholed.
+func (r *rootDnsHijack) setupIPv6NatPostGuard(ctx context.Context, tunIface string, dns6 netip.Addr, dnsMark uint32, exemptions []markExemption) error {
 	steps := [][]string{
 		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-o", "lo", "-j", "RETURN"},
 		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-o", tunIface, "-j", "RETURN"},
@@ -778,9 +783,19 @@ func (r *rootDnsHijack) setupIPv6NatPostGuard(ctx context.Context, tunIface stri
 		steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
 	dns6Cidr := dns6.String() + "/128"
+	if dnsMark != 0 {
+		markExpr := fmt.Sprintf("0x%x/0x%x", dnsMark, dnsMark)
+		steps = append(steps,
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "mark", "--mark", markExpr, "-d", dns6Cidr, "-p", "udp", "--dport", "53", "-j", "DROP"},
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "mark", "--mark", markExpr, "-d", dns6Cidr, "-p", "tcp", "--dport", "53", "-j", "DROP"},
+		)
+	} else {
+		steps = append(steps,
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", dns6Cidr, "-p", "udp", "--dport", "53", "-j", "DROP"},
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", dns6Cidr, "-p", "tcp", "--dport", "53", "-j", "DROP"},
+		)
+	}
 	steps = append(steps,
-		[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", dns6Cidr, "-p", "udp", "--dport", "53", "-j", "DROP"},
-		[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", dns6Cidr, "-p", "tcp", "--dport", "53", "-j", "DROP"},
 		[]string{"-w", "2", "-t", "mangle", "-I", "POSTROUTING", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsV6GuardChain},
 		[]string{"-w", "2", "-t", "mangle", "-I", "POSTROUTING", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsV6GuardChain},
 	)

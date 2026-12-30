@@ -2,6 +2,32 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.7`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-30 — 第三十一轮 全栈深查：守护进程崩溃看门狗、外部 IPv6 守卫修正、Provider/备份与更新安装器全面加固
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **外部 IPv6 `dns_address` `POSTROUTING` 守卫防误杀**（`dns_hijack.go`）：当非 `auto_redirect` 外部 IPv6 DNS 启用 `narabox-dns-mark`（`v6ExternalDnsMark != 0`）时，`setupIPv6NatPostGuard()` 改为按 `-m mark --mark <dnsMark>/<dnsMark>` 精确匹配 `DROP`，避免未配置 `default_mark` 时黑洞 `sing-box` 自身及排除应用的直连 DNS 查询。
+- **FIFO 取消防泄漏与日志截断/重定向边界修复**（`run.go`、`sys.go`）：
+  - `readConfigFromPathContext()` 取消路径在删除 FIFO 前短轮询非阻塞 `dummyW` 解锁，并在超时分支挂起异步 `openCh` 回收以消除 FD 与 goroutine 泄漏；
+  - `truncateOversizedFileAppend()` 截断前通过 `unix.FcntlInt(..., F_GETFL)` 校验 `O_APPEND`，防止非追加 FD 截断产生持续增长的稀疏空洞；
+  - `redirectStderrNoFollow()` 在新打开的 FD 恰好为 `1`/`2` 时跳过自 `Dup2` 且不关闭该 FD。
+- `hardening_test.go` 新增 2 组专项回归测试（`TestNonAutoRedirectExternalIPv6NatPostGuardMatchesDnsMark`、`TestTruncateOversizedFileAppendSkipsNonAppendFD`）。
+
+**Android 客户端（`clients/android`，commit `c23008f`）**
+- **Root 守护进程异常退出看门狗与服务/安全加固**（`RootTunService.kt`、`RootDaemonController.kt`、`WorkingDirectoryProvider.kt`、`LocalBackupManager.kt`、`DebugBackupReceiver.kt`、`ServiceTransitions.kt`）：
+  - `RootTunService` 新增 5s 轻量看门狗（零 `su` 开销探测 `command.sock`，失联后二次核验 `probeRunning()`），在 `narabox-root` 被外部强杀（OOM/`kill -9`）后自动执行 `stopAndAlert()` 清理全部残留防火墙链与策略路由并切回 `Stopped`；
+  - `WorkingDirectoryProvider` 全方法引入 `canonicalFile` 边界校验与 `displayName` 过滤，禁止删除根目录，修正 `isChildDocument` 缺少 `File.separator` 的前缀绕过；
+  - `LocalBackupManager` 封堵 manifest 重复引用同一 `contentFile` 的内存/磁盘放大并边解边释放字节数组，同时将 `SERVICE_MODE` 纳入 `NON_PORTABLE_SETTING_KEYS`；
+  - `DebugBackupReceiver` 以 `Os.lstat()` 替换 `File.exists()` 一致拒接悬空符号链接；`RootDaemonController.start()` 启动成功后立即删除明文回退 `runtime-root.json`；`ServiceTransitions.STOP_EVERYTHING_TIMEOUT_MS` 调整为 `50_000L` 对齐最坏顺序停服预算。
+- **更新安装器、Binder 与 UI/ViewModel 稳定性修复**（`UpdateState.kt`、`GitHubUpdateChecker.kt`、`ApkDownloader.kt`、`SystemPackageInstaller.kt`、`InstallResultReceiver.kt`、`AppSettingsScreen.kt`、`HookStatusClient.kt`、`RootInstaller.kt`、`ShizukuPrivilegedServiceClient.kt`、`LogViewModel.kt`、`RemoteServerManager.kt`、`DashboardViewModel.kt`、`EditRemoteServerScreen.kt`、`EditProfileViewModel.kt`、`EditProfileScreen.kt`）：
+  - `UpdateState.setUpdate()` 在版本/URL 变化时自动清理陈旧缓存 APK；`GitHubUpdateChecker` 无匹配 `.apk` 时不再回退 `release.htmlUrl`；`ApkDownloader` 改为临时文件原子重命名；`SystemPackageInstaller` 异常时 `abandonSession`；`InstallResultReceiver` 后台拉起确认页捕获异常；`AppSettingsScreen` 消除 `updateInfo!!` 异步空指针且网络错误时不清除已有更新提示；
+  - `HookStatusClient` 捕获 Binder/Parcel 异常并校验 `dataAvail()` 与安全转换，保障 `PackageQueryManager` 异常回退；`RootInstaller`/`ShizukuPrivilegedServiceClient` 补齐 `continuation.isActive` 守卫、非法 binder 解绑与 `pingBinder()` 复检；
+  - `LogViewModel` 未知日志级别回退 `LogLevel.Default`；`RemoteServerManager` 回调列表补齐 `synchronized(callbacks)`；`DashboardViewModel` 出口探测忽略 `CancellationException`；`EditRemoteServerScreen` 增加 `isSaving` 防连点重复创建并透传 `CancellationException`；`EditProfileViewModel`/`EditProfileScreen` 拆分 `autoUpdateIntervalText` 修复清空输入回弹 `"60"`。
+
+**本地验证与索尼真机实测（`QV722DGK54`）**
+- Go 全量门禁：`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **0 diff**；`gofmt` clean、`go vet` 通过；`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/`（`30.011s`）与 `go test -ldflags="-checklinkname=0" -count=1 ./experimental/libbox/` 通过；4 平台交叉编译通过。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 通过（`libbox.aar` 27M、`libbox-legacy.aar` 22M、`libboxcore.so` 5.8K）；`spotlessCheck`、三渠道（`other`/`play`/`otherLegacy`）编译、全部单元测试（0 失败 0 跳过）及 `:app:assembleOtherRelease`（R8 + 签名）全部通过。
+- 索尼真机实测：`adb install -r` 覆盖安装并实测 `kill -9` 强杀运行中的 `narabox-root`（`DPID=13219`）：看门狗自动检测到失联并完成全量清理（`narabox-*` 与 `sing-box-*` 链归零 `LEFTOVER_COUNT=0`，服务切回 `Stopped`）；重新启动 `RootTunService`（`DPID=14153`）后实测直连 `baidu` `HTTP 200`（`0.13s`）、IPv4 代理 `google/generate_204` `HTTP 204`（`0.51s`）、IPv6 代理 `google/generate_204` `HTTP 204`（`0.25s`，FakeIPv6 `fc00::3`）。
+
 ## 2026-12-30 — 第三十轮 DNS/IPv6 防泄漏与安全加固及调试命令行备份导出/导入
 
 **Go 核心（`experimental/naraboxroot/`、`cmd/sing-box/cmd_narabox_root.go`）**
