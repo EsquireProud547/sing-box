@@ -2,6 +2,39 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.7`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2026-12-30 — 第二十九轮 全栈网络核心与同类隐患深度审计修复及真机实测
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **多 TUN 主入站选择与保留 fwmark 隔离**（`dns_config.go`、`dns_hijack.go`）：`selectPrimaryV6BlockTun()` 优先选取 `auto_redirect: true` 的 root-netns TUN（其次 `dns_mode: hijack`），避免非首位 `auto_redirect` TUN 未豁免 `autoRedirectOutputMark` 导致核心自身 IPv6 出站被 `narabox-v6-blk` 阻断；当 `reservedDefaultMark == true`（如命中 Android `netd` `0x20000`）时，不再向 `narabox-v6-blk`、`narabox-dns-v6blk`、`narabox-dns-out`、`narabox-dns-mark` 及外部 DNS 回退守卫写入 `--mark <mark>/<mark> -j RETURN`，杜绝 `netd` 套接字绕过 DNS 劫持/IPv6 阻断。
+- **边车开关保底、启动发布复检、异步 Doze 内存回收与 `ndc` `WaitDelay`**（`service.go`、`run.go`、`dns_hijack.go`）：
+  - `effectiveBlockIPv6Data()` 移除空字符串归零分支，防止空/纯空白 `root-tun.block-ipv6` 覆盖 `--block-ipv6-data=true`；
+  - `os.Rename(stagingSockPath, sockPath)` 后复检 `ctx.Err()` 并在取消时立即撤销清理，将 `runPauseWorker` 移至发布复检后启动以消除与 `failCleanup()` 的竞态；
+  - `DevicePause()` 改用 `pausePurgeInFlight` 防重入异步协程执行 `freeOSMemory()` + `purgeNativeMem(true)`，避免 `SIGUSR2` 唤醒卡在 `M_PURGE_ALL` 后方；
+  - `flushAndroidDnsCache()` 的 `ndc` 命令统一附加 `WaitDelay = 1s` 防管道继承挂起。
+- `hardening_test.go` 新增 4 组专项回归测试（覆盖多 TUN 选主、Android 保留 `default_mark` 零豁免、空边车文件保留 CLI 标志与 `DeviceWake` 非阻塞）。
+
+**Android 客户端（`clients/android`，commit `a883a9d`）**
+- **Root 守护进程 FIFO 安全、停服核验、预检防锁死与全模式生命周期**（`RootDaemonController.kt`、`RootTunPreflightChecker.kt`、`DefaultNetworkListener.kt`、`DefaultNetworkMonitor.kt`、`BoxService.kt`、`VPNService.kt`、`VpnPackagePolicy.kt`、`RootTunService.kt`、`ServiceConnection.kt`、`ServiceTransitions.kt`、`ShortcutActivity.kt`）：
+  - `FifoDelivery` 改用 `O_WRONLY | O_NONBLOCK` 轮询 `ENXIO` 与 `fdLock` 保护下的非阻塞分块 `Os.write()`，根治 `abortAndCleanup()` 并发 `Os.close(fd)` 引发的 FD 复用明文泄密与未连接 FIFO 永久泄漏线程；
+  - `buildStopAndWaitScript()` 强杀后复检 `is_target_alive` 输出 `STILL_ALIVE`，`stopInternal()` 仅在确认停服后清理 `metaFile`/`blockIpv6FlagFile`/代理缓存；`clean_singtun_iptables()` 回退优先按单行 `restore_apply` 删除；
+  - `RootTunPreflightChecker` 引入 `ipt_exec()` 短路 `rc=4`（xtables 锁超时），根治无超时 `iptables -w` 卡死 libsu 常驻 Shell；
+  - `DefaultNetworkListener` 在无监听时忽略迟到 `NetworkMessage.Put`，`DefaultNetworkMonitor` 在回调注册失败（`fallback = true`）时启用 3s 有界轮询保持网络/DNS 变更追踪；
+  - `BoxService.overrideOptions()` 在 INCLUDE 空列表时不再追加自身包名，`VPNService.openTun()` 校验至少 1 个非自身包成功加入并为降级 `172.19.0.1/30` 补齐 DNS 主机路由固定，`VpnPackagePolicy` 拒绝非数字 `#userId`；
+  - 补齐 `BoxService` `activeBoxOwner` 守卫与 `onDestroy()` 中断在途启动、`RootTunService.onDestroy()` 异步停服期间维持 `Status.Stopping`、`ServiceConnection.onServiceDisconnected()`/`onBindingDied()` 陈旧连接守卫、`ServiceTransitions` 将 `RejectedExecutionException` 判为 `alive = true`，以及 `ShortcutActivity` 单次守卫与 `ROOT_TUN` 冷启动 `probeRunning()` 判断。
+- **1.15 Schema TUN 注入与配置合并管线对齐**（`RuntimeTunInjector.kt`、`ProfileMerger.kt`、`RuntimeConfigHelper.kt`）：
+  - 补齐 `endpoints[].tls`（`masque`/`sstp`）与 `endpoints[].certificate_provider`（`ikev2`）的 `routing_mark` 剥离及 `detour` 重映射/清理，兼容单对象 `services[].mesh_with`，丢弃空组时 `outbound.detour` 避开分组目标防 2 跳成环；
+  - `ensurePrivateIpBypassRule()` 遇普通路由规则即止步；`ensureInjectedTunDnsHijackRule()` 复用完整覆盖度与前置 DNS-sniff 分析；VPN `vpnAutoRedirectActive` 门控于 `tun.auto_route == true`；非 `auto_redirect` `ROOT_TUN` 将 `tunAddresses` 纳入 `protectedRanges`；`applyRootUidPolicy()` 以 `Long` 保留 `uint32` UID（`> Int.MAX_VALUE`）；`default_mark` 补齐 `uint32` 上界校验；`resolveVirtualTunDnsAddresses()` 遇显式 `dns_address` 返回空（对齐 `protocol/tun/inbound.go:340`）且 `nextHostAddressInPrefix()` 支持 `/31` 与 `/127`；`analyzeDnsHijackCoverage()` 严格排除显式禁用 `auto_route`/`auto_redirect` 的 TUN；`discoverActiveFakeIpCidrs()` 纳入已启用覆写。
+- **出口 IP、网络诊断、本地备份、订阅/覆写并发与诊断导出加固**（`ExitInfoClient.kt`、`DashboardViewModel.kt`、`DiagnosticsViewModel.kt`、`CommandClient.kt`、`HTTPClient.kt`、`LocalBackupManager.kt`、`MainActivity.kt`、`ServiceSettingsScreen.kt`、`ProfileManager.kt`、`SubscriptionUpdateCoordinator.kt`、`OverrideManager.kt`、`UpdateProfileWork.kt`、`DebugInfoExporter.kt`）：
+  - `ExitInfoClient` 增加 `cacheGeneration`、活跃 `routeLeaf`/`clashMode` 同步、请求后 `ensureActive()` + 上下文复检与受限重定向校验；`DashboardViewModel` 过滤远端模式与不匹配上下文缓存；`DiagnosticsViewModel` 为出口/DNS/连通性探测补齐单调序列号防并发覆盖；
+  - `CommandClient` 在锁内复检 epoch 后写入缓存并透传 `CancellationException`；活跃 `ROOT_TUN`/`NORMAL` 下 `HTTPClient` 跳过磁盘原始 profile 回退；
+  - `LocalBackupManager` 校验 `stopEverything()` 结果、`REPLACE` 改为先建后删（失败自动回滚）、切离 `ROOT_TUN` 同步删开机脚本、拒绝缺失 `contentFile` 的损坏 ZIP 并排除 `ACTIVE_REMOTE_SERVER_ID`；
+  - `MainActivity` 补齐启动门禁复检与重启等待 `isAnyServiceStopping()`、`ServiceSettingsScreen` 校验开机脚本清理结果、`ProfileManager`/`OverrideManager` 在 `mutationMutex` 内原子提交订阅与远程覆写防删除孤儿文件与覆盖用户编辑、`DebugInfoExporter` 隔离 `zip.write()` 错误与超时并修复 `pm` 回退条件。
+
+**本地验证与索尼真机实测（`QV722DGK54`）**
+- Go 全量门禁：`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **0 diff**；`gofmt` clean、`go vet` 通过；无 tag、默认 tags + LDFLAGS、`android/arm64`、`darwin/arm64`、`windows/amd64` 五平台编译全部通过；`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/`（`27.936s`）与 `go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过。
+- 原生核心与 APK：`./clients/android/scripts/build_core.sh` 通过（`libbox.aar` 27M、`libbox-legacy.aar` 22M、`libboxcore.so` 5.8K，`narabox_run_root` 导出校验通过）；`spotlessCheck`、三渠道（`other`/`play`/`otherLegacy`）编译、**231 项单测全部通过（0 失败 0 跳过）** 及 `:app:assembleOtherRelease`（R8 + `lintVitalOtherRelease` + 签名，`36M`）全部通过。
+- 索尼真机实测：覆盖安装新构建的 `NaraBox-1.15.0-beta.7-arm64-v8a.apk`（备份并按新 UID `10353` 恢复全部配置/覆写数据），端到端实测新编译 `libbox.so` + `libboxcore.so`（`narabox-root`）：`narabox` TUN 双栈 `UP`、`command.sock`（`0660 u0_a353:u0_a353`）原子发布；UID 2000 实测 `www.baidu.com`（`HTTP 200` + `reverse_mapping`）、本地代理 `127.0.0.1:2080`（`HTTP 200`）、全局 IPv6 UDP/53 返回 FakeIP `198.18.0.2`（`narabox-dns-v6guard` `-o narabox` 命中、`DROP=0`）、`narabox-dns-v6blk` 拒接 `fe80::/10` UDP/53；空 `root-tun.block-ipv6` 边车下 `--block-ipv6-data` 正常激活 `narabox-v6-blk`（保留 NDP/MLD `130-137, 143` 与 DHCPv6）；Doze `SIGUSR1` → 立即 `SIGUSR2`、中断重载与 `SIGTERM` 退出后 IPv4/IPv6 防火墙链与策略路由 100% 零残留。
+
 ## 2026-12-29 — 第二十八轮 5 项上游兼容 TUN 增强配置与 Root TUN 内核能力预检
 
 **Android 客户端：5 项 TUN 配置增强（`clients/android`，零侵入上游核心）**

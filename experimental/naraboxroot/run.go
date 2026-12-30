@@ -737,24 +737,32 @@ func Run(opts Options) error {
 		}
 	}
 
-	// Mark startup complete and launch pause worker BEFORE publishing command.sock so a
-	// client polling command.sock cannot send SIGHUP/SIGUSR1 into the "during startup" window.
-	startupDone.Store(true)
-	// Handle Doze pause/wake transitions on a dedicated worker so waiting on reloadMu
-	// during an in-flight reload never blocks the main event loop from handling stop signals.
-	go runPauseWorker(ctx, pauseNotify, applyPendingPause)
-
 	if ctx.Err() != nil {
 		grpcServer.Stop()
 		if stopped, stopErr := startupInterrupted(); stopped {
 			return stopErr
 		}
 	}
+	// Mark startup complete right before publishing command.sock so a client polling
+	// command.sock cannot send SIGHUP into the "during startup" window, while keeping
+	// runPauseWorker unstarted until after publish+recheck so failCleanup() cannot race it.
+	startupDone.Store(true)
 	if err := os.Rename(stagingSockPath, sockPath); err != nil {
 		grpcServer.Stop()
 		failCleanup()
 		return E.Cause(err, "publish command socket")
 	}
+	if ctx.Err() != nil {
+		grpcServer.Stop()
+		if stopped, stopErr := startupInterrupted(); stopped {
+			return stopErr
+		}
+	}
+	// Handle Doze pause/wake transitions on a dedicated worker so waiting on reloadMu
+	// during an in-flight reload never blocks the main event loop from handling stop signals.
+	// Any SIGUSR1/SIGUSR2 received before this point is buffered in pendingPause and drained
+	// immediately when runPauseWorker starts.
+	go runPauseWorker(ctx, pauseNotify, applyPendingPause)
 
 	// Watchdog: if the owning Android app has no remaining processes (force-stop, uninstall,
 	// SIGKILL of app process), stop cleanly so TUN/iptables rules do not outlive the app forever.

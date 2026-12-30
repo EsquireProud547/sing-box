@@ -1547,7 +1547,7 @@ func TestUnsetDefaultMarkOmitsZeroMarkRule(t *testing.T) {
 		rulePrio:     8999,
 	}
 	dummyLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 5, Name: "tun0"}}
-	err = h.setupIPv4(context.Background(), dummyLink, cfg.dns4, cfg.mark, false, true, 9000, 10000, true, true, nil)
+	err = h.setupIPv4(context.Background(), dummyLink, cfg.dns4, cfg.mark, cfg.mark, false, true, 9000, 10000, true, true, nil)
 	require.NoError(t, err)
 	logBytes, readErr := os.ReadFile(iptLog)
 	require.NoError(t, readErr)
@@ -2788,4 +2788,165 @@ func TestNonAndroidNFTablesAutoRedirectSkipsPhantomTProxyPostGuard(t *testing.T)
 	require.NoError(t, h.setupForOSWithOptions(context.Background(), cfg, 10000, false, false))
 	logStr := string(mustReadFile(t, ip6Log))
 	require.NotContains(t, logStr, "--mark 0x1/0xffffffff", "non-Android nftables auto_redirect must not install phantom tproxyMark 0x1 DROP rule")
+}
+
+func TestV6DataBlockPrefersAutoRedirectTunOverEarlierNonAutoRedirectTun(t *testing.T) {
+	dir := t.TempDir()
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [
+			{
+				"type": "tun",
+				"tag": "tun-aux",
+				"address": ["172.19.1.1/30"],
+				"auto_route": false,
+				"auto_redirect": false,
+				"dns_mode": "disabled"
+			},
+			{
+				"type": "tun",
+				"tag": "tun-main",
+				"address": ["172.19.0.1/30"],
+				"auto_route": true,
+				"auto_redirect": true
+			}
+		]
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), cfg, 10000, true, true))
+	logStr := string(mustReadFile(t, ip6Log))
+	require.Contains(t, logStr, "narabox-v6-blk -m mark --mark 0x200000/0x600000 -j RETURN", "must exempt auto_redirect output mark from the auto_redirect TUN")
+	require.NotContains(t, logStr, "narabox-v6-blk -m owner --uid-owner 0 -j RETURN", "must not unconditionally exempt UID 0 when an auto_redirect TUN is present")
+}
+
+func TestReservedAndroidDefaultMarkNotExemptedInIptablesChains(t *testing.T) {
+	dir := t.TempDir()
+	ip4Log := filepath.Join(dir, "iptables.log")
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	origLinkByName := netlinkLinkByName
+	origRouteReplace := netlinkRouteReplace
+	origRuleAdd := netlinkRuleAdd
+	origRuleDel := netlinkRuleDel
+	origRouteDel := netlinkRouteDel
+	t.Cleanup(func() {
+		netlinkLinkByName = origLinkByName
+		netlinkRouteReplace = origRouteReplace
+		netlinkRuleAdd = origRuleAdd
+		netlinkRuleDel = origRuleDel
+		netlinkRouteDel = origRouteDel
+	})
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 42, Name: "tun0", Flags: net.FlagUp}}, nil
+	}
+	netlinkRouteReplace = func(*netlink.Route) error { return nil }
+	netlinkRuleAdd = func(*netlink.Rule) error { return nil }
+	netlinkRuleDel = func(*netlink.Rule) error { return nil }
+	netlinkRouteDel = func(*netlink.Route) error { return nil }
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	// 0x20000 overlaps Android netd protectedFromVpn; must rely on UID 0 exemption and never emit --mark 0x20000/0x20000.
+	cfg := []byte(`{
+		"route": { "default_mark": "0x20000" },
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"address": ["172.19.0.1/30"],
+			"auto_route": true,
+			"auto_redirect": false
+		}]
+	}`)
+	require.NoError(t, h.setupForOSWithOptions(context.Background(), cfg, 10000, true, true))
+	log4 := string(mustReadFile(t, ip4Log))
+	log6 := string(mustReadFile(t, ip6Log))
+	require.NotContains(t, log4, "--mark 0x20000/0x20000", "IPv4 narabox-dns-out must not exempt Android reserved mark 0x20000")
+	require.NotContains(t, log6, "--mark 0x20000/0x20000", "IPv6 narabox-dns-v6blk / narabox-v6-blk must not exempt Android reserved mark 0x20000")
+	require.Contains(t, log4, "--uid-owner 0 -j RETURN", "reserved default_mark must fall back to UID 0 exemption")
+}
+
+func TestEmptyBlockIPv6SidecarPreservesCLIFlag(t *testing.T) {
+	dir := t.TempDir()
+	sidecar := filepath.Join(dir, "root-tun.block-ipv6")
+	require.NoError(t, os.WriteFile(sidecar, []byte("  \n"), 0o600))
+	h := &naraboxRootHandler{
+		blockIPv6Data:     true,
+		blockIPv6FlagFile: sidecar,
+	}
+	require.True(t, h.effectiveBlockIPv6Data(), "empty/whitespace sidecar must not override --block-ipv6-data=true")
+
+	require.NoError(t, os.WriteFile(sidecar, []byte("0\n"), 0o600))
+	require.False(t, h.effectiveBlockIPv6Data(), "explicit 0 sidecar must override to false")
+}
+
+func TestDeviceWakeNotBlockedByDevicePauseReclamation(t *testing.T) {
+	dir := t.TempDir()
+	ctx := filemanager.WithDefault(context.Background(), dir, dir, -1, -1)
+	ctx = include.Context(ctx)
+	goodCfg := `{"log":{"level":"error"},"outbounds":[{"type":"direct","tag":"direct"}]}`
+
+	origFree := freeOSMemory
+	origPurge := purgeNativeMem
+	unblock := make(chan struct{})
+	startedReclaim := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-unblock:
+		default:
+			close(unblock)
+		}
+		freeOSMemory = origFree
+		purgeNativeMem = origPurge
+	})
+	freeOSMemory = func() {
+		select {
+		case <-startedReclaim:
+		default:
+			close(startedReclaim)
+		}
+		<-unblock
+	}
+	purgeNativeMem = func(bool) {}
+
+	handler := &naraboxRootHandler{ctx: ctx}
+	started := daemon.NewStartedService(daemon.ServiceOptions{
+		Context: ctx,
+		Handler: handler,
+	})
+	t.Cleanup(func() {
+		_ = started.CloseService()
+		started.Close()
+	})
+	handler.startedService = started
+	require.NoError(t, started.StartOrReloadService(ctx, goodCfg, nil))
+
+	done := make(chan struct{})
+	go func() {
+		handler.DevicePause()
+		handler.DeviceWake()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DevicePause/DeviceWake blocked behind memory reclamation")
+	}
+	require.False(t, started.Instance().PauseManager().IsDevicePaused())
+	close(unblock)
+	require.Eventually(t, func() bool { return !handler.pausePurgeInFlight.Load() }, 2*time.Second, 10*time.Millisecond)
 }

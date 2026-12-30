@@ -39,6 +39,7 @@ type naraboxRootHandler struct {
 	reloadMu              sync.Mutex
 	stopping              atomic.Bool
 	desiredPaused         atomic.Bool
+	pausePurgeInFlight    atomic.Bool
 	appliedPaused         bool
 	postLoadTrimAtNs      atomic.Int64
 	lastGoodConfig        []byte
@@ -56,7 +57,7 @@ func (h *naraboxRootHandler) effectiveBlockIPv6Data() bool {
 			switch strings.TrimSpace(string(data)) {
 			case "1", "true", "on":
 				return true
-			case "0", "false", "off", "":
+			case "0", "false", "off":
 				return false
 			}
 		}
@@ -322,12 +323,25 @@ func (h *naraboxRootHandler) DevicePause() {
 		didPause = h.applyPauseLocked(true)
 	}
 	h.reloadMu.Unlock()
-	// Perform expensive OS heap + Bionic native arena reclamation outside reloadMu so
-	// concurrent ServiceReload / DeviceWake / SIGTERM cleanup are never blocked by M_PURGE_ALL,
-	// and skip reclamation if DeviceWake() already cleared desiredPaused.
+	// Perform expensive OS heap + Bionic native arena reclamation asynchronously outside
+	// reloadMu and off the pause worker so concurrent ServiceReload / DeviceWake / SIGTERM
+	// cleanup are never blocked by M_PURGE_ALL, and skip reclamation if DeviceWake() already
+	// cleared desiredPaused.
 	if didPause && h.desiredPaused.Load() && !h.stopping.Load() {
-		freeOSMemory()
-		purgeNativeMem(true)
+		if h.pausePurgeInFlight.CompareAndSwap(false, true) {
+			freeFn, purgeFn := freeOSMemory, purgeNativeMem
+			go func() {
+				defer h.pausePurgeInFlight.Store(false)
+				if !h.desiredPaused.Load() || h.stopping.Load() {
+					return
+				}
+				freeFn()
+				if !h.desiredPaused.Load() || h.stopping.Load() {
+					return
+				}
+				purgeFn(true)
+			}()
+		}
 	}
 }
 

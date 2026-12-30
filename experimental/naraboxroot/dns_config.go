@@ -41,6 +41,7 @@ type rootTunInfo struct {
 	ifaceName              string
 	netNs                  string
 	autoRedirect           bool
+	dnsHijack              bool
 	autoRedirectInputMark  uint32
 	autoRedirectOutputMark uint32
 	autoRedirectResetMark  uint32
@@ -171,11 +172,20 @@ func parseTunInboundsForOS(configBytes []byte, isAndroid bool) ([]*rootTunInfo, 
 			IncludeUID: includeUID,
 			ExcludeUID: excludeUID,
 		}
+		dnsMode := inb.DNSMode
+		if dnsMode == "" {
+			if inb.AutoRoute || inb.AutoRedirect {
+				dnsMode = "hijack"
+			} else {
+				dnsMode = "disabled"
+			}
+		}
 		out = append(out, &rootTunInfo{
 			tag:                    inb.Tag,
 			ifaceName:              inb.InterfaceName,
 			netNs:                  strings.TrimSpace(inb.NetNs),
 			autoRedirect:           inb.AutoRedirect,
+			dnsHijack:              dnsMode == "hijack",
 			autoRedirectInputMark:  parseAutoRedirectMarkForOS(inb.AutoRedirectInputMark, defaultInputMark, isAndroid),
 			autoRedirectOutputMark: parseAutoRedirectMarkForOS(inb.AutoRedirectOutputMark, defaultOutputMark, isAndroid),
 			autoRedirectResetMark:  parseAutoRedirectMarkForOS(inb.AutoRedirectResetMark, defaultResetMark, isAndroid),
