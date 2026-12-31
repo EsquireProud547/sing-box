@@ -1,6 +1,29 @@
 # NaraBox Fork 修复与验证记录
 
-本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.7`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
+本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.8`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
+
+## 2027-01-01 — 升级上游基线至 `v1.15.0-beta.8`、同步分支名并备份旧分支为 tag
+
+**分支与备份**
+- 主仓：`feat/1.15.0-beta.7` → 重命名为 **`feat/1.15.0-beta.8`**，旧分支尖端 `9fae6c7bc` 以 annotated tag **`backup/pre-beta8-9fae6c7b`** 备份；合并 `upstream` tag `v1.15.0-beta.8`（尖端 `6ce13cc06 Fix forwarded TCP connections timing out in auto-redirect`）。
+- 子模块 `clients/android`：`feat/1.15.0-beta.7` → **`feat/1.15.0-beta.8`**，旧尖端 `0e5bf42` 以 tag **`backup/pre-beta8-0e5bf42`** 备份；合并 `SagerNet/sing-box-for-android` dev `176cc08 Bump version 1.15.0-beta.8`（提交 `6ba6778 chore(narabox): merge upstream 1.15.0-beta.8 and bump version`），`VERSION_NAME=1.15.0-beta.8`、`VERSION_CODE=769`；`scripts/build_core.sh` 默认 `VERSION` 同步为 `1.15.0-beta.8`。
+
+**上游历史重写造成的假冲突及处理**
+- 上游在 beta 之间 force-push 重写了 `dev`/`testing` 历史，`git merge-base` 退回到 `8565ad8 Bump version 1.14.12`，git 把 fork 早已吸收的上游改动当成新改动：子模块 27 个、父仓 43 个冲突文件，真实语义冲突仅各 2～3 个。
+- 子模块：以 force-push 前的旧尖端 `39bf570 Bump version 1.15.0-beta.7` 为**真实合并基**逐文件 `git merge-file` 重做三方合并，25 个文件自动干净合并；仅 `BoxService.onStartCommand()`（上游 `ef69c3e`：前台服务被系统拒绝时捕获 `SecurityException` 转 `stopAndAlert` 而非崩溃）与 `EditProfileContentViewModel`（上游 `4feffbb`/`168e805`：`init` 加载、`attachEditor(editor, initialContent)`、`isLoading` 拆分为 `isSaving`/`isFormatting`）需手工解决，保留 fork 的 `CancellationException` 透传与前台服务通知契约（含 `Stopping` 分支同样包上 `SecurityException` 守卫）。合并提交暂存差异恰为上游真实增量 14 个文件（+`build_core.sh`）。
+- 父仓：`git diff --name-only v1.15.0-beta.7 HEAD` 列出 fork 真正触碰的 28 个文件；43 个冲突中 40 个为 fork 从未修改的上游文件，一律取上游版本，仅手工合并 3 个定制点——`experimental/libbox/ffi.json`（上游 `build.tags` 新增 `grpcnotrace`、移除 Apple overlay，仅保留 `ndk_version: "${NDK_VERSION}"`）、`experimental/libbox/command_socket_unix.go`（上游未变，保留 `commandSocketPath()` 补丁）与 `clients/android` gitlink；同时删除上游已移除的 `experimental/libbox/overlay/cpu_arm64_ios.go`（期间曾误删上游仍存在的 `adapter/outbound.go`，已从 tag 恢复）。合并后 `git diff --cached --name-status v1.15.0-beta.8` 过滤 fork 自有路径后输出为空。
+- 合并后核查：`option/` 在 beta.7→beta.8 **零变化**（`RuntimeTunInjector`/`ProfileMerger` 无需同步新 schema）；新版 `sing-tun v0.9.7-0.20261231030758-d68d7f3ac45d` 的 `redirect.go`/`redirect_linux.go`/`tun.go`/`tun_rules.go` 与旧版逐字节一致（`naraboxroot` 的 mark/掩码/`ExcludedRanges` 镜像继续有效），`redirect_iptables.go` 仅新增一条 TUN 流 TCP REPLY 方向打标规则，不影响 `narabox-dns-v4guard`/`narabox-dns-v6guard` 的匹配前提；`experimental/naraboxroot/` 无需任何适配即编译并通过全部单测。
+
+**文档（`docs/narabox/`）**
+- `AI_AGENT_GUIDE.md`、`README.md`、`android.md` 基线版本与分支名同步为 `v1.15.0-beta.8` / `feat/1.15.0-beta.8`，`README.md` 链数更正为 8 链；`AI_AGENT_GUIDE.md` §8 新增第 5 条「上游强推重写历史时的假冲突处理」与第 6 条编号顺延，§6.2 新增 R8 阶段 daemon 被 `earlyoom` 杀掉的真实原因与受限堆构建命令。
+
+**本地验证与索尼真机实测（`QV722DGK54`）**
+- Go 全量门禁（合并后）：`gofmt -s` clean、`go vet` 通过；`option/`、`route/`、`daemon/`、`protocol/`、`.github/`、`adapter/`、`common/`、`transport/`、`service/`、`release/`、`test/` 与 `v1.15.0-beta.8` **0 diff**（`experimental/libbox/` 仅剩 8 个 fork 自有/定制文件）；无 tag、默认 tags（新增 `grpcnotrace`）+ LDFLAGS、`android/arm64`、`darwin/arm64`、`windows/amd64` 五平台编译通过；`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/`（`28.324s`）、`go test -count=1 ./experimental/libbox/ ./route/...` 通过。
+- Android：`./clients/android/scripts/build_core.sh` 通过（`libbox.aar` 26M，较 beta.7 少 1M——上游移除 gVisor 依赖；`libbox-legacy.aar` 22M、`libboxcore.so` 5.8K，`narabox_run_root` 导出校验通过）；`spotlessCheck`、三渠道（`other`/`play`/`otherLegacy`）Kotlin 编译、**24 类 235 例单测（0 失败 0 跳过）** 与 `:app:assembleOtherRelease`（R8 + `lintVitalOtherRelease` + 签名，`NaraBox-1.15.0-beta.8-arm64-v8a.apk` 36,697,372 bytes）全部通过。构建受宿主 `earlyoom -m 10,5` 影响：三渠道编译与 R8 在同一 JVM 内累积到 ~3.9 GiB RSS 即被 SIGTERM，须按 `--no-daemon --max-workers=1 -Dorg.gradle.jvmargs="-Xmx2600m~2800m -XX:MaxMetaspaceSize=640m~700m"` 分进程执行并先清理残留 Kotlin 编译 daemon；未修改仓库 `gradle.properties`。
+- 真机实测（`adb install -r` 覆盖安装，`versionName=1.15.0-beta.8`/`versionCode=769`；旧守护进程 `SIGTERM` 3s 零残留后重启）：
+  - **Root TUN 与防泄漏全过**：`narabox` 双栈 TUN `UP`、`command.sock`（`0660 u0_a353:u0_a353`）原子发布、8 条 `narabox-*` 链全部正确挂载；UID 2000 实测 UDP/53 v4/v6 均返回劫持应答（FakeIP），TCP/53 v4（REDIRECT）与 v6（TPROXY）均到达核心，`fe80::1%wlan0:53` 由 `narabox-dns-v6blk` 立即 `REJECT`，DoT `853` v4/v6 被核心 `port=853 => reject` 拦截；`SO_BINDTODEVICE(wlan0)` UDP DNS 探针 `wlan0` 抓包 **0 包**、`narabox-dns-v4guard` `ctstate DNAT DROP` +2 且 `sendto` 立即 `EPERM`，未绑定探针正常应答；`narabox-dns-v6guard` `DROP = 0` 零误杀；直连 `curl -4 https://www.baidu.com` `200`（`0.13~0.31s`）。
+  - **生命周期**：`SIGTERM` 停服 3s 内 `iptables`/`ip6tables`（含 `narabox-dns-v4guard`）与策略路由 100% 零残留、无 `dirty` 标记；`kill -9` 模拟崩溃后 Android 看门狗 7s 内完成残留清扫（`narabox-*`/`sing-box-*` 链与规则归零，`command.sock` 清除）；重新启动 `RootTunService` 立即恢复；`logcat` 零崩溃。
+  - **已知外部问题（非本次升级引入）——机场节点侧故障**：beta.8 上全部 anytls 节点（香港/新加坡/印度/家宽）urltest 均 `unavailable: EOF`，`curl` Google `generate_204` 与 Cloudflare 均 `code=000`。真机抓包实证服务端在 TCP 握手后**接收窗口仅 16 字节且不读取任何应用数据**：`SYN-ACK → client 发出 1597 字节 ClientHello → server ACK ack 1 win 16 SACK{1441:1598} → client 重传前 1440 字节 3 次 → 4.5s 后 server FIN (seq 1, ack 1)`，两个入口 IP（`35.74.64.236`/`47.129.46.106:11007`）行为一致；绕过 sing-box 的裸 `SO_MARK` TCP 套接字同样连不上（`Connection timed out`），而百度 `443`/`223.5.5.5:443` 毫秒级可达；`sing-anytls` 与 `protocol/anytls/` 在 beta.7→beta.8 无任何变化，且 beta.7 构建在 00:37 经同一节点工作正常。结论为该机场中转层故障/服务端过载，与核心版本无关；**经代理路径的端到端连通性回归待节点恢复后补测**。
 
 ## 2027-01-01 — 第三十二轮 同类隐患深查：IPv4 `SO_BINDTODEVICE` DNAT 明文 DNS 泄漏根治（IPv6 守卫镜像链）与外部 DNS 守卫误杀加固
 

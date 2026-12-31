@@ -12,7 +12,7 @@
 
 **【当前阶段明确标注：本 Fork 暂不做 CI 更改】**
 
-上游继承来的 `.github/workflows/`（如 `lint.yml`、`test.yml`、`build.yml`）只在 `oldstable / stable / testing / unstable` 等分支 push 时触发，本 fork 的日常开发分支（`feat/1.15.0-beta.7` 等）不会自动触发 CI。**这是当前已知的、被人为接受的现状，不是让你去修的 Bug。**
+上游继承来的 `.github/workflows/`（如 `lint.yml`、`test.yml`、`build.yml`）只在 `oldstable / stable / testing / unstable` 等分支 push 时触发，本 fork 的日常开发分支（`feat/1.15.0-beta.8` 等）不会自动触发 CI。**这是当前已知的、被人为接受的现状，不是让你去修的 Bug。**
 
 未经用户在当前任务中**明确、单独地口头/文字授权**，你**绝对禁止**：
 
@@ -28,7 +28,7 @@
 
 ## 1. 先认清边界：哪些是上游代码，哪些是 Fork 定制
 
-动手前必须先确认改动落在哪一层。本 fork 的核心定制清单（`git diff v1.15.0-beta.7..HEAD`）目前仅包含：
+动手前必须先确认改动落在哪一层。本 fork 的核心定制清单（`git diff v1.15.0-beta.8..HEAD`）目前仅包含：
 
 | 文件/目录 | 性质 | 修改约束 |
 | --- | --- | --- |
@@ -40,7 +40,7 @@
 | `.gitmodules` | 指向 Android fork | 不要改动其他三个子模块 URL |
 | `clients/android` | Git 子模块（独立仓库，含 `scripts/narabox_launcher.c` 轻量启动器、`override/`、`LocalBackupManager.kt` 等） | 遵循第 5 节 Android 专项规则与两层提交规则 |
 
-> **上游零触碰基线**：`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 目录与上游 `v1.15.0-beta.7` 保持**逐字节一致（0 diff）**。原因：上游在 `C.IsAndroid && platformInterface != nil` 时强制开启 `FindLevelOwner` 是 Android VPN 按应用代理所依赖的原版行为；而 `narabox-root` 不注册 `adapter.PlatformInterface`（为 nil），上游原生 `bool` 逻辑在 Root TUN 下天然满足需求，无需改上游结构体。
+> **上游零触碰基线**：`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 目录与上游 `v1.15.0-beta.8` 保持**逐字节一致（0 diff）**。原因：上游在 `C.IsAndroid && platformInterface != nil` 时强制开启 `FindLevelOwner` 是 Android VPN 按应用代理所依赖的原版行为；而 `narabox-root` 不注册 `adapter.PlatformInterface`（为 nil），上游原生 `bool` 逻辑在 Root TUN 下天然满足需求，无需改上游结构体。
 
 **隔离原则（防止污染上游行为）**：
 
@@ -65,7 +65,7 @@
    - 不得擅自修改 `go.mod` / `go.sum` 中的 `github.com/sagernet/*` fork 依赖版本（`sing-tun`、`sing-quic`、`quic-go`、`gvisor`、`sing` 等）。这些版本与上游代码严格绑定。
    - 不得改动 `release/LDFLAGS`（含 `-checklinkname=0`）或去掉构建 tags 里的 `badlinkname`。项目有 60+ 处 `go:linkname`，去掉 `-checklinkname=0` 会直接链接失败。
 4. **禁止对 `option/`、`route/`、`daemon/`、`protocol/` 重新引入分叉**：
-   - `option/`、`route/`、`daemon/`、`protocol/` 当前与上游 `v1.15.0-beta.7` 零 diff，**严禁**把 `FindProcess` 再改成 `*bool`、严禁在 `route/router.go` 加私有分支，也不要把上游 `bool` 改成 `*bool` 或往 `RouteOptions`/`InboundOptions` 塞私有字段。
+   - `option/`、`route/`、`daemon/`、`protocol/` 当前与上游 `v1.15.0-beta.8` 零 diff，**严禁**把 `FindProcess` 再改成 `*bool`、严禁在 `route/router.go` 加私有分支，也不要把上游 `bool` 改成 `*bool` 或往 `RouteOptions`/`InboundOptions` 塞私有字段。
    - 如 `narabox-root` 确需特殊配置解释，只允许在 `experimental/naraboxroot/`、`cmd/sing-box/cmd_narabox_root.go` 或启动前的配置预处理里完成，不得修改上游解析与路由判断。
 5. **禁止危险系统操作**：
    - 不得在本机或测试设备上执行未经用户确认的 `iptables -F`、清空整张路由表、杀非本 daemon 管理的进程、或清理 `/data/adb` 下非 narabox 文件。
@@ -289,7 +289,7 @@ import (
 gofmt -l cmd/sing-box experimental/naraboxroot experimental/libbox/command_socket_*.go experimental/libbox/narabox_root_android.go experimental/libbox/memory_narabox_*.go experimental/libbox/narabox_helpers.go route option
 
 # 2. 上游零触碰门禁（输出必须为 0）
-git diff v1.15.0-beta.7 -- option/ route/ daemon/ protocol/ .github/ | wc -l
+git diff v1.15.0-beta.8 -- option/ route/ daemon/ protocol/ .github/ | wc -l
 
 # 3. 无 tag 编译（上游 CI 必测项，漏 import/build tag 在这里暴露；输出到 /dev/null 避免在工作区残留二进制）
 go build -o /dev/null ./cmd/sing-box
@@ -328,6 +328,8 @@ golangci-lint run ./experimental/naraboxroot/... ./cmd/sing-box/... ./route/...
 ./gradlew :app:spotlessApply :app:spotlessCheck
 ```
 
+- **R8 阶段 "Gradle build daemon disappeared unexpectedly" 的真实原因**：`gradle.properties` 默认 `org.gradle.jvmargs=-Xmx8192m`，而宿主若只有 7～8 GiB 内存且运行着 `earlyoom`，`assembleOtherRelease` 的 R8 会在堆增长时被 earlyoom 直接杀掉（daemon 无 Java 异常、无 `BUILD FAILED` 行，管道末尾 `| tail` 还会把退出码掩盖成 0）。此时不要改仓库配置，改用 `./gradlew :app:assembleOtherRelease --no-daemon --max-workers=1 -Dorg.gradle.jvmargs="-Xmx2800m -XX:MaxMetaspaceSize=700m -Dfile.encoding=UTF-8"`，并且**务必通过 `> log 2>&1; echo $?` 捕获真实退出码并核对 APK 时间戳**，不要信任 `gradlew ... | grep | tail` 的退出码。
+
 - **关于 `detekt` 的真实基线（防止 AI 谎报或作弊）**：当前仓库未包含 `config/detekt/baseline.xml`，直接跑 `detekt` 在干净的上游 HEAD 上就会报约 2500+ 条历史告警（包含大量上游未改动文件的 `MagicNumber`/`NoUnusedImports` 等）。因此：
   - **禁止**为了“让 detekt 过”而临时生成/塞入 `baseline.xml`、修改 `detekt.yml` 关闭规则，或往文件头加 `@Suppress` 掩盖自己新写的烂代码。
   - 你的硬性要求是：`spotlessCheck`、`testOtherDebugUnitTest` 必须通过；若额外跑了 `detekt`，只能把它当作参考对比，如实报告历史基线失败，并自查本次新增代码没有引入严重规则问题。
@@ -362,7 +364,7 @@ golangci-lint run ./experimental/naraboxroot/... ./cmd/sing-box/... ./route/...
 
 ## 8. 跟随上游升级的特别规矩
 
-如果用户要求“把上游新版本合进来”（例如从 `v1.15.0-beta.7` 升到下一个 beta）：
+如果用户要求“把上游新版本合进来”（例如从 `v1.15.0-beta.8` 升到下一个 beta）：
 
 1. **先建备份分支或 tag**，命名沿用仓库已有习惯 `backup/pre-<版本标识>-<短hash>`（仓库里已有 `backup/pre-beta5-7430b988` 先例）。
 2. 合并前检查子模块：Android 上游分支与 fork 分支也要先在 `clients/android` 内处理，不要在父仓用 `git submodule update --remote` 盲目把 Android 子模块指回上游官方仓库。
@@ -373,7 +375,11 @@ golangci-lint run ./experimental/naraboxroot/... ./cmd/sing-box/... ./route/...
 4. 合并后同步更新版本号（如有硬编码默认值）：
    - `clients/android/scripts/build_core.sh` 中 `VERSION="${VERSION:-...}"` 的默认版本；
    - `clients/android/version.properties` 中的 `VERSION_NAME`（上游一般自带更新，确认即可）。
-5. 跑完第 6 节全部本地验证，确认无误后再交付，不得跳过。
+5. **上游强推重写历史时的假冲突处理（beta.7→beta.8 实战教训）**：SagerNet 的 `dev`/`testing` 会在 beta 之间被 force-push 重写，`git merge-base` 会退回到很旧的共同祖先（如 `1.14.12`），导致 git 把 fork 早已吸收的上游改动当成“新改动”，产生几十个**假冲突**（子模块 27 个、父仓 43 个，真实语义冲突仅各 2～3 个）。正确做法：
+   - 父仓：先 `git diff --name-only v<旧tag> HEAD` 列出 fork 真正触碰的文件；冲突文件中凡不在该清单内的上游文件一律取上游版本（`git checkout v<新tag> -- <file>`），仅手工合并 fork 定制点（`ffi.json` 仅保留 `${NDK_VERSION}`、`command_socket_unix.go` 保留 `commandSocketPath()` 补丁、`clients/android` gitlink 指向子模块合并结果）；合并后必须用 `git diff --cached --name-status v<新tag>` 过滤掉 fork 自有路径后**输出为空**，并逐目录核对 `option/ route/ daemon/ protocol/ .github/` 零 diff（注意方向：曾被误删的 `adapter/outbound.go` 这类“上游仍存在”的文件要从新 tag `git checkout` 回来，而上游已删除的文件如 `experimental/libbox/overlay/*` 要删掉）。
+   - 子模块：旧的上游尖端提交（force-push 前的 `Bump version` 提交）仍在本地对象库，以它为**真实合并基**逐文件 `git merge-file -p <ours> <base=旧尖端:file> <theirs=新尖端:file>` 重做三方合并，假冲突自动消失；合并提交后 `git diff --cached HEAD~1 --stat` 应恰好等于上游真实增量（本次 14 个文件）。
+   - 合并后核查 `go list -m -f '{{.Dir}}' github.com/sagernet/sing-tun` 新旧版本的 `redirect.go`/`redirect_linux.go`/`tun.go`/`tun_rules.go` 是否逐字节一致（`naraboxroot` 的 mark/掩码/`ExcludedRanges` 镜像依赖它们），并 `git diff v<旧tag> v<新tag> -- option/` 确认 schema 是否需要同步到 `RuntimeTunInjector`/`ProfileMerger`。
+6. 跑完第 6 节全部本地验证，确认无误后再交付，不得跳过。
 
 ---
 
