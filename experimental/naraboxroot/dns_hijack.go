@@ -36,6 +36,7 @@ type rootDnsHijack struct {
 	ip6tablesPath            string
 	v4Active                 bool
 	v4MangleActive           bool
+	v4PostGuardActive        bool
 	v6NatActive              bool
 	v6MangleActive           bool
 	v6BlockActive            bool
@@ -45,6 +46,7 @@ type rootDnsHijack struct {
 	autoRedirectHijackActive bool
 	v4Touched                bool
 	v4MangleTouched          bool
+	v4PostGuardTouched       bool
 	v6NatTouched             bool
 	v6MangleTouched          bool
 	v6BlockTouched           bool
@@ -53,6 +55,7 @@ type rootDnsHijack struct {
 	v6DataBlockFwdTouched    bool
 	v4Dirty                  bool
 	v4MangleDirty            bool
+	v4PostGuardDirty         bool
 	v6NatDirty               bool
 	v6MangleDirty            bool
 	v6BlockDirty             bool
@@ -220,17 +223,20 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 
 	// sing-box v1.15 sing-tun natively hijacks Android DNS over iptables/NFQUEUE when auto_redirect is enabled.
 	if cfg.autoRedirect {
+		// Resolve the live TUN interface name once for both postrouting guards. A guard must never
+		// be installed with an empty interface name: without the "-o <tunIface> RETURN" exemption its
+		// DROP rule would blackhole every successfully rerouted DNS packet.
+		tunIface := ""
+		if cfg.dns4.IsValid() || cfg.dns6.IsValid() {
+			tunIface = cfg.ifaceName
+			if tunLink, linkErr := findTunLink(cfg.ifaceName, cfg.tunAddr4, cfg.tunAddr6); linkErr == nil && tunLink != nil && tunLink.Attrs() != nil && tunLink.Attrs().Name != "" {
+				tunIface = tunLink.Attrs().Name
+			}
+		}
 		if r.ip6tablesPath != "" {
 			disableNFTables, parseErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
 			enableTProxy := cfg.tunAddr6.IsValid() && (isAndroid || (parseErr == nil && disableNFTables))
 			exemptions, inputMarkExemption, tproxyMarkExemption := autoRedirectIPv6BlockMarksForOS(cfg, isAndroid, enableTProxy)
-			tunIface := ""
-			if cfg.dns6.IsValid() {
-				tunIface = cfg.ifaceName
-				if tunLink, linkErr := findTunLink(cfg.ifaceName, cfg.tunAddr4, cfg.tunAddr6); linkErr == nil && tunLink != nil && tunLink.Attrs() != nil && tunLink.Attrs().Name != "" {
-					tunIface = tunLink.Attrs().Name
-				}
-			}
 			if r.v6BlockDirty {
 				log.StdLogger().Warn("root dns hijack ipv6 block skipped: previous cleanup did not complete")
 			} else if !cfg.dns6.IsValid() || cfg.dns4.IsValid() {
@@ -287,6 +293,29 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 				}
 			}
 		}
+		if cfg.dns4.IsValid() && r.iptablesPath != "" {
+			// Mirror the IPv6 guard: sing-tun DNATs UDP/53 to dns4 and relies on ip_route_me_harder()
+			// after nat OUTPUT. A socket bound to a physical device (SO_BINDTODEVICE) keeps
+			// flowi4_oif constrained, so table 2022 is suppressed and the plaintext query would
+			// egress wlan0/rmnet with the DNATed destination.
+			if r.v4PostGuardDirty {
+				log.StdLogger().Warn("root dns hijack ipv4 postrouting guard skipped: previous cleanup did not complete")
+			} else if tunIface == "" {
+				log.StdLogger().Warn("root dns hijack ipv4 postrouting guard skipped: tun interface not resolved")
+			} else {
+				r.v4PostGuardTouched = true
+				if err := r.setupIPv4PostGuard(ctx, tunIface); err != nil {
+					log.StdLogger().Warn("root dns hijack ipv4 postrouting guard failed: ", err)
+					if ctx.Err() != nil {
+						r.cleanup()
+						return E.Cause(ctx.Err(), "setup ipv4 dns postrouting guard")
+					}
+					r.cleanupIPv4PostGuardOnSetupFailure()
+				} else {
+					r.v4PostGuardActive = true
+				}
+			}
+		}
 		if err := installV6DataBlock(); err != nil {
 			return err
 		}
@@ -332,6 +361,24 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 			return E.Cause(err, "ipv4 dns hijack")
 		}
 		r.v4Active = true
+		// Guard narabox-dns-out DNAT against oif-bound sockets that fail ip_route_me_harder onto TUN
+		// (same leak class as the IPv6 nat guard). ctstate DNAT scoping keeps sing-box's own upstream
+		// queries and excluded apps untouched even for an external dns4 without any dnsMark.
+		if r.v4PostGuardDirty {
+			log.StdLogger().Warn("root dns hijack ipv4 postrouting guard skipped: previous cleanup did not complete")
+		} else if tunLink.Attrs().Name != "" {
+			r.v4PostGuardTouched = true
+			if guardErr := r.setupIPv4PostGuard(ctx, tunLink.Attrs().Name); guardErr != nil {
+				log.StdLogger().Warn("root dns hijack ipv4 nat postrouting guard failed: ", guardErr)
+				if ctx.Err() != nil {
+					r.cleanup()
+					return E.Cause(ctx.Err(), "setup ipv4 nat postrouting guard")
+				}
+				r.cleanupIPv4PostGuardOnSetupFailure()
+			} else {
+				r.v4PostGuardActive = true
+			}
+		}
 	}
 
 	if r.ip6tablesPath != "" {
@@ -356,11 +403,11 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 			}
 			r.v6NatTouched = true
 			var v6NatErr error
+			externalDns6 := !cfg.tunPrefix6.IsValid() || !cfg.tunPrefix6.Contains(cfg.dns6)
 			if r.v6NatDirty || r.v6MangleDirty {
 				v6NatErr = E.New("previous ipv6 nat dns hijack cleanup did not complete")
 			} else {
 				r.v6ExternalDnsMark = 0
-				externalDns6 := !cfg.tunPrefix6.IsValid() || !cfg.tunPrefix6.Contains(cfg.dns6)
 				v6NatErr = r.setupIPv6Nat(ctx, tunLink, cfg.dns6, cfg.mark, exemptMark, externalDns6, cfg.autoRoute, cfg.ruleIndex, appUID, exemptUID0, isAndroid, cfg.excludedUIDRanges, skipLinkLocalInV6Nat)
 			}
 			if v6NatErr != nil {
@@ -403,7 +450,7 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 				// physical interfaces in plaintext.
 				if !r.v6PostGuardDirty && tunLink.Attrs().Name != "" {
 					r.v6PostGuardTouched = true
-					if guardErr := r.setupIPv6NatPostGuard(ctx, tunLink.Attrs().Name, cfg.dns6, r.v6ExternalDnsMark, fallbackBlockExemptions); guardErr != nil {
+					if guardErr := r.setupIPv6NatPostGuard(ctx, tunLink.Attrs().Name, cfg.dns6, r.v6ExternalDnsMark, externalDns6, fallbackBlockExemptions); guardErr != nil {
 						log.StdLogger().Warn("root dns hijack ipv6 nat postrouting guard failed: ", guardErr)
 						if ctx.Err() != nil {
 							r.cleanup()
@@ -445,6 +492,8 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 		" v4=", r.v4Active, "(", r.dns4, ")",
 		" v6nat=", r.v6NatActive, "(", r.dns6, ")",
 		" v6block=", r.v6BlockActive,
+		" v4guard=", r.v4PostGuardActive,
+		" v6guard=", r.v6PostGuardActive,
 		" v6dataBlock=", r.v6DataBlockActive,
 	)
 	return nil
@@ -771,8 +820,10 @@ func (r *rootDnsHijack) setupIPv6PostGuard(ctx context.Context, tunIface string,
 // hijack so oif-bound sockets that fail ip6_route_me_harder cannot leak DNATed port-53 packets
 // to dns6 over physical interfaces. When dnsMark != 0 (external dns6 tagged via narabox-dns-mark),
 // only packets carrying dnsMark are dropped so sing-box's own queries and excluded apps are never
-// blackholed.
-func (r *rootDnsHijack) setupIPv6NatPostGuard(ctx context.Context, tunIface string, dns6 netip.Addr, dnsMark uint32, exemptions []markExemption) error {
+// blackholed. When dns6 is external but no dnsMark exists (mangle unavailable, legacy fwmark
+// guard fallback), the conntrack DNAT state scopes the drop instead: sing-box's own and excluded
+// apps' direct queries to that external resolver are never DNATed and must keep flowing.
+func (r *rootDnsHijack) setupIPv6NatPostGuard(ctx context.Context, tunIface string, dns6 netip.Addr, dnsMark uint32, externalDns bool, exemptions []markExemption) error {
 	steps := [][]string{
 		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-o", "lo", "-j", "RETURN"},
 		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-o", tunIface, "-j", "RETURN"},
@@ -783,13 +834,20 @@ func (r *rootDnsHijack) setupIPv6NatPostGuard(ctx context.Context, tunIface stri
 		steps = append(steps, []string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "mark", "--mark", markExpr, "-j", "RETURN"})
 	}
 	dns6Cidr := dns6.String() + "/128"
-	if dnsMark != 0 {
+	switch {
+	case dnsMark != 0:
 		markExpr := fmt.Sprintf("0x%x/0x%x", dnsMark, dnsMark)
 		steps = append(steps,
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "mark", "--mark", markExpr, "-d", dns6Cidr, "-p", "udp", "--dport", "53", "-j", "DROP"},
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "mark", "--mark", markExpr, "-d", dns6Cidr, "-p", "tcp", "--dport", "53", "-j", "DROP"},
 		)
-	} else {
+	case externalDns:
+		steps = append(steps,
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "conntrack", "--ctstate", "DNAT", "-d", dns6Cidr, "-p", "udp", "--dport", "53", "-j", "DROP"},
+			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-m", "conntrack", "--ctstate", "DNAT", "-d", dns6Cidr, "-p", "tcp", "--dport", "53", "-j", "DROP"},
+		)
+	default:
+		// dns6 lives inside the TUN prefix: nothing legitimately targets it from a physical interface.
 		steps = append(steps,
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", dns6Cidr, "-p", "udp", "--dport", "53", "-j", "DROP"},
 			[]string{"-w", "2", "-t", "mangle", "-A", naraboxDnsV6GuardChain, "-d", dns6Cidr, "-p", "tcp", "--dport", "53", "-j", "DROP"},
@@ -800,6 +858,27 @@ func (r *rootDnsHijack) setupIPv6NatPostGuard(ctx context.Context, tunIface stri
 		[]string{"-w", "2", "-t", "mangle", "-I", "POSTROUTING", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsV6GuardChain},
 	)
 	return applyChainSteps(ctx, r.ip6tablesPath, "mangle", "POSTROUTING", naraboxDnsV6GuardChain, steps)
+}
+
+// setupIPv4PostGuard installs a mangle POSTROUTING guard (position 1) for IPv4 DNS hijack. Both
+// sing-tun's auto_redirect DNAT (udp/53 -> dns4) and narabox-dns-out rely on ip_route_me_harder()
+// after nat OUTPUT to move the packet onto the TUN. A socket bound to a physical device
+// (SO_BINDTODEVICE) keeps flowi4_oif constrained, so the TUN rule's route is suppressed
+// (fib4_rule_suppress) and the plaintext query would egress wlan0/rmnet with the DNATed
+// destination. Matching the conntrack DNAT state instead of the destination keeps sing-box's own
+// upstream queries and excluded apps' direct queries (never DNATed) flowing, even when dns_address
+// points at an external resolver and no dnsMark is available. tunIface must be non-empty: the
+// "-o <tunIface> RETURN" exemption is what lets successfully rerouted DNS reach the TUN.
+func (r *rootDnsHijack) setupIPv4PostGuard(ctx context.Context, tunIface string) error {
+	steps := [][]string{
+		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV4GuardChain, "-o", "lo", "-j", "RETURN"},
+		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV4GuardChain, "-o", tunIface, "-j", "RETURN"},
+		{"-w", "2", "-t", "mangle", "-A", naraboxDnsV4GuardChain, "-m", "conntrack", "--ctstate", "DNAT", "-j", "DROP"},
+		// Scope mangle POSTROUTING jumps to port 53 so IPv4 data packets incur zero overhead.
+		{"-w", "2", "-t", "mangle", "-I", "POSTROUTING", "1", "-p", "udp", "--dport", "53", "-j", naraboxDnsV4GuardChain},
+		{"-w", "2", "-t", "mangle", "-I", "POSTROUTING", "1", "-p", "tcp", "--dport", "53", "-j", naraboxDnsV4GuardChain},
+	}
+	return applyChainSteps(ctx, r.iptablesPath, "mangle", "POSTROUTING", naraboxDnsV4GuardChain, steps)
 }
 
 // setupIPv6DataBlock installs an optional filter OUTPUT chain rejecting IPv6 outbound traffic
@@ -1166,6 +1245,22 @@ func (r *rootDnsHijack) cleanupIPv6PostGuardOnSetupFailure() {
 	r.v6PostGuardActive = false
 }
 
+func (r *rootDnsHijack) cleanupIPv4PostGuardOnSetupFailure() {
+	if r.iptablesPath == "" {
+		r.iptablesPath = resolveBinary("/system/bin/iptables", "iptables")
+	}
+	if deleteChainFully(r.iptablesPath, "mangle", "POSTROUTING", naraboxDnsV4GuardChain) {
+		r.v4PostGuardTouched = false
+		r.v4PostGuardDirty = false
+	} else {
+		r.v4PostGuardTouched = true
+		r.v4PostGuardDirty = true
+		r.initialCleanDone = false
+		r.writeDirtyFile()
+	}
+	r.v4PostGuardActive = false
+}
+
 func (r *rootDnsHijack) cleanupIPv6Nat() {
 	if r.ip6tablesPath == "" {
 		r.ip6tablesPath = resolveBinary("/system/bin/ip6tables", "ip6tables")
@@ -1296,6 +1391,14 @@ func (r *rootDnsHijack) cleanup() {
 			cleanOK = false
 		}
 	}
+	if fullSweep || r.v4PostGuardActive || r.v4PostGuardTouched || r.v4PostGuardDirty {
+		if deleteChainFullyContext(ctx, r.iptablesPath, "mangle", "POSTROUTING", naraboxDnsV4GuardChain) {
+			r.v4PostGuardDirty = false
+		} else {
+			r.v4PostGuardDirty = true
+			cleanOK = false
+		}
+	}
 	if fullSweep || r.v6DataBlockActive || r.v6DataBlockTouched || r.v6DataBlockDirty {
 		if deleteChainFullyContext(ctx, r.ip6tablesPath, "filter", "OUTPUT", naraboxV6DataBlockChain) {
 			r.v6DataBlockDirty = false
@@ -1349,6 +1452,7 @@ func (r *rootDnsHijack) cleanup() {
 		r.removeDirtyFile()
 		r.v4Touched = false
 		r.v4MangleTouched = false
+		r.v4PostGuardTouched = false
 		r.v6NatTouched = false
 		r.v6MangleTouched = false
 		r.v6BlockTouched = false
@@ -1371,6 +1475,7 @@ func (r *rootDnsHijack) cleanup() {
 	r.dns6 = netip.Addr{}
 	r.v4Active = false
 	r.v4MangleActive = false
+	r.v4PostGuardActive = false
 	r.v6NatActive = false
 	r.v6MangleActive = false
 	r.v6BlockActive = false

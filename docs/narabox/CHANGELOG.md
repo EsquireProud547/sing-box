@@ -2,6 +2,33 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.7`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2027-01-01 — 第三十二轮 同类隐患深查：IPv4 `SO_BINDTODEVICE` DNAT 明文 DNS 泄漏根治（IPv6 守卫镜像链）与外部 DNS 守卫误杀加固
+
+**真机 ADB 实证定位（Sony XQ-AS72，Android 17 / API 37，Linux 4.19.325）**
+- **IPv4 存在与 `narabox-dns-v6guard` 完全同类的重路由失败泄漏路径，但此前没有任何 IPv4 POSTROUTING 守卫**：`sing-tun` `auto_redirect` 对 UDP/53 做 `DNAT --to-destination 172.19.0.2`（非 `auto_redirect` 则为 `narabox-dns-out`）后依赖 `nat OUTPUT` 之后的 `ip_route_me_harder()` 把包送进 TUN；绑定物理网卡的套接字（`SO_BINDTODEVICE`，需 `CAP_NET_RAW`，如 root 进程/探测工具）保持 `flowi4_oif` 约束，内核 `fib4_rule_suppress` 压制 `table 2022` 的结果回落到 `netd` 物理表。真机内核路由实证：`ip route get 172.19.0.2 mark 0x400000` → `dev narabox`，而 `ip route get 172.19.0.2 oif wlan0 mark 0x400000` → `via 192.168.1.1 dev wlan0`。
+- **抓包实证泄漏**：用 NDK 交叉编译的 `SO_BINDTODEVICE(wlan0)` UDP DNS 探针向 `8.8.8.8:53` 发送 `www.google.com A?`，修复前 `tcpdump -i wlan0` 抓到 `192.168.1.6.43810 > 172.19.0.2.53: A? www.google.com`——被 DNAT 的**明文 DNS 查询直接从物理网卡发出**；同时未绑定套接字的对照探针正常收到劫持应答。
+- **复核结论（同类排查）**：外部 `dns6` 在无 `dnsMark` 时 `narabox-dns-v6guard` 按目的地址全量 `DROP` 的路径，仅在 `route.default_mark` 占满全部 Android 可用 fwmark 位（`0x1CE00000`）回退旧版 `fwmark goto` 豁免且 `mangle` 可用时可达（`mangle` 不可用时守卫本身装不上），属极端场景下的排除应用 DNS 误杀，一并加固。
+
+**Go 核心（`experimental/naraboxroot/`）**
+- **新增 IPv4 `mangle POSTROUTING` 第 1 位守卫链 `narabox-dns-v4guard`（共 8 条 `narabox-*` 链）**（`run.go`、`dns_hijack.go`）：钩子仅匹配 `-p udp --dport 53` 与 `-p tcp --dport 53`（`REDIRECT` 后的 TCP 端口已改写不会进入，数据面零开销），链内放行 `-o lo` 与 `-o <tunIface>` 后仅对 `-m conntrack --ctstate DNAT` 的包 `DROP`。**按 conntrack DNAT 状态而非目的地址匹配**：sing-box 自身上游查询与排除应用的直连查询从未被 DNAT，因此即使 `dns_address` 指向外部解析器（如 `223.5.5.5`）、包括 `mangle` 不可用的旧版回退路径也零误杀，避免重蹈上一轮「外部 `dns_address` POSTROUTING 守卫误杀」的覆辙。同时覆盖 `auto_redirect`（`sing-tun` DNAT）与非 `auto_redirect`（`narabox-dns-out` DNAT）两条路径。
+- **TUN 接口名无法解析时跳过安装而非安装残缺链**：缺少 `-o <tunIface> RETURN` 豁免的守卫会把所有成功重路由的 DNS 黑洞，故在 `auto_redirect` 分支与 `dns4`/`dns6` 共享一次 `findTunLink` 解析，解析失败仅告警跳过；安装失败（非取消）为非致命告警并经 `cleanupIPv4PostGuardOnSetupFailure()` 原子回滚该链，不拖垮已生效的 DNS 劫持。`cleanup()` 新增 `v4PostGuardActive/Touched/Dirty` 三态追踪并纳入 `iptablesCleanupBudget` 有界拆除与 `root-tun-dns.dirty` 兜底标记。
+- **外部 IPv6 `dns_address` 旧版回退守卫加固**（`dns_hijack.go`）：`setupIPv6NatPostGuard()` 新增 `externalDns` 参数，外部 `dns6` 且 `dnsMark == 0` 时改按 `-m conntrack --ctstate DNAT -d <dns6>/128` 作用域化 `DROP`；TUN 网段内 `dns6` 与已打标（`dnsMark != 0`）的外部 `dns6` 保持原语义不变。
+- `hardening_test.go` 新增 5 组专项回归测试（双栈 `auto_redirect` 安装/拆除 v4guard 且绝不按目的地址匹配、TUN 未解析时零 fork 跳过、v4guard 安装失败非致命并回滚、非 `auto_redirect` 外部 IPv4 `dns_address` 按 conntrack 作用域化、外部 IPv6 `dns_address` 旧版回退按 conntrack 作用域化）。
+
+**Android 客户端（`clients/android`）**
+- `RootDaemonController.buildResidualCleanupScript()` 新增 `clean_chain "$IPT" mangle POSTROUTING narabox-dns-v4guard`，使守护进程被 `SIGKILL`/OOM 后的兜底清扫同样覆盖新链；`RootTunPreflightChecker` 内核能力预检的 IPv4 链探测改为 `nat:narabox-dns-out mangle:narabox-dns-mark mangle:narabox-dns-v4guard` 精确配对（去除两处永不存在的表/链组合，少 2 次 fork）；同步更新 `RootDaemonControllerScriptTest`（`-S` 探测数 8 → 9）与 `RootTunPreflightCheckerTest`。
+
+**文档（`docs/narabox/`）**
+- `root-tun.md` 链清单由 7 链更新为 8 链并补充 `narabox-dns-v4guard` 条目与 IPv6 守卫的外部 `dns6` 三种作用域语义；`android.md`、`AI_AGENT_GUIDE.md` §3.4/§3.6 同步更新链数、"正确分层"补充 IPv4 同类路径与「严禁按 `-d <dns4>` 匹配」红线，真机 SOP 增加 `ip route get <dns4> oif wlan0 mark <inputMark>` 核验项。
+
+**本地验证与索尼真机实测（`QV722DGK54`）**
+- Go 全量门禁：`gofmt -s` clean、`go vet` 通过；`option/`、`route/`、`daemon/`、`protocol/`、`.github/` 与 `v1.15.0-beta.7` **0 diff**；无 tag、默认 tags + LDFLAGS、`android/arm64`（含 `with_netbird`）、`darwin/arm64`、`windows/amd64` 五平台编译通过；`go test -race -count=1 ./experimental/naraboxroot/ ./cmd/sing-box/`（`28.318s`）与 `go test -count=1 -ldflags "-checklinkname=0" ./experimental/libbox/` 通过。
+- Android：`./clients/android/scripts/build_core.sh` 通过（`libbox.aar` 27M、`libbox-legacy.aar` 22M、`libboxcore.so` 5.8K，`narabox_run_root` 导出校验通过）；`spotlessCheck`、`compilePlayDebugKotlin`、`compileOtherLegacyDebugKotlin`、**24 类 235 例单测（0 失败 0 跳过）** 与 `:app:assembleOtherRelease`（R8 + `lintVitalOtherRelease` + 签名，`36,923,596` bytes）全部通过。注：宿主运行 `earlyoom -m 10,5`，`gradle.properties` 默认 `-Xmx8192m` 在 R8 阶段会触发 earlyoom 杀掉 daemon（"Gradle build daemon disappeared unexpectedly"），本次以 `--no-daemon --max-workers=1 -Dorg.gradle.jvmargs="-Xmx2800m -XX:MaxMetaspaceSize=700m"` 完成构建，未修改仓库配置。
+- 真机实测（`adb install -r` 覆盖安装，优雅 `SIGTERM` 旧守护进程 3s 零残留后重启）：
+  - **泄漏根治前后对比**：同一 `SO_BINDTODEVICE(wlan0)` 探针，修复前 `wlan0` 抓到 1 包明文 `A? www.google.com → 172.19.0.2:53`；修复后 `wlan0` **0 包**，`narabox-dns-v4guard` `ctstate DNAT DROP` 计数 `+2`，`sendto` 立即返回 `EPERM` 快速失败而非 2s 超时；
+  - **零误杀**：未绑定套接字的 UDP DNS 与 `curl` 全部正常（v4guard `RETURN → narabox` 计数 8、`DROP` 仅来自探针）；UID 2000 实测 UDP/53 v4/v6 均返回 FakeIP `198.18.0.3`/`fc00::3`，`www.baidu.com` 返回真实 IP，TCP/53 v4（REDIRECT）与 v6（TPROXY）均到达核心，`fe80::1%wlan0:53` 由 `narabox-dns-v6blk` 立即 `REJECT`，DoT `853` v4/v6 被核心 `port=853 => reject` 拦截，`narabox-dns-v6guard` `DROP = 0`；`curl -4/-6` Google `generate_204` 均 `204`、百度 `200`、Cloudflare trace 双栈出口一致（`SG`）；
+  - **生命周期**：`SIGTERM` 停服 3s 内 `iptables`/`ip6tables`（含 `mangle POSTROUTING narabox-dns-v4guard`）与 `ip rule`/`ip -6 rule` 100% 零残留；`kill -9` 模拟崩溃后 Android 看门狗 ~8s 内完成残留清扫（`LEFTOVER_COUNT=0`，无 `root-tun-dns.dirty`/`shared-dirty`），重新启动 `RootTunService` 后立即恢复；`logcat` 零崩溃。
+
 ## 2026-12-30 — 第三十一轮 全栈深查：守护进程崩溃看门狗、外部 IPv6 守卫修正、Provider/备份与更新安装器全面加固
 
 **Go 核心（`experimental/naraboxroot/`）**

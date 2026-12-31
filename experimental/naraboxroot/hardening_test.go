@@ -3157,3 +3157,269 @@ func TestTruncateOversizedFileAppendSkipsNonAppendFD(t *testing.T) {
 	// Without O_APPEND, truncating would leave the file offset at 2048 and create a sparse NUL hole.
 	require.False(t, truncateOversizedFileAppend(f, 512, 128))
 }
+
+func TestDualStackAutoRedirectInstallsIPv4PostroutingGuard(t *testing.T) {
+	dir := t.TempDir()
+	ip4Log := filepath.Join(dir, "iptables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"auto_redirect": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
+	require.True(t, h.v4PostGuardActive)
+	require.True(t, h.v6PostGuardActive)
+	logStr := string(mustReadFile(t, ip4Log))
+	// sing-tun DNATs udp/53 to dns4 and relies on ip_route_me_harder(); oif-bound sockets keep
+	// flowi4_oif constrained (fib4_rule_suppress), so the DNATed plaintext query would egress the
+	// physical interface. narabox-dns-v4guard must run in mangle POSTROUTING (where -o reflects
+	// the post-reroute device) and only drop conntrack-DNAT flows that missed lo and the TUN.
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v4guard -o lo -j RETURN")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v4guard -o narabox -j RETURN")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v4guard -m conntrack --ctstate DNAT -j DROP")
+	require.Contains(t, logStr, "-t mangle -I POSTROUTING 1 -p udp --dport 53 -j narabox-dns-v4guard")
+	require.Contains(t, logStr, "-t mangle -I POSTROUTING 1 -p tcp --dport 53 -j narabox-dns-v4guard")
+	// Never destination-based: a dst match would blackhole sing-box's own and excluded apps'
+	// direct queries when dns_address points at an external resolver.
+	require.NotContains(t, logStr, "narabox-dns-v4guard -d ")
+
+	delScript := buildIptablesDeleteChainScript("mangle", "POSTROUTING", naraboxDnsV4GuardChain)
+	require.Contains(t, delScript, "-D POSTROUTING -p udp --dport 53 -j narabox-dns-v4guard")
+	require.Contains(t, delScript, "-D POSTROUTING -p tcp --dport 53 -j narabox-dns-v4guard")
+
+	h.cleanup()
+	require.False(t, h.v4PostGuardActive)
+	require.True(t, h.cleaned)
+	logAfter := string(mustReadFile(t, ip4Log))
+	require.Contains(t, logAfter, "-t mangle -S narabox-dns-v4guard")
+	require.Contains(t, logAfter, "-t mangle -F narabox-dns-v4guard")
+	require.Contains(t, logAfter, "-t mangle -X narabox-dns-v4guard")
+}
+
+func TestAutoRedirectSkipsIPv4PostGuardWhenTunUnresolved(t *testing.T) {
+	dir := t.TempDir()
+	ip4Log := filepath.Join(dir, "iptables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	origLinkList := netlinkLinkList
+	origLinkByName := netlinkLinkByName
+	t.Cleanup(func() {
+		netlinkLinkList = origLinkList
+		netlinkLinkByName = origLinkByName
+	})
+	// No interface_name configured and the address scan finds nothing: the TUN name is unknown.
+	netlinkLinkList = func() ([]netlink.Link, error) { return nil, nil }
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return nil, unix.ENODEV
+	}
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"auto_route": true,
+			"auto_redirect": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
+	require.False(t, h.v4PostGuardActive)
+	require.False(t, h.v4PostGuardTouched)
+	require.True(t, h.v6PostGuardActive)
+	// Without "-o <tunIface> RETURN" the DROP rule would blackhole every rerouted DNS packet,
+	// so no jump may be installed at all; with nothing touched, iptables is never forked.
+	_, statErr := os.Stat(ip4Log)
+	require.True(t, os.IsNotExist(statErr), "unresolved tun must not touch the ipv4 guard chain")
+}
+
+func TestAutoRedirectIPv4PostGuardFailureIsNonFatalAndRollsBackChain(t *testing.T) {
+	dir := t.TempDir()
+	ip4Log := filepath.Join(dir, "iptables.log")
+	// Reject only the POSTROUTING jump insertion so the chain body installs but cannot be hooked.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "iptables"), []byte(`#!/bin/sh
+hook=0
+guard=0
+insert=0
+skip=0
+for a in "$@"; do
+  if [ "$skip" = "1" ]; then skip=0; continue; fi
+  case "$a" in
+    -w|-t) skip=1 ;;
+    -I) insert=1 ;;
+    POSTROUTING) hook=1 ;;
+    narabox-dns-v4guard) guard=1 ;;
+  esac
+done
+echo "$*" >> `+ip4Log+`
+if [ "$hook" = "1" ] && [ "$guard" = "1" ] && [ "$insert" = "1" ]; then
+  exit 1
+fi
+for a in "$@"; do
+  if [ "$a" = "-D" ]; then exit 1; fi
+done
+exit 0
+`), 0o755))
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	cfg := []byte(`{
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "narabox",
+			"auto_route": true,
+			"auto_redirect": true,
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+		}]
+	}`)
+	// A non-cancellation guard failure must not tear down the working auto_redirect DNS hijack.
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
+	require.False(t, h.v4PostGuardActive)
+	require.False(t, h.v4PostGuardDirty)
+	require.True(t, h.autoRedirectHijackActive)
+	require.True(t, h.v6PostGuardActive)
+	// applyChainSteps' sequential fallback tears the half-installed chain down itself.
+	logStr := string(mustReadFile(t, ip4Log))
+	require.Contains(t, logStr, "-t mangle -X narabox-dns-v4guard")
+}
+
+func TestNonAutoRedirectIPv4PostGuardScopesToConntrackDNAT(t *testing.T) {
+	rec := &fakeNetlinkRecorder{}
+	rec.install(t)
+	dir := t.TempDir()
+	ip4Log := filepath.Join(dir, "iptables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	origLinkByName := netlinkLinkByName
+	t.Cleanup(func() { netlinkLinkByName = origLinkByName })
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 42, Name: "tun0", Flags: net.FlagUp}}, nil
+	}
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	// External IPv4 dns_address with default_mark: narabox-dns-mark tags hijacked flows, but the
+	// guard must stay conntrack-scoped so sing-box's own and excluded apps' direct queries to
+	// 223.5.5.5:53 (never DNATed) keep flowing even if the mark chain is absent.
+	cfg := []byte(`{
+		"route": {
+			"default_mark": "0x04000000",
+			"rules": [
+				{ "action": "sniff" },
+				{ "protocol": "dns", "action": "hijack-dns" }
+			]
+		},
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"address": ["172.19.0.1/30"],
+			"dns_address": ["223.5.5.5"],
+			"auto_route": true
+		}]
+	}`)
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
+	require.True(t, h.v4Active)
+	require.True(t, h.v4MangleActive)
+	require.True(t, h.v4PostGuardActive)
+	logStr := string(mustReadFile(t, ip4Log))
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v4guard -o tun0 -j RETURN")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v4guard -m conntrack --ctstate DNAT -j DROP")
+	require.NotContains(t, logStr, "narabox-dns-v4guard -d 223.5.5.5")
+	require.NotContains(t, logStr, "narabox-dns-v4guard -m mark")
+	h.cleanup()
+	require.False(t, h.v4PostGuardActive)
+	require.True(t, h.cleaned)
+}
+
+func TestNonAutoRedirectExternalIPv6LegacyFallbackPostGuardScopesToConntrackDNAT(t *testing.T) {
+	dir := t.TempDir()
+	ip6Log := filepath.Join(dir, "ip6tables.log")
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	origLinkByName := netlinkLinkByName
+	origRouteReplace := netlinkRouteReplace
+	origRuleAdd := netlinkRuleAdd
+	origRuleDel := netlinkRuleDel
+	origRouteDel := netlinkRouteDel
+	t.Cleanup(func() {
+		netlinkLinkByName = origLinkByName
+		netlinkRouteReplace = origRouteReplace
+		netlinkRuleAdd = origRuleAdd
+		netlinkRuleDel = origRuleDel
+		netlinkRouteDel = origRouteDel
+	})
+	netlinkLinkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 42, Name: "tun0", Flags: net.FlagUp}}, nil
+	}
+	netlinkRouteReplace = func(*netlink.Route) error { return nil }
+	netlinkRuleAdd = func(*netlink.Rule) error { return nil }
+	netlinkRuleDel = func(*netlink.Rule) error { return nil }
+	netlinkRouteDel = func(*netlink.Route) error { return nil }
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	// default_mark occupies every Android-free fwmark bit, so allocateExternalDnsMarkForOS yields
+	// 0 and setupIPv6Nat falls back to the legacy fwmark goto guard while mangle stays available.
+	cfg := []byte(`{
+		"route": {
+			"default_mark": "0x1CE00000",
+			"rules": [
+				{ "action": "sniff" },
+				{ "protocol": "dns", "action": "hijack-dns" }
+			]
+		},
+		"inbounds": [{
+			"type": "tun",
+			"interface_name": "tun0",
+			"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+			"dns_address": ["172.19.0.2", "2001:4860:4860::8888"],
+			"auto_route": true
+		}]
+	}`)
+	require.NoError(t, h.setupForOS(context.Background(), cfg, 10350, true))
+	require.True(t, h.v6NatActive)
+	require.False(t, h.v6MangleActive)
+	require.Zero(t, h.v6ExternalDnsMark)
+	require.True(t, h.v6PostGuardActive)
+	logStr := string(mustReadFile(t, ip6Log))
+	// Excluded apps' direct queries to the external resolver are not DNATed; only hijacked
+	// (DNAT) flows that failed to reroute may be dropped.
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m conntrack --ctstate DNAT -d 2001:4860:4860::8888/128 -p udp --dport 53 -j DROP")
+	require.Contains(t, logStr, "-t mangle -A narabox-dns-v6guard -m conntrack --ctstate DNAT -d 2001:4860:4860::8888/128 -p tcp --dport 53 -j DROP")
+	require.NotContains(t, logStr, "-t mangle -A narabox-dns-v6guard -d 2001:4860:4860::8888/128")
+	h.cleanup()
+	require.False(t, h.v6PostGuardActive)
+}

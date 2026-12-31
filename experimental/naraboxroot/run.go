@@ -42,6 +42,7 @@ const (
 	naraboxDnsMarkChain        = "narabox-dns-mark"
 	naraboxDnsV6BlockChain     = "narabox-dns-v6blk"
 	naraboxDnsV6GuardChain     = "narabox-dns-v6guard"
+	naraboxDnsV4GuardChain     = "narabox-dns-v4guard"
 	naraboxV6DataBlockChain    = "narabox-v6-blk"
 	naraboxV6DataBlockFwdChain = "narabox-v6-blk-fwd"
 	androidReservedMarkMask    = uint32(0xE31FFFFF)
