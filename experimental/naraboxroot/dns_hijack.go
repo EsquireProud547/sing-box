@@ -63,6 +63,13 @@ type rootDnsHijack struct {
 	v6DataBlockDirty         bool
 	v6DataBlockFwdDirty      bool
 	v6ExternalDnsMark        uint32
+	tcpMSS                   uint
+	mssOutActive             bool
+	mssInActive              bool
+	mssOutTouched            bool
+	mssInTouched             bool
+	mssOutDirty              bool
+	mssInDirty               bool
 	addedRules               []*netlink.Rule
 	addedRoutes              []*netlink.Route
 	uncleanedPersistedRules  []string
@@ -138,6 +145,17 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 	}
 
 	if !wantDnsHijack && !wantV6DataBlock {
+		if r.tcpMSS > 0 {
+			r.cleaned = false
+			ctx, cancel := context.WithTimeout(parent, iptablesSetupBudget)
+			defer cancel()
+			r.iptablesPath = resolveBinary("/system/bin/iptables", "iptables")
+			r.ip6tablesPath = resolveBinary("/system/bin/ip6tables", "ip6tables")
+			if mssErr := r.setupTcpMssClamp(ctx); mssErr != nil {
+				r.cleanup()
+				return E.Cause(mssErr, "setup tcp mss clamp")
+			}
+		}
 		return nil
 	}
 	r.cleaned = false
@@ -151,6 +169,10 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 	r.ip6tablesPath = resolveBinary("/system/bin/ip6tables", "ip6tables")
 	if r.ip6tablesPath == "" {
 		log.StdLogger().Warn("root dns hijack: ip6tables not found, ipv6 handling skipped")
+	}
+	if mssErr := r.setupTcpMssClamp(ctx); mssErr != nil {
+		r.cleanup()
+		return E.Cause(mssErr, "setup tcp mss clamp")
 	}
 
 	installV6DataBlock := func() error {
@@ -495,6 +517,7 @@ func (r *rootDnsHijack) setupForOSWithOptions(parent context.Context, configByte
 		" v4guard=", r.v4PostGuardActive,
 		" v6guard=", r.v6PostGuardActive,
 		" v6dataBlock=", r.v6DataBlockActive,
+		" mss=", r.tcpMSS,
 	)
 	return nil
 }
@@ -881,6 +904,122 @@ func (r *rootDnsHijack) setupIPv4PostGuard(ctx context.Context, tunIface string)
 	return applyChainSteps(ctx, r.iptablesPath, "mangle", "POSTROUTING", naraboxDnsV4GuardChain, steps)
 }
 
+// setupTcpMssClamp installs the optional MSS clamp for the daemon's own TCP connections.
+// Some networks silently drop TCP segments above a path MTU much smaller than the access link's
+// (e.g. an airport ingress that discards 1492-byte packets while answering the SYN MSS of 1452).
+// Go's crypto/tls sends a ~1.6 KB ML-KEM ClientHello, so every proxied handshake would stall on
+// the first full-size data segment and fail with EOF unless Linux PMTU discovery recovers (many
+// Android kernels ship tcp_mtu_probing=0). The clamp only marks connections opened by processes
+// with UID 0 (the root daemon itself) via a private connmark bit and clamps SYN MSS on first
+// packets out of OUTPUT (owner match, before the pod's own netfilter hooks) and at PREROUTING
+// (which also covers locally generated SYNs and forwarded traffic of the same conntrack flow).
+// It never changes the MSS of other applications' connections.
+func (r *rootDnsHijack) setupTcpMssClamp(ctx context.Context) error {
+	if r.tcpMSS == 0 {
+		return nil
+	}
+	if r.mssOutDirty || r.mssInDirty {
+		log.StdLogger().Warn("root tcp mss clamp skipped: previous cleanup did not complete")
+		return nil
+	}
+	if r.iptablesPath == "" {
+		log.StdLogger().Warn("root tcp mss clamp skipped: iptables not found")
+		return nil
+	}
+	// Re-install cleanly before setting up so a reload never leaves duplicate jumps behind.
+	if err := r.cleanupTcpMssClamp(ctx); err != nil {
+		return err
+	}
+	if err := r.installTcpMssFamily(ctx, r.iptablesPath, "ipv4"); err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		log.StdLogger().Warn("root tcp mss clamp ipv4 failed: ", err)
+		r.cleanupTcpMssClampOnFailure(ctx, r.iptablesPath, "ipv4")
+	} else {
+		r.mssOutActive = true
+		r.mssInActive = true
+	}
+	if r.ip6tablesPath != "" {
+		if err := r.installTcpMssFamily(ctx, r.ip6tablesPath, "ipv6"); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			log.StdLogger().Warn("root tcp mss clamp ipv6 failed: ", err)
+			r.cleanupTcpMssClampOnFailure(ctx, r.ip6tablesPath, "ipv6")
+		}
+	}
+	return nil
+}
+
+func (r *rootDnsHijack) installTcpMssFamily(ctx context.Context, bin, family string) error {
+	mss := strconv.FormatUint(uint64(r.tcpMSS), 10)
+	markExpr := fmt.Sprintf("0x%x/0x%x", naraboxMssConnmark, naraboxMssConnmark)
+	outSteps := [][]string{
+		{"-w", "2", "-t", "mangle", "-A", naraboxMssOutChain, "-m", "owner", "--uid-owner", "0", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "CONNMARK", "--set-xmark", markExpr},
+		{"-w", "2", "-t", "mangle", "-A", naraboxMssOutChain, "-m", "owner", "--uid-owner", "0", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", mss},
+		{"-w", "2", "-t", "mangle", "-I", "OUTPUT", "1", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", naraboxMssOutChain},
+	}
+	inSteps := [][]string{
+		{"-w", "2", "-t", "mangle", "-A", naraboxMssInChain, "-m", "connmark", "--mark", markExpr, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", mss},
+		{"-w", "2", "-t", "mangle", "-I", "PREROUTING", "1", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", naraboxMssInChain},
+	}
+	r.mssOutTouched = true
+	if err := applyChainSteps(ctx, bin, "mangle", "OUTPUT", naraboxMssOutChain, outSteps); err != nil {
+		return E.Cause(err, family, " mss out chain")
+	}
+	r.mssInTouched = true
+	if err := applyChainSteps(ctx, bin, "mangle", "PREROUTING", naraboxMssInChain, inSteps); err != nil {
+		if ctx.Err() != nil || isIptablesLockError(err) {
+			return E.Cause(err, family, " mss in chain")
+		}
+		if deleteChainFully(bin, "mangle", "OUTPUT", naraboxMssOutChain) {
+			r.mssOutTouched = false
+			r.mssOutActive = false
+		}
+		return E.Cause(err, family, " mss in chain")
+	}
+	return nil
+}
+
+func (r *rootDnsHijack) cleanupTcpMssClamp(ctx context.Context) error {
+	if r.iptablesPath != "" {
+		if !deleteChainFullyContext(ctx, r.iptablesPath, "mangle", "OUTPUT", naraboxMssOutChain) ||
+			!deleteChainFullyContext(ctx, r.iptablesPath, "mangle", "PREROUTING", naraboxMssInChain) {
+			return E.New("cleanup ipv4 tcp mss clamp")
+		}
+	}
+	if r.ip6tablesPath != "" {
+		if !deleteChainFullyContext(ctx, r.ip6tablesPath, "mangle", "OUTPUT", naraboxMssOutChain) ||
+			!deleteChainFullyContext(ctx, r.ip6tablesPath, "mangle", "PREROUTING", naraboxMssInChain) {
+			return E.New("cleanup ipv6 tcp mss clamp")
+		}
+	}
+	return nil
+}
+
+func (r *rootDnsHijack) cleanupTcpMssClampOnFailure(ctx context.Context, bin, family string) {
+	ok := deleteChainFullyContext(ctx, bin, "mangle", "OUTPUT", naraboxMssOutChain) &&
+		deleteChainFullyContext(ctx, bin, "mangle", "PREROUTING", naraboxMssInChain)
+	if ok {
+		r.mssOutTouched = false
+		r.mssInTouched = false
+		r.mssOutDirty = false
+		r.mssInDirty = false
+	} else {
+		r.mssOutTouched = true
+		r.mssInTouched = true
+		r.mssOutDirty = true
+		r.mssInDirty = true
+		r.initialCleanDone = false
+		r.writeDirtyFile()
+	}
+	if family == "ipv4" {
+		r.mssOutActive = false
+		r.mssInActive = false
+	}
+}
+
 // setupIPv6DataBlock installs an optional filter OUTPUT chain rejecting IPv6 outbound traffic
 // when IPv6 TUN is disabled (preventing cached AAAA / literal IPv6 / QUIC-over-IPv6 leaks while
 // preserving loopback, multicast, link-local DHCPv6, ICMPv6 NDP/MLD types, sing-box marks,
@@ -1116,7 +1255,7 @@ func buildIptablesDeleteChainScript(table, hook, chain string) string {
 	sb.WriteByte('*')
 	sb.WriteString(table)
 	sb.WriteByte('\n')
-	if chain == naraboxV6DataBlockChain || chain == naraboxV6DataBlockFwdChain {
+	if chain == naraboxV6DataBlockChain || chain == naraboxV6DataBlockFwdChain || chain == naraboxMssOutChain || chain == naraboxMssInChain {
 		sb.WriteString("-D ")
 		sb.WriteString(hook)
 		sb.WriteString(" -j ")
@@ -1415,6 +1554,33 @@ func (r *rootDnsHijack) cleanup() {
 			cleanOK = false
 		}
 	}
+	mssSweep := r.tcpMSS > 0 && fullSweep
+	if mssSweep || r.mssOutActive || r.mssOutTouched || r.mssOutDirty {
+		if deleteChainFullyContext(ctx, r.iptablesPath, "mangle", "OUTPUT", naraboxMssOutChain) {
+			r.mssOutDirty = false
+		} else {
+			r.mssOutDirty = true
+			cleanOK = false
+		}
+	}
+	if mssSweep || r.mssInActive || r.mssInTouched || r.mssInDirty {
+		if deleteChainFullyContext(ctx, r.iptablesPath, "mangle", "PREROUTING", naraboxMssInChain) {
+			r.mssInDirty = false
+		} else {
+			r.mssInDirty = true
+			cleanOK = false
+		}
+	}
+	if mssSweep || r.mssOutActive || r.mssOutTouched || r.mssOutDirty || r.mssInActive || r.mssInTouched || r.mssInDirty {
+		if r.ip6tablesPath != "" {
+			if !deleteChainFullyContext(ctx, r.ip6tablesPath, "mangle", "OUTPUT", naraboxMssOutChain) ||
+				!deleteChainFullyContext(ctx, r.ip6tablesPath, "mangle", "PREROUTING", naraboxMssInChain) {
+				r.mssOutDirty = true
+				r.mssInDirty = true
+				cleanOK = false
+			}
+		}
+	}
 
 	// On initial cleanup (or retry of previously failed persisted rules), remove any stale kernel
 	// rules persisted by a previously crashed daemon before removing root-tun-dns.rules so old
@@ -1459,6 +1625,8 @@ func (r *rootDnsHijack) cleanup() {
 		r.v6PostGuardTouched = false
 		r.v6DataBlockTouched = false
 		r.v6DataBlockFwdTouched = false
+		r.mssOutTouched = false
+		r.mssInTouched = false
 		r.uncleanedPersistedRules = nil
 		r.persistedRulesUnreadable = false
 	} else {
@@ -1482,6 +1650,8 @@ func (r *rootDnsHijack) cleanup() {
 	r.v6PostGuardActive = false
 	r.v6DataBlockActive = false
 	r.v6DataBlockFwdActive = false
+	r.mssOutActive = false
+	r.mssInActive = false
 	r.autoRedirectHijackActive = false
 	r.cleaned = cleanOK
 	r.initialCleanDone = cleanOK

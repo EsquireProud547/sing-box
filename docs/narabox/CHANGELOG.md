@@ -23,7 +23,31 @@
 - 真机实测（`adb install -r` 覆盖安装，`versionName=1.15.0-beta.8`/`versionCode=769`；旧守护进程 `SIGTERM` 3s 零残留后重启）：
   - **Root TUN 与防泄漏全过**：`narabox` 双栈 TUN `UP`、`command.sock`（`0660 u0_a353:u0_a353`）原子发布、8 条 `narabox-*` 链全部正确挂载；UID 2000 实测 UDP/53 v4/v6 均返回劫持应答（FakeIP），TCP/53 v4（REDIRECT）与 v6（TPROXY）均到达核心，`fe80::1%wlan0:53` 由 `narabox-dns-v6blk` 立即 `REJECT`，DoT `853` v4/v6 被核心 `port=853 => reject` 拦截；`SO_BINDTODEVICE(wlan0)` UDP DNS 探针 `wlan0` 抓包 **0 包**、`narabox-dns-v4guard` `ctstate DNAT DROP` +2 且 `sendto` 立即 `EPERM`，未绑定探针正常应答；`narabox-dns-v6guard` `DROP = 0` 零误杀；直连 `curl -4 https://www.baidu.com` `200`（`0.13~0.31s`）。
   - **生命周期**：`SIGTERM` 停服 3s 内 `iptables`/`ip6tables`（含 `narabox-dns-v4guard`）与策略路由 100% 零残留、无 `dirty` 标记；`kill -9` 模拟崩溃后 Android 看门狗 7s 内完成残留清扫（`narabox-*`/`sing-box-*` 链与规则归零，`command.sock` 清除）；重新启动 `RootTunService` 立即恢复；`logcat` 零崩溃。
-  - **已知外部问题（非本次升级引入）——机场节点侧故障**：beta.8 上全部 anytls 节点（香港/新加坡/印度/家宽）urltest 均 `unavailable: EOF`，`curl` Google `generate_204` 与 Cloudflare 均 `code=000`。真机抓包实证服务端在 TCP 握手后**接收窗口仅 16 字节且不读取任何应用数据**：`SYN-ACK → client 发出 1597 字节 ClientHello → server ACK ack 1 win 16 SACK{1441:1598} → client 重传前 1440 字节 3 次 → 4.5s 后 server FIN (seq 1, ack 1)`，两个入口 IP（`35.74.64.236`/`47.129.46.106:11007`）行为一致；绕过 sing-box 的裸 `SO_MARK` TCP 套接字同样连不上（`Connection timed out`），而百度 `443`/`223.5.5.5:443` 毫秒级可达；`sing-anytls` 与 `protocol/anytls/` 在 beta.7→beta.8 无任何变化，且 beta.7 构建在 00:37 经同一节点工作正常。结论为该机场中转层故障/服务端过载，与核心版本无关；**经代理路径的端到端连通性回归待节点恢复后补测**。
+  - **机场节点全不可用 → 根因实锤为路径 MTU 黑洞（已修复，见下条记录）**：beta.8 上全部 anytls 节点 urltest 均 `unavailable: EOF`，初判为服务端问题；后续停服直连对照推翻该结论（详见下条）。
+
+## 2027-01-01 — 第三十三轮 按《NaraBox 软件设计不足汇总与代码排查加固指南》审计：根因定位并修复节点全不可用（路径 MTU 黑洞 + `tcp_mtu_probing=0`）
+
+**根因（停服对照实证，NaraBox 完全停止、无 TUN/无规则）**
+- 用系统自带 `curl` 直连机场入口（`47.129.46.106` / `35.74.64.236`，节点端口 11000–11031，SNI `www.bing.com`）：小 ClientHello（260 字节）带真实 SNI 握手成功并 `200`，而 Go `crypto/tls` 默认带 ML-KEM 的 ClientHello（≈1.6 KB）必败（`SSL_ERROR_SYSCALL`/EOF）。证明节点存活、SNI 未被阻断。
+- 自编 TCP 探针（`TCP_MAXSEG` 分档 + `TIOCOUTQ` 观测）测得：**去往该入口的 IP 包大于约 1240 字节被静默丢弃**（1492、1268 字节丢；1240、1200、209 字节通；ICMP DF 1492 通是因为入口 AWS 主机自己回 ping）。Go 发出的首个满尺寸段永远不会到达，服务端 4.5 s 后 FIN → `EOF`；失败握手的三元组随后被 SYN 黑洞数分钟 → 用户报告 B 的“先集体 EOF、后全员 5.30 s i/o timeout”。
+- 内核 `net.ipv4.tcp_mtu_probing=0` 无自愈；模式 1 反应太慢（探针 4.6 s 才关闭）；模式 2 会自动 clamp 但属于全局开关、需改 sysctl。
+- 修复方式（真机实测通过）：只对核心自身连接做 MSS 钳制。`iptables`/`ip6tables` `mangle` 新增两条链路：`narabox-mss-out`（`OUTPUT` 第 1 位，`-m owner --uid-owner 0` 命中 SYN，`CONNMARK --set-xmark 0x10000000/0x10000000` 并 `TCPMSS --set-mss 1160`）与 `narabox-mss-in`（`PREROUTING` 第 1 位，按 `connmark 0x10000000/0x10000000` `TCPMSS --set-mss 1160`）。仅影响 root 自身（守护进程）发起的连接，其他应用零影响。
+- 真机验证：加规则后经 sing-box `http://cp.cloudflare.com/generate_204` → `204`（0.2 s）、`https://www.google.com/generate_204` → `204`（0.4 s）、Cloudflare trace 显示出口新加坡；核心 socket `mss:1148`；shell UID 直连百度 `200` 未受影响；规则计数器仅命中核心建连的 SYN。
+
+**实现**
+- Go：`experimental/naraboxroot/run.go` 新增常量 `naraboxMssOutChain`/`naraboxMssInChain`/`naraboxMssConnmark`/`defaultTcpMss=1160`/`minTcpMss=536`/`maxTcpMss=1460`、`Options.TCPMSS`、CLI `--tcp-mss`（默认 1160，0 关闭，越界报错）与 `normalizeTcpMss`；`dns_hijack.go` 新增 `rootDnsHijack.tcpMSS` 及 `setupTcpMssClamp`/`installTcpMssFamily`/`cleanupTcpMssClamp`/`cleanupTcpMssClampOnFailure`，在 `setupForOSWithOptions` 两条路径均安装（即使未启用 DNS 劫持），非取消失败为非致命告警并回滚该链，取消/超时返回错误触发整体 `cleanup()`；`cleanup()` 增加 `*Touched/*Dirty` 跟踪并在 `initialCleanDone` 全量清扫时清理（关闭时即 `--tcp-mss 0` 则由 Android 残留脚本兜底）；`buildIptablesDeleteChainScript` 对这两条链按无条件跳转删除；`service.go` `hasActiveDnsHijack` 纳入 MSS 链。
+- Android：`SettingsKey.TUN_TCP_MSS` + `Settings.tunTcpMss`（默认 1160）；`RootDaemonController.buildStartCommand` 透传 `--tcp-mss`；`buildResidualCleanupScript` 增补 4 条 `clean_chain`（v4/v6 的 `mangle OUTPUT narabox-mss-out` 与 `mangle PREROUTING narabox-mss-in`）；`ServiceSettingsScreen` 在 Root TUN 分组新增“钳制 TCP MSS（1160）”开关（切换后触发服务 Restart，重启后生效）；中英文字符串同步。
+- 文档：`root-tun.md` 链清单更新为 10 链并补充 MSS 链说明；`AI_AGENT_GUIDE.md` §3.4 链数上限与规则说明同步；`README.md` 链数更新。
+
+**指南其余模块审计结论（只记录真实发现，避免误改上游）**
+- 模块 1（生命周期幂等）：`RootDaemonController.start()` 在 `hasLeftoverState() || resolveTargetDaemon() != null` 时先 `stopInternal()` 做残留清扫；`rootDnsHijack.cleanup()` 首轮 `fullSweep` 清扫全部 `narabox-*` 链并删除持久化 `root-tun-dns.rules`；重载路径先清旧劫持再按新配置重建；启动失败/超时均走 `failCleanup()`/`cleanup()`。未发现新增缺陷。
+- 模块 2（规则优先级 / 豁免 / 追加 vs 重建）：DNS 53 劫持在 `nat OUTPUT` 第 1 位、`filter OUTPUT`/`mangle POSTROUTING` 第 1 位，早于局域网 `RETURN`（`127/8`、`192.168.x/24` 等仅在 53 端口链内 RETURN 且位于 DNAT 之前仅对目标网段，不抢占 53 劫持）；`applyChainSteps` 走 `iptables-restore --noflush` + `-F` 整链重建，无累积；`0x20000` 未被豁免。指南中“conntrack 残留导致 443 卡死”在本 fork 无对应清理逻辑，暂无实证，未改动。
+- 模块 3/4（规则集启动死锁、单 DoH、anytls 会话池、netmon）：本次因模型配额不足未能完成子代理审计，遗留待后续排查；其中用户报告 B 的 EOF/超时两阶段已由本轮 MTU 根因解释。
+- 模块 5（诊断）：`DebugInfoExporter` 目前仅附带 `dumpsys package`，未包含 `ip rule`/`iptables-save` 快照，纳入后续改进（非本轮范围）。
+
+**本地验证（按用户要求精简）**
+- Go：`gofmt` clean、`go vet` 通过；无 tag、默认 tags+LDFLAGS、`android/arm64`、`darwin/arm64`、`windows/amd64` 五平台编译通过；`option/ route/ daemon/ protocol/ .github/` 对 `v1.15.0-beta.8` 0 diff；相关 Go 单测（含新增 `TestTcpMssClampInstallsOwnerScopedChainsAndCleansUp`、`TestTcpMssClampDisabledByDefaultAndRejectsOutOfRange`）通过。
+- Android：`spotlessApply`/`spotlessCheck` 通过，`:app:compileOtherDebugKotlin :app:testOtherDebugUnitTest` 通过（脚本单测 `-S` 探针断言 9 → 13）。
 
 ## 2027-01-01 — 第三十二轮 同类隐患深查：IPv4 `SO_BINDTODEVICE` DNAT 明文 DNS 泄漏根治（IPv6 守卫镜像链）与外部 DNS 守卫误杀加固
 

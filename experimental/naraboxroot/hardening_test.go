@@ -3423,3 +3423,62 @@ func TestNonAutoRedirectExternalIPv6LegacyFallbackPostGuardScopesToConntrackDNAT
 	h.cleanup()
 	require.False(t, h.v6PostGuardActive)
 }
+
+func TestTcpMssClampInstallsOwnerScopedChainsAndCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+		tcpMSS:           defaultTcpMss,
+	}
+	require.NoError(t, h.setupForOS(context.Background(), []byte(`{}`), 10350, true))
+	require.True(t, h.mssOutActive)
+	require.True(t, h.mssInActive)
+	logStr := string(mustReadFile(t, filepath.Join(dir, "iptables.log")))
+	markExpr := "0x10000000/0x10000000"
+	require.Contains(t, logStr, "-t mangle -A narabox-mss-out -m owner --uid-owner 0 -p tcp --tcp-flags SYN,RST SYN -j CONNMARK --set-xmark "+markExpr)
+	require.Contains(t, logStr, "-t mangle -A narabox-mss-out -m owner --uid-owner 0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1160")
+	require.Contains(t, logStr, "-t mangle -I OUTPUT 1 -p tcp --tcp-flags SYN,RST SYN -j narabox-mss-out")
+	require.Contains(t, logStr, "-t mangle -A narabox-mss-in -m connmark --mark "+markExpr+" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1160")
+	require.Contains(t, logStr, "-t mangle -I PREROUTING 1 -p tcp --tcp-flags SYN,RST SYN -j narabox-mss-in")
+	require.Contains(t, string(mustReadFile(t, filepath.Join(dir, "ip6tables.log"))), "narabox-mss-out")
+	require.NotContains(t, logStr, "--clamp-mss-to-pmtu")
+
+	h.cleanup()
+	require.False(t, h.mssOutActive)
+	require.False(t, h.mssInActive)
+	after := string(mustReadFile(t, filepath.Join(dir, "iptables.log")))
+	require.Contains(t, after, "-t mangle -S narabox-mss-out")
+	require.Contains(t, after, "-t mangle -X narabox-mss-in")
+}
+
+func TestTcpMssClampDisabledByDefaultAndRejectsOutOfRange(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "iptables")
+	writeFakeBinary(t, dir, "ip6tables")
+	t.Setenv("PATH", dir)
+	h := rootDnsHijack{
+		rulesFile:        filepath.Join(dir, "root-tun-dns.rules"),
+		cleaned:          true,
+		initialCleanDone: true,
+	}
+	require.NoError(t, h.setupForOS(context.Background(), []byte(`{}`), 10350, true))
+	require.False(t, h.mssOutActive)
+	_, statErr := os.Stat(filepath.Join(dir, "iptables.log"))
+	require.True(t, os.IsNotExist(statErr), "clamp disabled must not touch iptables")
+	_, err := normalizeTcpMss(536)
+	require.NoError(t, err)
+	_, err = normalizeTcpMss(1460)
+	require.NoError(t, err)
+	_, err = normalizeTcpMss(0)
+	require.NoError(t, err)
+	_, err = normalizeTcpMss(535)
+	require.Error(t, err)
+	_, err = normalizeTcpMss(1461)
+	require.Error(t, err)
+}

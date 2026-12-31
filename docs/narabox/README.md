@@ -22,7 +22,7 @@
 | 路径 | 说明 | 是否初始化 |
 | --- | --- | --- |
 | `cmd/sing-box/cmd_narabox_root.go` | `narabox-root` 薄 cobra 入口（委托 `experimental/naraboxroot.Run`） | 主仓代码（仅 `linux` tag） |
-| `experimental/naraboxroot/` | `narabox-root` 共享核心实现：`run.go`（生命周期/锁/信号/FIFO/参数）、`service.go`（gRPC handler 与回滚）、`dns_config.go`（DNS 配置纯函数）、`dns_hijack.go`（8 链 iptables/netlink 安装清理）、`sys.go`（看门狗、2 MiB 日志截断与 `chownRecursive`）、`memory_android.go`/`memory_other.go`（Bionic 内存回收）、`cgo_export_android.go`（`libbox.so` C 导出入口 `narabox_run_root`）及配套单元/加固测试 | 主仓代码（仅 `linux` / `android && cgo` tag） |
+| `experimental/naraboxroot/` | `narabox-root` 共享核心实现：`run.go`（生命周期/锁/信号/FIFO/参数）、`service.go`（gRPC handler 与回滚）、`dns_config.go`（DNS 配置纯函数）、`dns_hijack.go`（10 链 iptables/netlink 安装清理，含 `narabox-mss-*` 核心自身 TCP MSS 钳制）、`sys.go`（看门狗、2 MiB 日志截断与 `chownRecursive`）、`memory_android.go`/`memory_other.go`（Bionic 内存回收）、`cgo_export_android.go`（`libbox.so` C 导出入口 `narabox_run_root`）及配套单元/加固测试 | 主仓代码（仅 `linux` / `android && cgo` tag） |
 | `experimental/libbox/ffi.json`、`narabox_root_android.go`、`memory_narabox_*.go`、`narabox_helpers.go`、`command_socket_override.go`、`command_socket_unix.go`、`command_socket_override_test.go` | libbox 构建配置、`narabox_run_root` 符号引入、原生内存回收、`ResetDNS()` 与最小拨号路径补丁（`SetCommandSocketPath`） | 主仓代码（仅 `command_socket_unix.go` 与 `ffi.json` 触碰上游文件） |
 | `clients/android` | NaraBox Android 客户端（Git 子模块，独立仓库与提交历史） | 已初始化（fork 分支 `feat/1.15.0-beta.8`） |
 | `clients/apple`、`clients/desktop`、`clients/windows` | 上游客户端子模块 | **空目录（未初始化）**，日常开发无需拉取 |

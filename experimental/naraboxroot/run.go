@@ -45,6 +45,12 @@ const (
 	naraboxDnsV4GuardChain     = "narabox-dns-v4guard"
 	naraboxV6DataBlockChain    = "narabox-v6-blk"
 	naraboxV6DataBlockFwdChain = "narabox-v6-blk-fwd"
+	naraboxMssOutChain         = "narabox-mss-out"
+	naraboxMssInChain          = "narabox-mss-in"
+	naraboxMssConnmark         = uint32(0x10000000)
+	defaultTcpMss              = uint(1160)
+	minTcpMss                  = uint(536)
+	maxTcpMss                  = uint(1460)
 	androidReservedMarkMask    = uint32(0xE31FFFFF)
 	maxChainDeletePasses       = 32
 	iptablesCommandTimeout     = 15 * time.Second
@@ -72,6 +78,7 @@ type Options struct {
 	OOMKillerDisabled  bool
 	OOMMemoryLimit     uint64
 	BlockIPv6Data      bool
+	TCPMSS             uint
 }
 
 // RunArgs parses CLI-style arguments (as invoked by the Android launcher or CLI) and runs the daemon.
@@ -107,6 +114,7 @@ func RunArgs(args []string) error {
 	fs.BoolVar(&opts.OOMKillerDisabled, "oom-killer-disabled", false, "keep OOM monitor/pressure active without killing")
 	fs.Uint64Var(&opts.OOMMemoryLimit, "oom-memory-limit", 0, "optional OOM memory limit in bytes")
 	fs.BoolVar(&opts.BlockIPv6Data, "block-ipv6-data", false, "block non-DNS IPv6 outbound traffic when IPv6 TUN is disabled")
+	fs.UintVar(&opts.TCPMSS, "tcp-mss", defaultTcpMss, "clamp TCP MSS of the daemon's own connections against path-MTU blackholes (0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return E.Cause(err, "parse narabox-root flags")
 	}
@@ -228,6 +236,16 @@ func raiseFileDescriptorLimit(target uint64) {
 		}
 		log.StdLogger().Warn("raise RLIMIT_NOFILE from ", rl.Cur, " to ", target, " failed: ", err)
 	}
+}
+
+func normalizeTcpMss(value uint) (uint, error) {
+	if value == 0 {
+		return 0, nil
+	}
+	if value < minTcpMss || value > maxTcpMss {
+		return 0, E.New("tcp mss ", value, " out of range [", minTcpMss, ", ", maxTcpMss, "] or 0 to disable")
+	}
+	return value, nil
 }
 
 func isNamedPipe(path string) bool {
@@ -443,6 +461,10 @@ func Run(opts Options) error {
 	if opts.ConfigFile == "" {
 		return E.New("--config-file is required")
 	}
+	tcpMSS, err := normalizeTcpMss(opts.TCPMSS)
+	if err != nil {
+		return E.Cause(err, "--tcp-mss")
+	}
 	// Resolve all user-provided paths to absolute paths before chdir into working dir.
 	configPath, err := filepath.Abs(opts.ConfigFile)
 	if err != nil {
@@ -653,6 +675,7 @@ func Run(opts Options) error {
 		stopChan:           make(chan struct{}),
 		dnsHijack: rootDnsHijack{
 			rulesFile: filepath.Join(absBaseDir, "root-tun-dns.rules"),
+			tcpMSS:    tcpMSS,
 		},
 	}
 	// Always keep sing-box's adaptive memory monitor active: when the user did not enable an
