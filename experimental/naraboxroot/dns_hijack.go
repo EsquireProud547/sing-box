@@ -1255,13 +1255,20 @@ func buildIptablesDeleteChainScript(table, hook, chain string) string {
 	sb.WriteByte('*')
 	sb.WriteString(table)
 	sb.WriteByte('\n')
-	if chain == naraboxV6DataBlockChain || chain == naraboxV6DataBlockFwdChain || chain == naraboxMssOutChain || chain == naraboxMssInChain {
+	switch chain {
+	case naraboxV6DataBlockChain, naraboxV6DataBlockFwdChain:
 		sb.WriteString("-D ")
 		sb.WriteString(hook)
 		sb.WriteString(" -j ")
 		sb.WriteString(chain)
 		sb.WriteByte('\n')
-	} else {
+	case naraboxMssOutChain, naraboxMssInChain:
+		sb.WriteString("-D ")
+		sb.WriteString(hook)
+		sb.WriteString(" -p tcp --tcp-flags SYN,RST SYN -j ")
+		sb.WriteString(chain)
+		sb.WriteByte('\n')
+	default:
 		sb.WriteString("-D ")
 		sb.WriteString(hook)
 		sb.WriteString(" -p udp --dport 53 -j ")
@@ -1316,6 +1323,12 @@ func deleteChainFullyContext(ctx context.Context, bin, table, hook, chain string
 		{"-w", "2", "-t", table, "-D", hook, "-p", "udp", "--dport", "53", "-j", chain},
 		{"-w", "2", "-t", table, "-D", hook, "-p", "tcp", "--dport", "53", "-j", chain},
 		{"-w", "2", "-t", table, "-D", hook, "-j", chain},
+	}
+	if chain == naraboxMssOutChain || chain == naraboxMssInChain {
+		// MSS clamp hooks are scoped to SYN packets with --tcp-flags; the unscoped specs above
+		// cannot match them, so include the exact hook spec or the chain stays referenced and
+		// -X fails (leaking narabox-mss-* hooks and writing the dirty marker on every stop/crash).
+		jumpSpecs = append(jumpSpecs, []string{"-w", "2", "-t", table, "-D", hook, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", chain})
 	}
 	for _, spec := range jumpSpecs {
 		exhausted := false

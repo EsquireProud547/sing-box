@@ -3455,6 +3455,34 @@ func TestTcpMssClampInstallsOwnerScopedChainsAndCleansUp(t *testing.T) {
 	after := string(mustReadFile(t, filepath.Join(dir, "iptables.log")))
 	require.Contains(t, after, "-t mangle -S narabox-mss-out")
 	require.Contains(t, after, "-t mangle -X narabox-mss-in")
+	require.Contains(t, buildIptablesDeleteChainScript("mangle", "OUTPUT", naraboxMssOutChain), "-D OUTPUT -p tcp --tcp-flags SYN,RST SYN -j narabox-mss-out")
+	require.Contains(t, buildIptablesDeleteChainScript("mangle", "PREROUTING", naraboxMssInChain), "-D PREROUTING -p tcp --tcp-flags SYN,RST SYN -j narabox-mss-in")
+}
+
+func TestDeleteChainFullyRemovesTcpMssHooks(t *testing.T) {
+	dir := t.TempDir()
+	iptLog := filepath.Join(dir, "ipt.log")
+	state := filepath.Join(dir, "removed")
+	iptPath := filepath.Join(dir, "iptables")
+	// No sibling iptables-restore, so the fallback sequential path runs. The fake kernel accepts
+	// only the exact SYN-scoped hook spec and reports it gone afterward.
+	require.NoError(t, os.WriteFile(iptPath, []byte(`#!/bin/sh
+echo "$*" >> `+iptLog+`
+case "$*" in
+  *"-D OUTPUT -p tcp --tcp-flags SYN,RST SYN -j narabox-mss-out"*)
+    if [ -f `+state+` ]; then exit 1; fi
+    : > `+state+`
+    exit 0 ;;
+  *"-D "*)
+    exit 1 ;;
+esac
+exit 0
+`), 0o755))
+	ok := deleteChainFullyContext(context.Background(), iptPath, "mangle", "OUTPUT", naraboxMssOutChain)
+	require.True(t, ok)
+	out := string(mustReadFile(t, iptLog))
+	require.Contains(t, out, "-D OUTPUT -p tcp --tcp-flags SYN,RST SYN -j narabox-mss-out")
+	require.Contains(t, out, "-X narabox-mss-out")
 }
 
 func TestTcpMssClampDisabledByDefaultAndRejectsOutOfRange(t *testing.T) {

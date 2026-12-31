@@ -2,6 +2,25 @@
 
 本文件记录本 fork 相对上游基线（当前 `v1.15.0-beta.8`）的增量审计、修复内容、本地验证结果与已知基线/限制。日常使用、构建与开发规范见 [README.md](README.md)、[root-tun.md](root-tun.md)、[android.md](android.md)、[AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md)。
 
+## 2027-01-01 — 修复 TCP MSS 钳制链停服/崩溃残留（`narabox-mss-out/in` SYN 钩子删除不匹配）
+
+**真机发现（`QV722DGK54` 安装 `3a7b3d8e4` 构建后）**
+- 新版 Root TUN 正常为 UID 0 守护进程安装 `narabox-mss-out/in`（v4/v6），MSS 钳制生效（`ss -tmi` `mss:1148`，代理访问 Cloudflare/Google `204`、百度 `200`、IPv6 `204` 均 <0.5s，日志无 EOF/timeout）。
+- 但 `SIGTERM` 停服后 Android 残留清理报 `residual cleanup shell failed (shared=false, code=1)`，v4/v6 各残留 `narabox-mss-out/in` 空链及钩子，并遗留 `root-tun-dns.dirty`。
+
+**根因**
+- 实际钩子为 `-p tcp --tcp-flags SYN,RST SYN -j narabox-mss-out` / `narabox-mss-in`，而 Go `buildIptablesDeleteChainScript` 对 MSS 链按无条件 `-D <hook> -j <chain>` 生成删除脚本，`deleteChainFullyContext` 的 `jumpSpecs` 只尝试 `-p udp/tcp --dport 53` 与无条件 `-j`；Android `clean_chain` 同样只尝试端口 53 与无条件跳转。所有 spec 均不匹配 → `-D` 失败、`-X` 因链仍被引用失败 → `cleanOK=false` 写 dirty 且残留链/钩子。
+
+**修复**
+- Go（`experimental/naraboxroot/dns_hijack.go`）：`buildIptablesDeleteChainScript` 对 `narabox-mss-out/in` 生成 `-D <hook> -p tcp --tcp-flags SYN,RST SYN -j <chain>`；`deleteChainFullyContext` 的 `jumpSpecs` 追加该精确 spec。
+- Android（`clients/android`，`RootDaemonController.kt`）：`clean_chain` 对 `narabox-mss-out|narabox-mss-in` 追加 `-D "$hk" -p tcp --tcp-flags SYN,RST SYN -j "$ch"` 删除循环。
+- 回归测试：Go `TestTcpMssClampInstallsOwnerScopedChainsAndCleansUp` 增补删除脚本断言、新增 `TestDeleteChainFullyRemovesTcpMssHooks`；Android `RootDaemonControllerScriptTest` 新增 `buildResidualCleanupScript clean_chain removes tcp-mss SYN-scoped hook`（真实 `sh` + 假 iptables，验证仅精确 SYN 钩子可删时脚本返回 0）。
+
+**验证**
+- Go：`gofmt -l` clean、`go vet ./experimental/naraboxroot/ ./cmd/sing-box/` 通过、`go test -race -count=1 ./experimental/naraboxroot/` 通过（28.112s）。
+- Android：`:app:spotlessCheck :app:testOtherDebugUnitTest` 通过；`:app:assembleOtherRelease` 通过（`NaraBox-1.15.0-beta.8-arm64-v8a.apk` 36,700,720 bytes）。
+- 真机（覆盖安装后重启 `RootTunService`）：MSS 链安装且计数只命中 UID 0 SYN，核心 socket `mss:1148`，代理请求正常；`SIGTERM` 与 `kill -9` 两种停服后 `iptables-save`/`ip6tables-save` 中 `narabox-*`/`sing-box-*` 均为 0、`ip rule` 无 2022、`root-tun-dns.dirty`/`root-tun.shared-dirty` 不存在、`command.sock` 清除，logcat 无 `residual cleanup shell failed`、无崩溃；重新启动服务立即恢复 `204/200`。
+
 ## 2027-01-01 — 升级上游基线至 `v1.15.0-beta.8`、同步分支名并备份旧分支为 tag
 
 **分支与备份**
